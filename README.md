@@ -50,7 +50,7 @@ One player hosts their own save and plays Shepard. Up to two friends join, and e
 
 ### Installing
 
-1. Download the Extranet Co-op zip and unzip it anywhere, but **not** inside your game folder.
+1. Download the Extranet Co-op zip from the releases page and unzip it anywhere, but **not** inside your game folder.
 2. Double-click **`Install Extranet Co-op.exe`**. A console window opens.
    - The installer finds your game folder by itself. If it can't, an Explorer window will open: choose the **Mass Effect Legendary Edition** folder (the one that holds `Game\ME1`, `Game\ME2` and `Game\ME3`).
    - Windows may warn that the file comes from the internet. Click **More info**, then **Run anyway**.
