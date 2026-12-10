@@ -303,6 +303,11 @@ bool PortCastFx::FakeMayHurt(const APawn* victim, std::string* why) const {
     for (const Fake& f : m_fakes) {
         if (!f.swallow || now - f.startMs > f.guardMs || !f.target || reinterpret_cast<const APawn*>(f.copy) == victim) continue;
         if (f.target == reinterpret_cast<const AActor*>(f.copy)) continue;   // v0.19.46 (me1-code): a buff on itself hurts nobody
+        // ME1 v0.21.188 (me1-qa 002250: 'no damage report for BioPawn_17 ... -89 shields: BioPawn_16's AW_Suppression played here 4421
+        // ms ago': an enemy krogan's cast at our squadmate covered every enemy within 800 units of it for 6 s, so the client's own hits
+        // went unreported): a fake covers its victims only when its caster is a player's side (a squadmate or a Shepard), whose game
+        // counts it; an enemy's cast hurts no other enemy for anyone to count
+        if (f.copy && eb.IsLiveObject(f.copy) && !PortGame::Identify(f.copy) && !eb.IsA(f.copy, "SFXPawn_Player")) continue;
         bool hit = reinterpret_cast<const AActor*>(victim) == f.target;
         if (!hit && eb.IsLiveObject(f.target)) {
             const FVector d = eb.Location(const_cast<APawn*>(victim)) - eb.Location(f.target);

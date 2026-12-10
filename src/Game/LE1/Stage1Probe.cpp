@@ -299,6 +299,16 @@ APawn* Stage1Probe::FindPawn(const std::string& tag) {
         for (APawn* p : eb.CollectPawns()) if (eb.IsA(p, "SFXPawn_Player")) return p;
         return nullptr;
     }
+    // v0.21.187 (me1-qa 002249: `hp BioPawn_16` on the host read END80_07's BioPawn_16 or END80_08's, the krogan; names repeat across
+    // levels): a name with a dot matches the end of the pawn's full path (BIOA_END80_08_DSG.TheWorld.PersistentLevel.BioPawn_16, or
+    // just END80_08_DSG.TheWorld.PersistentLevel.BioPawn_16)
+    if (want.find('.') != std::string::npos) {
+        for (APawn* p : eb.CollectPawns()) {
+            const std::string full = Lower(eb.FullPath(p));
+            if (full.size() >= want.size() && full.compare(full.size() - want.size(), want.size(), want) == 0) return p;
+        }
+        return nullptr;
+    }
     for (APawn* p : eb.CollectPawns())
         if (Lower(eb.FNameToString(eb.TagOf(p))) == want || Lower(eb.NameWithNumber(p)) == want) return p;
     // v0.20.38 (000669: `station kaidan` found nothing): a squad name as `claim` takes it (kaidan, garrus, ...): the shown one first
@@ -423,7 +433,7 @@ void Stage1Probe::Health(const std::string& tag) {
         char b[200];
         snprintf(b, sizeof(b), "Pawn.Health %d / HealthMax %d; EngineBridge health %.1f / %.1f, shields %.1f",
                  Field<int32_t>(p, Pawn_HealthInt), Field<int32_t>(p, Pawn_HealthMaxInt), eb.GetHealth(p), eb.GetMaxHealth(p), eb.GetShields(p));
-        Log("Probe: hp " + eb.NameWithNumber(p) + " (" + eb.Name(eb.ClassOf(p)) + ", no behavior): " + b);
+        Log("Probe: hp " + eb.FullPath(p) + " (" + eb.Name(eb.ClassOf(p)) + ", no behavior): " + b);   // v0.21.187: the full path
         return;
     }
     Parms::FloatReturn h{ -1 }, mh{ -1 };
@@ -431,7 +441,7 @@ void Stage1Probe::Health(const std::string& tag) {
     const bool c2 = eb.Call(beh, "GetMaxHealth", "BioEpicPawnBehavior", &mh);
     char b[200];   // v0.21.17 (me1-qa 001422: the shield side of a damage report couldn't be checked): shields too
     snprintf(b, sizeof(b), "health %.1f / max %.1f, shields %.1f (calls %d %d)", h.ReturnValue, mh.ReturnValue, eb.GetShields(p), c1 ? 1 : 0, c2 ? 1 : 0);
-    Log("Probe: hp " + eb.NameWithNumber(p) + ": behavior " + eb.Name(eb.ClassOf(beh)) + ", " + b);
+    Log("Probe: hp " + eb.FullPath(p) + ": behavior " + eb.Name(eb.ClassOf(beh)) + ", " + b);   // v0.21.187: the full path
 }
 
 void Stage1Probe::Teleport(float dist) {

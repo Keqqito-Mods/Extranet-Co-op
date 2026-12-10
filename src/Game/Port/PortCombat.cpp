@@ -1307,23 +1307,48 @@ void PortCombat::ClientTick(double now) {
 
 uint32_t PortCombat::TargetUnderCrosshair(FVector& outLoc) {
     EngineBridge& eb = EngineBridge::Get();
-    FVector camLoc; FRotator camRot; float fov = 70.0f;
-    if (!eb.GetCameraPOV(camLoc, camRot, fov)) return 0;
     const double k = 2.0 * 3.14159265358979 / 65536.0;
-    const double pitch = camRot.Pitch * k, yaw = camRot.Yaw * k;
-    const FVector dir(static_cast<float>(std::cos(pitch) * std::cos(yaw)), static_cast<float>(std::cos(pitch) * std::sin(yaw)),
-                      static_cast<float>(std::sin(pitch)));
-    outLoc = camLoc + dir * 1500.0f;
+    auto dirOf = [&](const FRotator& r) {
+        const double pitch = r.Pitch * k, yaw = r.Yaw * k;
+        return FVector(static_cast<float>(std::cos(pitch) * std::cos(yaw)), static_cast<float>(std::cos(pitch) * std::sin(yaw)),
+                       static_cast<float>(std::sin(pitch)));
+    };
+    const auto index = BuildLocalIndex();
+    // The enemy the host sends nearest a ray's line within 12 degrees, 50-6000 units out
+    auto pick = [&](const FVector& from, const FVector& dir, FVector& at) {
+        uint32_t best = 0;
+        float bestDot = std::cos(12.0f * 3.14159265f / 180.0f);
+        for (auto& [id, pawn] : index) {
+            auto rit = m_remote.find(id);
+            if (rit == m_remote.end() || rit->second.dead || PortSquad::Get().Identify(pawn)) continue;
+            const FVector to = eb.Location(pawn) - from;
+            const float dist = to.Size();
+            if (dist < 50.0f || dist > 6000.0f) continue;
+            const float dot = (to.X * dir.X + to.Y * dir.Y + to.Z * dir.Z) / dist;
+            if (dot > bestDot) { bestDot = dot; best = id; at = eb.Location(pawn); }
+        }
+        return best;
+    };
+    FVector camLoc; FRotator camRot; float fov = 70.0f;
+    const bool cam = eb.GetCameraPOV(camLoc, camRot, fov);
     uint32_t best = 0;
-    float bestDot = std::cos(12.0f * 3.14159265f / 180.0f);
-    for (auto& [id, pawn] : BuildLocalIndex()) {
-        auto rit = m_remote.find(id);
-        if (rit == m_remote.end() || rit->second.dead || PortSquad::Get().Identify(pawn)) continue;
-        const FVector to = eb.Location(pawn) - camLoc;
-        const float dist = to.Size();
-        if (dist < 50.0f || dist > 6000.0f) continue;
-        const float dot = (to.X * dir.X + to.Y * dir.Y + to.Z * dir.Z) / dist;
-        if (dot > bestDot) { bestDot = dot; best = id; outLoc = eb.Location(pawn); }
+    if (cam) {
+        outLoc = camLoc + dirOf(camRot) * 1500.0f;
+        best = pick(camLoc, dirOf(camRot), outLoc);
+    }
+    // ME1 v0.21.189 (me1-qa 002258: 'asked the host (no target)' with the krogan 155 units in front of our Garrus after `face`, and the
+    // host's spot 9523 units from its copy of Garrus; the deferred far own-cast spots, 3.9-5.9 km): the camera need not be where our pawn
+    // is or look where it faces. Without a camera pick, our possessed pawn's own facing picks; a camera spot more than 3000 units from our
+    // pawn becomes the spot 1500 units in front of the pawn
+    APawn* me = PortSquad::Get().PossessedPawn();
+    if (me && eb.IsLiveObject(me)) {
+        const FVector at = eb.Location(me);
+        const FVector fwd = dirOf(eb.Rotation(me));
+        if (!best) {
+            FVector hit = outLoc;
+            if (const uint32_t id = pick(at, fwd, hit)) { best = id; outLoc = hit; }
+        }
+        if (!best && (!cam || (outLoc - at).Size() > 3000.0f)) outLoc = at + fwd * 1500.0f;
     }
     return best;
 }
