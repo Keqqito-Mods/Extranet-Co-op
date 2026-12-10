@@ -1,0 +1,2124 @@
+#include "CutsceneWatch.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "Core/Log.hpp"
+#include "Network/NetManager.hpp"
+#include "Network/Channels.hpp"
+#include "Network/PacketDefs.hpp"
+#include "Util/Validation.hpp"
+#include "SquadManager.hpp"
+#include "GameState.hpp"
+#include "Gamepad.hpp"
+#include "PadCombos.hpp"
+#include "KismetSync.hpp"
+#include "GalaxyHelm.hpp"
+#include "OpNet.hpp"
+#include "LootSync.hpp"
+#include "WalkBodies.hpp"
+#include "WorldSync.hpp"
+
+namespace ME3Coop {
+
+using namespace Sdk;
+
+namespace {
+constexpr int kScanSlice = 30000;          // GObjects entries per frame
+constexpr double kPollMs = 200.0;
+constexpr int kMaxLogsPerMap = 300;
+constexpr double kHostUseTalkMs = 5000.0;  // v0.18.31 (D1): a talk that starts this soon after our Shepard's use is that use's
+
+// v0.18.31 (D1): "nor_comm_a_D" of "nor_comm_a_D.Node_Data_Sequence.SeqAct_Interp_11" (a conversation's line), "" otherwise
+std::string TalkRoot(const std::string& path) {
+    if (path.find(".Node_Data_Sequence.") == std::string::npos) return {};
+    return path.substr(0, path.find('.'));
+}
+
+// Actions that put things in a scene. Matched on the class name (SFX/Bio subclasses included).
+const char* kSceneOps[] = { "SeqAct_ActorFactory", "SeqAct_AttachToActor", "SeqAct_ToggleHidden", "SeqAct_Toggle",
+                            "SeqAct_Destroy", "SetStreamingState", "SeqAct_SpawnEmitter", "SeqAct_ParticleEventGenerator",
+                            "SFXSeqAct_DummyWeaponFire",     // v0.18.6 (T9): scripted shots (the Mars turret)
+                            "SFXSeqAct_AttachWeaponFlashlight" };   // v0.18.8b (22c M4): on/off follows the host's
+}
+
+CutsceneWatch& CutsceneWatch::Get() {
+    static CutsceneWatch instance;
+    return instance;
+}
+
+void CutsceneWatch::SetForced(bool on) {
+    m_forced = on;
+    Log(std::string("CutsceneWatch: ") + (on ? "on without a session (matinees and scene actions are logged)" : "back to sessions only"));
+}
+
+bool CutsceneWatch::Alive(const Op& o) const {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    return objs && o.gobjIndex >= 0 && o.gobjIndex < objs->Count && objs->Data[o.gobjIndex] == o.op && !eb.IsPendingKill(o.op);
+}
+
+void CutsceneWatch::ScanSlice() {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* seqOp = eb.FindClass("SequenceOp");
+    UClass* interp = eb.FindClass("SeqAct_Interp");
+    if (!objs || !objs->Data || !seqOp) return;
+    if (m_scanCursor >= objs->Count) {
+        m_scanCursor = 0;
+        std::vector<Op> keep;
+        for (auto& o : m_ops) if (Alive(o)) keep.push_back(o);
+        m_ops.swap(keep);
+        m_byPtr.clear();
+        for (size_t i = 0; i < m_ops.size(); ++i) m_byPtr[m_ops[i].op] = i;
+    }
+    const int end = std::min(objs->Count, m_scanCursor + kScanSlice);
+    for (int i = m_scanCursor; i < end; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || m_byPtr.count(o) || !eb.IsA(o, seqOp)) continue;
+        const char* cls = eb.Name(eb.ClassOf(o));
+        const bool isInterp = interp && eb.IsA(o, interp);
+        bool watched = isInterp;
+        for (const char* k : kSceneOps) if (!watched && strstr(cls, k)) watched = true;
+        const bool isConv = strstr(cls, "StartConversation") != nullptr;   // v0.17.0 (SFX/BioSeqAct_StartConversation; not ambient)
+        if (isConv) watched = true;
+        const bool isObjective = strstr(cls, "SeqAct_SetObjective") != nullptr || strstr(cls, "SeqAct_EndObjective") != nullptr;   // v0.18.0 (P5.2)
+        if (isObjective) watched = true;
+        if (!watched || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        // v0.18.4 (WORKLIST_2026-10-20d S2.2/S2.3): input belongs to each PC (SeqAct_ToggleInput and the BioSeqAct_*Input*
+        // family turned clients' input off on the cable cars), and the UI world (BIOG_UIWorld: menus, the character
+        // screen) is each PC's own: neither is watched or mirrored.
+        if (strstr(cls, "Input") != nullptr || eb.FullPath(o, 12).rfind("BIOG_UIWorld", 0) == 0) continue;
+        Op op;
+        op.op = o;
+        op.gobjIndex = i;
+        op.lastCount = Field<int32_t>(o, SeqOp_ActivateCount);   // baseline: only new runs count
+        op.interp = isInterp;
+        op.conv = isConv;
+        op.attach = strstr(cls, "SeqAct_AttachToActor") != nullptr;
+        // v0.18.1 (run 000058: SFXSeqAct_TogglePlayerSaves matched "SeqAct_Toggle"): by class, not by name.
+        op.toggle = eb.IsA(o, "SeqAct_Toggle") || eb.IsA(o, "SeqAct_ToggleHidden") || eb.IsA(o, "SeqAct_ActorFactory") || isObjective;   // v0.18.0
+        // v0.18.8b (WORKLIST_2026-10-22c M4): the cafeteria's flashlight handler turns the light on or off from a bool only
+        // the host's chain sets (RE_UPDATE_FLASHLIGHT -> SeqCond_CompareBool_2), so a client's own run always said off:
+        // a toggle like the others (the host sends its input; ours is put back to it)
+        op.flashlight = eb.IsA(o, "SFXSeqAct_AttachWeaponFlashlight");
+        if (op.flashlight) op.toggle = true;
+        op.dummyFire = eb.IsA(o, "SFXSeqAct_DummyWeaponFire");   // v0.18.6 (T9)
+        m_byPtr[o] = m_ops.size();
+        m_ops.push_back(op);
+    }
+    m_scanCursor = end;
+}
+
+// v0.18.57 (user decision 4 Nov, X1: "if it is a mission start/briefing it should pull the player in regardless of location";
+// 3 Nov 20:00:00 Joker's Tuchanka briefing, biod_nor_204kro002_intro, left a client 4867 units away on a banner): the Normandy's
+// briefing levels (dump names BioD_Nor_<n><mission>_Intro / _Debrief, 600Cat4Intro, the war room's 204b<caller> calls and
+// 204Call<name>) start scenes every player watches, wherever they stand.
+static bool IsBriefingLevel(const std::string& fullPath) {
+    std::string lvl = fullPath.substr(0, fullPath.find('.'));
+    for (char& c : lvl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lvl.rfind("biod_nor_", 0) != 0) return false;
+    return lvl.find("intro") != std::string::npos || lvl.find("debrief") != std::string::npos ||
+           lvl.rfind("biod_nor_204b", 0) == 0 || lvl.rfind("biod_nor_204call", 0) == 0;
+}
+
+// C3 (WORKLIST_2026-10-22b, the Mars Liara intro): a group whose tracks find their actor by name (BioEvtSysTrackProp's
+// m_nmFindActor: the Mattock props) or only play sound (InterpTrackWwise*) has no group actor by design; it isn't MISSING.
+static bool GroupFindsByName(UObject* group) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!group || !IsValidReadPtr(group, InterpGroup_InterpTracks + sizeof(TArrayRaw))) return false;
+    auto& tracks = Field<TArray<UObject*>>(group, InterpGroup_InterpTracks);
+    if (!tracks.Data || tracks.Count <= 0) return false;
+    for (int i = 0; i < std::min(tracks.Count, 32); ++i) {
+        UObject* t = tracks.Data[i];
+        if (!t) continue;
+        const std::string cls = eb.Name(eb.ClassOf(t));
+        if (cls != "BioEvtSysTrackProp" && cls.rfind("InterpTrackWwise", 0) != 0 && cls != "InterpTrackSound") return false;
+    }
+    return true;
+}
+
+// "group Garrus: SFXPawn_Garrus_0, group Datapad: MISSING, ..." (director groups skipped).
+std::string CutsceneWatch::DescribeInterp(UObject* interp) const {
+    EngineBridge& eb = EngineBridge::Get();
+    const uint32_t f = Field<uint32_t>(interp, Interp_Flags);
+    char head[96];
+    snprintf(head, sizeof(head), "%s%s%s, at %.1f s", (f & Interp_bIsPlaying) ? "playing" : "not playing",
+             (f & Interp_bPaused) ? ", paused" : "", (f & Interp_bLooping) ? ", looping" : "", Field<float>(interp, Interp_Position));
+    std::string out = head;
+    auto& groups = Field<TArray<UObject*>>(interp, Interp_GroupInst);
+    int missing = 0;
+    std::string list;
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+        UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+        if (g && eb.IsA(g, "InterpGroupDirector")) continue;
+        const std::string name = g ? eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName)) : std::string("?");
+        UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+        const bool gone = !a || eb.IsPendingKill(a);
+        if (gone && GroupFindsByName(g)) { list += (list.empty() ? "" : ", ") + name + "=(by name)"; continue; }
+        // v0.18.10 (WORKLIST_2026-10-23 B7.3): a radio / ambient line's "Conversation" group has no speaker actor by design
+        // (promar_enemy_radio1_b_d, the tram fight's _D sequences: six MISSING lines in 15 s on 000218)
+        if (gone && name == "Conversation") { list += (list.empty() ? "" : ", ") + name + "=(no speaker: radio/ambient)"; continue; }
+        if (gone) ++missing;
+        const bool hidden = !gone && eb.IsA(a, "Actor") && (Field<uint32_t>(a, Actor_Flags25C) & Actor_bHidden);
+        list += (list.empty() ? "" : ", ") + name + "=" + (gone ? std::string("MISSING") : eb.NameWithNumber(a) + (hidden ? " (hidden)" : ""));
+    }
+    // Groups in the matinee data that got no instance at all.
+    if (UObject* data = InterpDataOf(interp)) {
+        auto& all = Field<TArray<UObject*>>(data, InterpData_InterpGroups);
+        const int insts = groups.Data ? groups.Count : 0;
+        int nonDirector = 0;
+        for (int i = 0; all.Data && i < std::min(all.Count, 64); ++i) if (all.Data[i] && !eb.IsA(all.Data[i], "InterpGroupDirector")) ++nonDirector;
+        if (insts == 0 && nonDirector > 0) list += (list.empty() ? "" : ", ") + std::to_string(nonDirector) + " groups not set up yet";
+    }
+    out += "; " + (list.empty() ? std::string("no groups") : list);
+    if (missing) out += "; " + std::to_string(missing) + " MISSING";
+    const std::string targets = DescribeTargets(interp);
+    if (!targets.empty()) out += "; " + targets;
+    return out;
+}
+
+// Empty object links ("link 'Prop' empty") and, for scene actions, what they target.
+std::string CutsceneWatch::DescribeTargets(UObject* op) const {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    std::string out;
+    for (int l = 0; links.Data && l < std::min(links.Count, 24); ++l) {
+        uint8_t* link = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        auto& vars = Field<TArray<UObject*>>(link, SeqVarLink_LinkedVariables);
+        if (!vars.Data || vars.Count <= 0) continue;
+        const std::string desc = EngineBridge::FStringToUtf8(Field<FStringRaw>(link, SeqVarLink_LinkDesc));
+        std::string vals;
+        int empty = 0, objects = 0;
+        for (int v = 0; v < std::min(vars.Count, 8); ++v) {
+            UObject* var = vars.Data[v];
+            if (!var || !objVar || !eb.IsA(var, objVar)) continue;
+            ++objects;
+            if (eb.IsA(var, "SeqVar_Player")) { if (vals.size() < 120) vals += (vals.empty() ? "" : "/") + std::string("(player)"); continue; }
+            UObject* val = Field<UObject*>(var, SeqVarObject_ObjValue);
+            if (!val || eb.IsPendingKill(val)) { ++empty; continue; }
+            if (vals.size() < 120) vals += (vals.empty() ? "" : "/") + eb.NameWithNumber(val);
+        }
+        if (!objects) continue;
+        // C3: a matinee's Props and Audio links are empty in the game's own data (props are found by name)
+        const bool byDesign = desc == "Props" || desc == "Prop" || desc == "Audio";
+        if (empty && vals.empty() && byDesign) continue;
+        if (empty && vals.empty()) out += (out.empty() ? "" : ", ") + std::string("link '") + desc + "' EMPTY";
+        else if (!vals.empty() && desc != "Data") out += (out.empty() ? "" : ", ") + desc + "=" + vals + (empty ? " (+" + std::to_string(empty) + " empty)" : "");
+    }
+    return out;
+}
+
+void CutsceneWatch::Report(Op& o, bool inScene) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int32_t c = Field<int32_t>(o.op, SeqOp_ActivateCount);
+    if (c == o.lastCount) return;
+    o.lastCount = c;
+    const double now = EngineBridge::NowMs();
+    o.lastRunMs = now;                                                                                                    // v0.18.0
+    NetManager& net = NetManager::Get();
+    if (net.IsHost() && net.ConnectedClientCount() > 0) {
+        // v0.17.0 path, now the fallback: the Activated hook (v0.18.0) already sent it with its input.
+        auto sent = m_lastSentMs.find(o.op);
+        const bool recent = sent != m_lastSentMs.end() && now - sent->second < 1500.0;
+        if (!recent && (o.conv || (o.interp && (IsCinematic(o) || HubTalkMatinee(o.op))))) HostSendStart(o);
+        if (o.interp && (Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) {
+            HostSendBindings(o.op);                                                                                       // v0.18.0 (P2.1)
+            if (m_rebinds.size() < 16) m_rebinds.push_back(Rebind{ o.op, now + 1000.0, 2 });                            // v0.18.24 (O1)
+        }
+    }
+    if (net.IsClient() && (o.interp || o.attach)) GuardPossessed(o);                                                      // v0.17.0
+
+    if (net.IsClient() && o.toggle && !m_hostOpInput.empty()) RevertOwnToggle(o, now);                                    // v0.18.6 (T8.3)
+    if (net.IsClient() && o.flashlight) m_lightCheckAtMs = now + 300.0;                                                    // v0.18.8b (22c M4)
+    // v0.18.4 (S3.3, the 9:32 "wrong cutscene, his screen turns black": Cablecar1_Cross_GetJammed played again on Player 2
+    // while the host was at the second cable car, started by its own chain): a cinematic running a second time here
+    // v0.18.34 (WORKLIST_2026-10-31 H5, Purgatory's bar: each client's own local hub use played Drinking.SeqAct_Interp_0 twice
+    // and this stopped it mid-way, a softlock until a reload): missions only; in hubs each game runs its own uses
+    if (net.IsClient() && o.interp && c >= 2 && IsCinematic(o) && eb.InMission() && m_replayChecks.size() < 32)
+        m_replayChecks.push_back(ReplayCheck{ o.op, Fnv1a32(eb.FullPath(o.op, 12).c_str()), now, c });
+    if (o.conv && !inScene) return;
+    if (!o.interp && !inScene) return;    // scene actions only matter inside a scene
+    if (m_logs >= kMaxLogsPerMap) {
+        if (!m_quietLogged) { m_quietLogged = true; Log("CutsceneWatch: " + std::to_string(kMaxLogsPerMap) + " lines on this map; quiet now"); }
+        return;
+    }
+    ++m_logs;
+    const std::string what = o.interp ? DescribeInterp(o.op) : DescribeTargets(o.op);
+    Log(std::string("CutsceneWatch: ") + (inScene ? "[scene] " : "") + eb.Name(eb.ClassOf(o.op)) + " " + eb.FullPath(o.op, 12) +
+        " ran (x" + std::to_string(c) + ")" + (what.empty() ? "" : ": " + what));
+}
+
+void CutsceneWatch::Tick() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_laggedOps.empty() && EngineBridge::NowMs() >= m_laggedDueMs) {   // v0.18.73 (probe oplag): the held packets, now
+        std::vector<std::vector<uint8_t>> held;
+        held.swap(m_laggedOps);
+        Log("CutsceneWatch: oplag: applying " + std::to_string(held.size()) + " held host Kismet packets");
+        m_lagReleasing = true;
+        for (const auto& b : held) {
+            const PacketType t = static_cast<PacketType>(b[0]);
+            if (t == PacketType::KismetEventFired && b.size() >= sizeof(KismetEventPacket)) {
+                KismetEventPacket p; memcpy(&p, b.data(), sizeof(p)); p.path[kMaxKismetPath - 1] = 0; KismetSync::Get().HandleEvent(p);
+            } else if (t == PacketType::KismetOpStart && b.size() >= sizeof(KismetOpStartPacket)) {
+                KismetOpStartPacket p; memcpy(&p, b.data(), sizeof(p)); p.path[kMaxKismetPath - 1] = 0; HandleOpStart(p);
+            } else if (t == PacketType::KismetOpBind && b.size() >= sizeof(KismetOpBindPacket)) {
+                KismetOpBindPacket p; memcpy(&p, b.data(), sizeof(p)); HandleOpBind(p);
+            }
+        }
+        m_lagReleasing = false;
+    }
+    if (eb.WorldEpoch() != m_epoch) {
+        m_epoch = eb.WorldEpoch();
+        m_ops.clear();
+        m_byPtr.clear();
+        m_attachFights.clear();                      // S1
+        if (!m_laggedOps.empty()) Log("CutsceneWatch: oplag: " + std::to_string(m_laggedOps.size()) + " held host Kismet packets dropped (a new world)");
+        m_laggedOps.clear();                         // v0.18.73
+        m_blockedAttach.clear();
+        m_scanCursor = 0;
+        m_logs = 0;
+        m_quietLogged = false;
+        m_starts.clear();
+        m_hostStartMs.clear();                     // v0.18.4 (S3.3)
+        m_loops.clear();                           // v0.18.4 (S3.4)
+        m_hostOpInput.clear();                     // v0.18.6 (T8.3)
+        m_opStates.clear();                        // v0.18.15 (L9, L11)
+        m_lastConvOp = nullptr;                    // v0.18.38
+        m_fbConv = nullptr; m_fbDone = false;      // v0.21.12 (A1)
+        m_rideChecks.clear();                      // v0.18.15 (L10)
+        m_revertLogs = 0;
+        m_ourStartMs.clear();
+        m_putBacks.clear();   // v0.18.101
+        m_replayChecks.clear();
+        m_guardLogs = 0;
+        m_binds.clear();           // v0.18.0
+        m_failLogs = 0;
+        m_lastMode = -1;
+        for (auto& r : m_recent) r = Recent{};
+        m_activated.clear();
+        m_lastSentMs.clear();
+        m_lastSentInput.clear();
+        m_hostHub = HostHub{};                     // v0.18.2: a new world ends any hub scene
+        m_talkDecided.clear();                     // v0.18.31 (D1)
+        m_talkLogs = 0;
+        m_hostUseMs = 0;
+        m_hubScene = ClientHub{};
+        m_savedValid = m_restorePending = false;
+    }
+    NetManager& net = NetManager::Get();
+    const bool active = m_forced || (net.IsActive() && (net.IsClient() || net.ConnectedClientCount() > 0));
+    const bool hub = InHub();                       // v0.18.2 (P6.4): hub maps too (conversations and cutscenes only)
+    if (!active || !eb.InGame() || !(eb.InMission() || hub) || !eb.WorldSettled()) return;
+    ScanSlice();
+    const double now = EngineBridge::NowMs();
+    if (net.IsHost() && hub) HostUseKeyTick(now);   // v0.18.31 (D1): every frame (a press is shorter than the poll)
+    if (now < m_nextPollMs) return;
+    m_nextPollMs = now + kPollMs;
+    WorldSync& ws = WorldSync::Get();
+    const bool inScene = ws.LocalCinematic() || (net.IsClient() && (ws.HostInCinematic() || ws.RemoteDialogue().active));
+    if (!hub) GameOverWatch(now);   // v0.18.0 (P5.1); v0.18.21 (S2): clients too (their own game over is taken down)
+    if (net.IsHost() && hub) HostHubSceneTick(now);
+    if (net.IsClient()) ClientHubTick(now);
+    if (net.IsClient()) ClientPullTick(now);         // v0.21.2
+    RebindTick(now);                                // v0.18.24 (O1)
+    if (net.IsHost() && !m_activated.empty()) {      // v0.18.0 (P2.2): before Report, so it doesn't send these again
+        std::vector<std::pair<UObject*, uint8_t>> acts;
+        acts.swap(m_activated);
+        for (auto& [op, input] : acts) {
+            Op* o = FindOp(op);
+            if (!o || !Alive(*o)) continue;
+            if (hub) {                                // v0.18.2: in hubs each game keeps its own world; cutscenes only
+                if (o->interp && (IsCinematic(*o) || HubTalkMatinee(op))) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Matinee), input, now);
+                // v0.18.15 (WORKLIST_2026-10-25 L12.1, Traynor's talk at 01:00:05: accepted and fired, but nobody else heard
+                // it): the conversation (or matinee) an accepted hub use starts is a watched hub scene too
+                else if (m_pendingWatchers && now - m_pendingWatchersMs < 10000.0 && (o->conv || o->interp))
+                    HostSendOp(op, static_cast<uint8_t>(o->conv ? KismetOpKind::Conversation : KismetOpKind::Matinee), input, now);
+                continue;
+            }
+            // v0.18.6 (WORKLIST_2026-10-21 T9, d16: the GStation turret's fire never showed for clients; shotwatch saw no
+            // weapon shots): its shots are SFXSeqAct_DummyWeaponFire runs, sent like any world op but never loop-gated.
+            if (o->dummyFire) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Op), input, now);
+            else if (o->toggle) { if (LoopGate(op, input, now)) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Op), input, now); }
+            // v0.18.6 (WORKLIST_2026-10-21 T8.1, d3/Z9: clients heard the host's lines ~1.6 s late, from the middle, or not at
+            // all): a conversation op goes out the moment it runs, not with the 200 ms poll after its count rose.
+            else if (o->conv) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Conversation), input, now);
+            else if (o->interp && IsCinematic(*o)) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Matinee), input, now);
+            else if (o->interp && MovesWorldActors(op)) HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Op), input, now);
+        }
+    }
+    if (net.IsHost() && !hub) HostConvFallbackTick(now);   // v0.21.12 (A1): after the sends above
+    for (auto& o : m_ops) if (Alive(o)) Report(o, inScene);
+    if (net.IsClient() && SquadManager::Get().PossessedPawn()) UnbindRides(SquadManager::Get().PossessedPawn());   // v0.18.6 (T4.4)
+    if (!m_rideChecks.empty()) RideCheckTick(now);  // v0.18.15 (L10)
+    if (net.IsClient()) ClientApplyOpStarts(now);   // v0.17.0
+    if (net.IsClient() && !m_replayChecks.empty()) ReplayTick(now);   // v0.18.4 (S3.3)
+    if (m_lightCheckAtMs > 0 && now >= m_lightCheckAtMs) LightCheckTick(now);   // v0.18.8b (22c M4)
+    if (net.IsHost() && !m_loops.empty()) LoopTick(now);              // v0.18.4 (S3.4)
+}
+
+bool CutsceneWatch::LoopGate(UObject* op, uint8_t input, double now) {
+    Loop& l = m_loops[op];
+    l.times.push_back(now);
+    while (!l.times.empty() && now - l.times.front() > 8000.0) l.times.erase(l.times.begin());
+    l.lastInput = input;
+    l.lastMs = now;
+    if (!l.looping && l.times.size() >= 4) {
+        l.looping = true;
+        Log("CutsceneWatch: " + EngineBridge::Get().FullPath(op, 12) + " runs in a loop here (" + std::to_string(l.times.size()) +
+            " times in 8 s): its final state goes to the clients when it stops");
+    }
+    return !l.looping;
+}
+
+// v0.18.6 (WORKLIST_2026-10-21 T8.3): when a loop stops, every op of the same sequence that ran in the last 30 s sends its
+// last state too (the decontamination sweep's steam toggles stopped one by one; only the looping one was re-sent).
+void CutsceneWatch::LoopTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<UObject*> endedSeqs;
+    for (auto& [op, l] : m_loops)
+        if (l.looping && now - l.lastMs >= 3000.0 && eb.IsLiveObject(op)) endedSeqs.push_back(Field<UObject*>(op, SeqObj_ParentSequence));
+    for (auto it = m_loops.begin(); it != m_loops.end();) {
+        Loop& l = it->second;
+        const bool live = eb.IsLiveObject(it->first);
+        const bool ended = l.looping && now - l.lastMs >= 3000.0;
+        const bool sibling = !l.looping && live && now - l.lastMs < 30000.0 &&
+                             std::find(endedSeqs.begin(), endedSeqs.end(), Field<UObject*>(it->first, SeqObj_ParentSequence)) != endedSeqs.end();
+        if ((ended || sibling) && live) {
+            m_lastSentMs.erase(it->first);
+            HostSendOp(it->first, static_cast<uint8_t>(KismetOpKind::Op), l.lastInput, now);
+            Log("CutsceneWatch: " + std::string(ended ? "the loop of " : "with its sequence's loop, ") + eb.FullPath(it->first, 12) +
+                (ended ? " stopped" : " ends") + "; sent its last state (input " + std::to_string(l.lastInput) + ")");
+        }
+        if (ended || sibling || !live || (!l.looping && now - l.lastMs >= 30000.0)) it = m_loops.erase(it);
+        else ++it;
+    }
+}
+
+// Client: our own Kismet ran a world op the host sends (a Turn On / Turn Off the host last gave it): back to the host's.
+// v0.18.8b (WORKLIST_2026-10-22c M4): after a flashlight op ran here, whether the squadmate we play has the light now
+void CutsceneWatch::LightCheckTick(double) {
+    m_lightCheckAtMs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    if (!mine || !eb.IsLiveObject(mine)) { Log("CutsceneWatch: flashlight: we control no squadmate now"); return; }
+    UObject* inv = Field<UObject*>(mine, Pawn_InvManager);
+    const bool on = inv && eb.IsA(inv, "SFXInventoryManager") && (Field<uint32_t>(inv, InvManager_Flags3A4) & InvManager_bFlashlightAttached);
+    UObject* light = on ? Field<UObject*>(inv, InvManager_AttachedFlashlight) : nullptr;
+    if (m_lightLogs++ < 30)
+        Log("CutsceneWatch: flashlight: our " + eb.NameWithNumber(mine) + "'s weapon light is now " + (on ? "on (" + eb.NameWithNumber(light) + ")" : std::string("off")));
+}
+
+void CutsceneWatch::RevertOwnToggle(Op& o, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto us = m_ourStartMs.find(o.op);
+    if (us != m_ourStartMs.end() && now - us->second < 1000.0) return;        // the host's own start, applied by us
+    const uint32_t hash = Fnv1a32(eb.FullPath(o.op, 12).c_str());
+    auto h = m_hostOpInput.find(hash);
+    if (h == m_hostOpInput.end() || now - h->second.ms > 120000.0 || h->second.input > 1) return;   // Toggle (2) can't be put back
+    auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+    if (!ins.Data || h->second.input >= ins.Count) return;
+    Parms::ForceActivateInput f{ h->second.input };
+    OpNet::ModRun(o.op);                      // v0.18.98: our put-back is not a second run of the game's (op net)
+    ++m_putBacks[o.op];                       // v0.18.101: nor for the host's late starts here
+    const bool ok = eb.Call(o.op, "ForceActivateInput", "SequenceOp", &f);
+    m_ourStartMs[o.op] = now;
+    if (m_revertLogs++ < 30)
+        Log("CutsceneWatch: our own Kismet ran " + eb.FullPath(o.op, 12) + "; put back to the host's last state (input " +
+            std::to_string(h->second.input) + "): " + (ok ? "OK" : "FAILED"));
+}
+
+// v0.18.4 (S3.3): 3 s after a cinematic played again here: if neither the host's start (it replays it too) nor our own
+// mirroring started it around then, our own chain re-ran it: stop it (its "Stop" input) and say so.
+void CutsceneWatch::ReplayTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<ReplayCheck> keep;
+    for (const ReplayCheck& r : m_replayChecks) {
+        if (now - r.atMs < 3000.0) { keep.push_back(r); continue; }
+        if (!eb.IsLiveObject(r.op) || eb.IsPendingKill(r.op) || !eb.InMission()) continue;   // v0.18.34 (H5)
+        auto h = m_hostStartMs.find(r.hash);
+        auto us = m_ourStartMs.find(r.op);
+        const bool host = h != m_hostStartMs.end() && h->second > r.atMs - 8000.0;
+        const bool ours = us != m_ourStartMs.end() && us->second > r.atMs - 8000.0;
+        if (host || ours) continue;
+        if (!(Field<uint32_t>(r.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        const int stop = InputByName(r.op, "Stop");
+        bool called = false;
+        if (stop >= 0) { Parms::ForceActivateInput f{ stop }; called = eb.Call(r.op, "ForceActivateInput", "SequenceOp", &f); }
+        Log("CutsceneWatch: " + eb.FullPath(r.op, 12) + " played here again (x" + std::to_string(r.count) + ") without the host playing it: our own chain re-ran it; " +
+            (stop < 0 ? std::string("no Stop input, left running") : called ? std::string("stopped") : std::string("Stop FAILED")));
+    }
+    m_replayChecks.swap(keep);
+}
+
+UObject* CutsceneWatch::InterpDataOf(UObject* interp) {
+    if (!interp) return nullptr;
+    if (UObject* d = Field<UObject*>(interp, Interp_InterpData)) return d;
+    EngineBridge& eb = EngineBridge::Get();
+    auto& links = Field<TArray<uint8_t>>(interp, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < std::min(links.Count, 24); ++l) {
+        auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(l) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+        for (int v = 0; vars.Data && v < std::min(vars.Count, 4); ++v)
+            if (vars.Data[v] && eb.IsA(vars.Data[v], "InterpData")) return vars.Data[v];
+    }
+    return nullptr;
+}
+
+// ---- v0.17.0 (protocol 430): host cutscenes and conversations start on clients too ---------------------------------
+bool CutsceneWatch::IsCinematic(Op& o) {
+    if (o.cinematic >= 0) return o.cinematic == 1;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* data = InterpDataOf(o.op);
+    if (!data) return false;                         // v0.18.1: not known yet; ask again later (was cached as "no")
+    o.cinematic = 0;
+    auto& all = Field<TArray<UObject*>>(data, InterpData_InterpGroups);
+    for (int i = 0; all.Data && i < std::min(all.Count, 64); ++i)
+        if (all.Data[i] && eb.IsA(all.Data[i], "InterpGroupDirector")) { o.cinematic = 1; break; }
+    return o.cinematic == 1;
+}
+
+void CutsceneWatch::HostSendStart(Op& o) {
+    EngineBridge& eb = EngineBridge::Get();
+    KismetOpStartPacket p{};
+    p.kind = o.conv ? KismetOpKind::Conversation : KismetOpKind::Matinee;
+    p.hostActivateCount = Field<int32_t>(o.op, SeqOp_ActivateCount);
+    const std::string path = eb.FullPath(o.op, 12);
+    CopyToField(p.path, path);
+    p.pathHash = Fnv1a32(p.path);
+    // v0.18.61: in hubs an ambient op (the Citadel's news screens, every 3-10 s) goes to nobody; it was logged as sent anyway
+    if (!SendOpPacket(p, o.op)) return;
+    Log(std::string("CutsceneWatch: told clients the host started ") + (o.conv ? "conversation op " : "cutscene ") + path);
+}
+
+std::string CutsceneWatch::SetOpLag(double seconds) {
+    if (!NetManager::Get().IsClient()) return "a client only";
+    if (!(seconds > 0.0 && seconds <= 120.0)) return "seconds 0.1-120";
+    m_opLagMs = seconds * 1000.0;
+    return "armed: the host's next conversation op is held " + std::to_string(static_cast<int>(seconds * 1000.0)) + " ms";
+}
+
+bool CutsceneWatch::LagHold(const uint8_t* data, size_t size) {
+    if (m_lagReleasing || !data || size == 0) return false;
+    if (m_laggedOps.empty()) {
+        // armed: the hold starts with the host's next conversation op (v0.18.73), or with a host event of the same talk
+        // that comes first (000797: BioSeqEvt_Conversation started the talk here before the op arrived)
+        if (m_opLagMs <= 0.0) return false;
+        const PacketType t = static_cast<PacketType>(data[0]);
+        bool start = false;
+        std::string what;
+        if (t == PacketType::KismetOpStart && size >= sizeof(KismetOpStartPacket)) {
+            const auto* p = reinterpret_cast<const KismetOpStartPacket*>(data);
+            start = p->kind == KismetOpKind::Conversation;
+            what = "conversation op " + SafeString(p->path);
+        } else if (t == PacketType::KismetEventFired && size >= sizeof(KismetEventPacket)) {
+            const auto* p = reinterpret_cast<const KismetEventPacket*>(data);
+            const std::string path = SafeString(p->path);
+            start = path.find("Conversation") != std::string::npos;
+            what = "event " + path;
+        }
+        if (!start) return false;
+        m_laggedDueMs = EngineBridge::NowMs() + m_opLagMs;
+        m_opLagMs = 0.0;
+        Log("CutsceneWatch: oplag: holding the host's Kismet from its " + what + " for " +
+            std::to_string(static_cast<int>(m_laggedDueMs - EngineBridge::NowMs())) + " ms");
+    }
+    m_laggedOps.emplace_back(data, data + size);
+    return true;
+}
+
+void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
+    PendingStart ps;
+    ps.path = SafeString(p.path);
+    ps.hash = p.pathHash;
+    ps.kind = static_cast<uint8_t>(p.kind);
+    ps.input = p.inputIndex;                        // v0.18.0 (protocol 431)
+    ps.hostCount = p.hostActivateCount;             // v0.18.101
+    ps.arrivedMs = EngineBridge::NowMs();
+    if (ps.kind == static_cast<uint8_t>(KismetOpKind::Op) && ps.input != kOpInputUnknown)   // v0.18.6 (T8.3)
+        m_hostOpInput[ps.hash] = HostOpState{ ps.input, ps.arrivedMs };
+    m_hostStartMs[ps.hash] = ps.arrivedMs;          // v0.18.4 (S3.3)
+    {                                               // v0.21.2: the host went through an airlock or decontamination
+        std::string low = ps.path;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if ((low.find("airlock") != std::string::npos || low.find("decon") != std::string::npos) && !GalaxyHelm::Get().WePilot()) {   // v0.21.16: not a pilot
+            if (m_pullArmMs <= 0) Log("CutsceneWatch: the host uses an airlock or decontamination (" + ps.path + "); a far-away player is pulled through after it");
+            m_pullArmMs = ps.arrivedMs;
+            m_pullPath = ps.path;
+        }
+    }
+    m_starts.push_back(ps);
+    if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
+}
+
+void CutsceneWatch::ClientApplyOpStarts(double now) {
+    if (m_starts.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    WorldSync& ws = WorldSync::Get();
+    std::vector<PendingStart> keep;
+    for (PendingStart& ps : m_starts) {
+        const char* kind = ps.kind == 2 ? "conversation op" : ps.kind == 3 ? "op" : "cutscene";
+        if (!ps.op) {                                   // find it among the ops we watch (same path on both machines)
+            for (auto& o : m_ops)
+                if (Alive(o) && Fnv1a32(eb.FullPath(o.op, 12).c_str()) == ps.hash) { ps.op = o.op; break; }
+            // v0.18.15 (L9): an op we don't watch (the level's flashlight handler) is found by its path
+            if (!ps.op && !ps.byPathTried && ps.kind == static_cast<uint8_t>(KismetOpKind::Op) && now - ps.arrivedMs > 200.0) {
+                ps.byPathTried = true;                      // a whole GObjects walk: once per start
+                UObject* byPath = eb.FindObjectByPath(ps.path, "SequenceOp");
+                if (byPath && !eb.IsPendingKill(byPath)) ps.op = byPath;
+            }
+            if (!ps.op) {
+                // v0.18.15 (WORKLIST_2026-10-25 L6.3, the Normandy summit: "was not found here; not started" 30 times): the op's
+                // level isn't loaded here (in hubs clients don't follow the host's streaming); stream it in and wait for it
+                if (ps.streamAskedMs <= 0 && now - ps.arrivedMs > 500.0) AskLevelFor(ps, kind, now);
+                const double ttl = ps.streamAskedMs > 0 ? ps.streamAskedMs + kStreamStartTtlMs : ps.arrivedMs + kOpStartTtlMs;
+                if (now > ttl) Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + " was not found here; not started" +
+                                   (ps.streamAskedMs > 0 ? " (its level was asked for " + std::to_string(static_cast<int>((now - ps.streamAskedMs) / 1000)) + " s ago)" : ""));
+                else keep.push_back(ps);
+                continue;
+            }
+            ps.countAtArrival = Field<int32_t>(ps.op, SeqOp_ActivateCount);
+            // v0.18.0: our own Kismet ran it just before the host's start arrived (a mirrored event, a touch).
+            if (Op* o = FindOp(ps.op)) ps.ranJustBefore = o->lastRunMs > 0 && ps.arrivedMs - o->lastRunMs < 3000.0;
+            // v0.18.101 (QA 000945/000950/000994's op net: the power tutorial's SetObjective_1, SetInt_0 and Gate_6 ran twice here):
+            // our own chain had run the op ~6 s before the host's start came (we were ahead), past the 3 s above, and the start
+            // ran it again. ActivateCount counts the run at Activated on both screens (the host sends its count with the start);
+            // ours, less our own put-backs, at or above the host's means we already ran it as often.
+            {
+                auto pb = m_putBacks.find(ps.op);
+                const int32_t ours = ps.countAtArrival - (pb == m_putBacks.end() ? 0 : pb->second);
+                ps.ranAsOften = ps.hostCount > 0 && ours >= ps.hostCount;
+                if (ps.ranAsOften && m_asOftenLogs < 30) {
+                    ++m_asOftenLogs;
+                    Log(std::string("CutsceneWatch: the host's op ") + ps.path + ": our own Kismet already ran it as often (here " + std::to_string(ours) +
+                        ", host " + std::to_string(ps.hostCount) + "); not started again");
+                }
+            }
+        }
+        if (eb.IsPendingKill(ps.op)) {
+            // v0.18.15 (L6.2, the computer room: black for 7 s while 625ScenePrep came back): its level comes back in; we wait
+            if (ps.streamAskedMs <= 0) {
+                Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + " was unloaded here; asking for its level back");
+                ps.op = nullptr;
+                AskLevelFor(ps, kind, now);
+                keep.push_back(ps);
+            } else {
+                Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + " was unloaded here");
+            }
+            continue;
+        }
+        // Our own Kismet (or the mirrored event) ran it: nothing to do. v0.18.8b (22c M4): but a flashlight our own run put
+        // in the other state goes to the host's
+        if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore || ps.ranAsOften) {
+            if (ps.input <= 1 && eb.IsA(ps.op, "SFXSeqAct_AttachWeaponFlashlight")) {
+                Parms::ForceActivateInput f{ ps.input };
+                const bool ok = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
+                m_ourStartMs[ps.op] = now;
+                m_lightCheckAtMs = now + 300.0;
+                Log("CutsceneWatch: our own flashlight handler ran " + ps.path + "; put to the host's " + (ps.input == 0 ? "on" : "off") + ": " + (ok ? "OK" : "FAILED"));
+            }
+            continue;
+        }
+        // v0.18.6 (T8.1): a conversation starts almost at once (its player-only triggers fire only on the host now, so
+        // ours won't start it); other ops still give our own chain 1.5 s.
+        const bool prompt = ps.kind == 2 || eb.IsA(ps.op, "SFXSeqAct_DummyWeaponFire");   // conversations and scripted shots
+        if (now - ps.arrivedMs < (prompt ? kConvStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
+        const bool isInterp = eb.IsA(ps.op, "SeqAct_Interp");
+        // v0.18.6 (T9): the host's scripted shots play here as effects only (the host's shots did the damage)
+        if (eb.IsA(ps.op, "SFXSeqAct_DummyWeaponFire")) Field<uint32_t>(ps.op, DummyFire_Flags184) |= DummyFire_bSuppressDamage;
+        int input = ps.input;
+        if (input == kOpInputUnknown) input = isInterp ? 0 : std::max(0, InputByName(ps.op, "Toggle"));   // v0.18.0: unknown = Play / Toggle
+        auto& ins = Field<TArray<uint8_t>>(ps.op, SeqOp_InputLinks);
+        if (!ins.Data || input >= ins.Count) { Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": input " + std::to_string(input) + " doesn't exist here"); continue; }
+        std::string skip;
+        if (ps.kind != 2 && isInterp && input == 0 && (Field<uint32_t>(ps.op, Interp_Flags) & Interp_bIsPlaying)) skip = "it is already playing here";
+        else if (ps.kind == 2 && ws.LocalConversationRunning()) skip = "a conversation is already running here";
+        // v0.18.22 (WORKLIST_2026-10-27 S7: 21:48:45 "the host's hub scene with Liara T'Soni: we keep walking (banner)", then the
+        // conversation started here anyway and stayed 2-3 lines behind): a player told to keep walking doesn't play it
+        else if (ps.kind == 2 && InHub() && HubSceneNotWatching()) skip = "we were told to keep walking (the host's hub scene isn't ours to watch)";
+        // v0.21.16 (ME3 people session 26 Nov, crash 1 at 22:23:03: the host's war room guard scene and its airlock SecurityScan
+        // started here while we flew the galaxy map; the scan took our Shepard, the CIC and galaxy map levels streamed under
+        // the open map, and the game crashed at MassEffect3.exe+0xa093a5): a pilot's map is never left for a host hub scene
+        else if (InHub() && GalaxyHelm::Get().WePilot()) skip = "we fly the galaxy map (a host hub scene doesn't take a pilot)";
+        // v0.18.4 (WORKLIST_2026-10-20d S3.2, Garrus's "busy calibrating" line played twice): a short line the host has
+        // already finished isn't started here after it
+        // v0.18.6 (T8.1): only a start that waited (our world was still settling) and whose conversation the host has ended
+        // since; a fresh one plays even before the host's dialogue state arrives (barks never send one).
+        else if (ps.kind == 2 && now - ps.arrivedMs > 3000.0 && !ws.RemoteDialogue().active) skip = "the host's conversation is already over";
+        if (!skip.empty()) { Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here, " + skip); continue; }
+        // v0.18.15 (L6.1, the Liara intro black on both clients for a minute): before a host scene starts here, every level the
+        // host shows is shown here too (its cameras and actors are in them); the levels here are logged
+        if (ps.kind != 3) {
+            const int shown = ws.ShowHostVisibleLevels(("the host's " + std::string(kind) + " " + eb.NameWithNumber(ps.op)).c_str());
+            if (m_sceneLevelLogs++ < 20)
+                Log(std::string("CutsceneWatch: levels shown here at the host's ") + kind + " " + eb.NameWithNumber(ps.op) + " (" + std::to_string(shown) +
+                    " just asked for): " + ws.VisibleLevelsHere());
+        }
+        std::string bound;
+        auto bit = m_binds.find(ps.hash);
+        if (bit != m_binds.end() && isInterp) {     // v0.18.0 (P2.1): the groups our trigger chain didn't fill
+            const int n = ApplyBindings(ps.op, bit->second);
+            if (n) bound = "; " + std::to_string(n) + " groups bound to the host's actors";
+        }
+        // v0.21.46 (automation item 5): the v0.21.16 fix (crash 1) holds: no host hub scene starts here under our open galaxy map
+        // (game modes 11 Galaxy, 12 Orbital, 13 MultiLand)
+        if (InHub()) {
+            const int gm = eb.CurrentGameMode();
+            COOP_EXPECT_MSG(gm < 11 || gm > 13, "V2116-1", std::string("the host's ") + kind + " " + ps.path + " starts here in galaxy map game mode " + std::to_string(gm));
+        }
+        Parms::ForceActivateInput f{ input };
+        const bool called = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
+        m_ourStartMs[ps.op] = now;                  // v0.18.4 (S3.3)
+        if (called && ps.kind == static_cast<uint8_t>(KismetOpKind::Conversation)) ws.NoteHostConversationStarted();   // v0.21.2 (S7)
+        if (called && bit != m_binds.end() && isInterp) {   // v0.18.22 (S6)
+            std::string shown;
+            if (ShowHostShownGroups(ps.op, bit->second, shown)) bound += "; shown as on the host:" + shown;
+        }
+        if (called && isInterp && m_showWatch.size() < 16) m_showWatch.push_back(ShowWatch{ ps.op, ps.hash, now + 8000.0 });   // v0.18.24 (O1)
+        const std::string inName = EngineBridge::FStringToUtf8(Field<FStringRaw>(ins.Data + static_cast<size_t>(input) * SeqInputLink_Stride, 0));
+        Log(std::string("CutsceneWatch: started the host's ") + kind + " " + ps.path + " here on input " + std::to_string(input) +
+            (inName.empty() ? "" : " (" + inName + ")") + " (its trigger didn't run here " +
+            std::to_string(static_cast<int>(now - ps.arrivedMs)) + " ms after the host's start): " + (called ? "OK" : "FAILED") + bound);
+    }
+    m_starts.swap(keep);
+}
+
+// v0.17.0 (P2.5): a matinee or attach of our own Kismet that takes the squadmate we control. A lend (the host's story
+// needs it) is handled by SquadStoryBorrow; outside one, the matinee is stopped (input "Stop", checked by name) and an
+// attach is undone (SetBase(None), walking again).
+void CutsceneWatch::GuardPossessed(Op& o) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    if (!mine || eb.IsPendingKill(mine)) return;
+    std::string what;
+    if (o.interp) {
+        bool ours = false;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48) && !ours; ++i) {
+            UObject* gi = groups.Data[i];
+            if (gi && IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) && Field<UObject*>(gi, InterpGroupInst_GroupActor) == mine) ours = true;
+        }
+        if (!ours || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) return;
+        // v0.18.0 (P2.3, 20:59:04: stopping promar_level09_b_d's director matinee stopped the turret and its camera too): a
+        // director cutscene plays (the host's story lends the squadmate); a one-shot plays too. Only looping routes stop.
+        if (IsCinematic(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bLooping)) {
+            if (m_guardLogs++ < 40)
+                Log(std::string("CutsceneWatch: our ") + (IsCinematic(o) ? "cutscene " : "one-shot matinee ") + eb.FullPath(o.op, 12) +
+                    " takes the squadmate we control (" + eb.NameWithNumber(mine) + "); it plays");
+            return;
+        }
+        // Stop: the input whose description is "Stop" (UE3's order is Play, Reverse, Stop, Pause, Change Dir)
+        auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+        int stopIdx = -1;
+        for (int i = 0; ins.Data && i < std::min(ins.Count, 8) && stopIdx < 0; ++i)
+            if (EngineBridge::FStringToUtf8(Field<FStringRaw>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, 0)) == "Stop") stopIdx = i;
+        if (stopIdx < 0) { what = "it has no Stop input; left running"; }
+        else {
+            Parms::ForceActivateInput f{ stopIdx };
+            what = std::string("stopped it: ") + (eb.Call(o.op, "ForceActivateInput", "SequenceOp", &f) ? "OK" : "FAILED");
+            SquadManager::Get().ScheduleAnimCheck(mine, "after our guard stopped " + eb.NameWithNumber(o.op));   // v0.18.6 (T3)
+        }
+    } else {
+        // v0.18.15 (WORKLIST_2026-10-25 L1; docs/research/ME3_DUMP_FINDINGS_2026-10-25.md §1): the power tutorial's
+        // SeqAct_AttachToActor_0 moves the objective marker (Attachment) onto a trooper in cover (Target) every 0.5 s and
+        // never touches the squadmate; this guard took Liara's floor (BlockingVolume_248) for an attach base and detached her
+        // at every run, with her in cover, until the game crashed. The Attachment is what gets based on the Target (the
+        // turret's attach puts its aim point on the player's chest). So: act only when our pawn is one of the op's
+        // Attachment objects, never when it is a Target, and only when our base is one of its Targets; floors never count.
+        std::vector<UObject*> attach, targets;
+        bool attachPlayer = false, targetPlayer = false;
+        LinkObjects(o.op, "Attachment", attach, attachPlayer);
+        LinkObjects(o.op, "Target", targets, targetPlayer);
+        AController* ctl = eb.ControllerOf(mine);
+        auto has = [&](const std::vector<UObject*>& v) {
+            return std::find(v.begin(), v.end(), static_cast<UObject*>(mine)) != v.end() || (ctl && std::find(v.begin(), v.end(), static_cast<UObject*>(ctl)) != v.end());
+        };
+        if (!(attachPlayer || has(attach)) || targetPlayer || has(targets)) return;
+        UObject* base = Field<UObject*>(mine, Actor_Base);
+        if (!base || eb.IsA(base, "Pawn") || eb.IsA(base, "InterpActor") || eb.IsA(base, "Vehicle")) return;   // floors/movers are fine
+        if (eb.IsA(base, "WorldInfo") || eb.IsA(base, "Volume") || eb.IsA(base, "StaticMeshActorBase") || eb.IsA(base, "Terrain") ||
+            eb.IsA(base, "StaticMeshCollectionActor"))
+            return;                                   // a floor is never "taken"
+        if (!targets.empty() && std::find(targets.begin(), targets.end(), base) == targets.end()) return;
+        // v0.18.15 (WORKLIST_2026-10-25 L1: Player 3's crash in the power tutorial came while Liara was in cover and being
+        // detached every 0.5 s): never detach a squadmate in cover; it leaves cover first
+        if (eb.IsA(mine, "BioPawn") && Field<UObject*>(mine, BioPawn_CurrentLink)) eb.Call(mine, "LeaveCover", "BioPawn", nullptr);
+        Parms::SetBase b{};
+        eb.Call(mine, "SetBase", "Actor", &b);
+        Parms::SetPhysics ph{ PHYS_Falling, {} };
+        eb.Call(mine, "SetPhysics", "Actor", &ph);
+        what = "detached it from " + eb.NameWithNumber(base);
+        // v0.18.8b (WORKLIST_2026-10-22c S1: the power tutorial's SeqAct_AttachToActor_0 re-attached Liara every 0.4 s, 30
+        // detaches in 12 s while she went in and out of cover, then Player 3's game crashed in its own script): a second
+        // detach for the same op within 10 s blocks that op here from then on.
+        const double now = EngineBridge::NowMs();
+        auto& times = m_attachFights[o.op];
+        times.push_back(now);
+        while (!times.empty() && now - times.front() > 10000.0) times.erase(times.begin());
+        if (times.size() >= 2 && m_blockedAttach.insert(o.op).second) {
+            what += "; it took it again within 10 s, so this attach is skipped in our game from now on (the host's runs as usual)";
+            // v0.18.15 (L1: the skip didn't hold, 40 attaches in 20 s): SeqAct_AttachToActor attaches in native code, which
+            // skipping the script event doesn't stop; a disabled input link is never activated by the sequence
+            what += "; its inputs disabled here: " + std::to_string(DisableInputs(o.op));
+            Log(std::string("CutsceneWatch: our ") + eb.Name(eb.ClassOf(o.op)) + " " + eb.FullPath(o.op, 12) + " keeps taking the squadmate we control (" +
+                eb.NameWithNumber(mine) + "); " + what);
+            return;
+        }
+    }
+    if (m_guardLogs++ < 40)
+        Log(std::string("CutsceneWatch: our ") + eb.Name(eb.ClassOf(o.op)) + " " + eb.FullPath(o.op, 12) + " took the squadmate we control (" +
+            eb.NameWithNumber(mine) + "); " + what);
+}
+
+// ---- v0.18.0 (protocol 431): every op that changes the world, with its input, and the actors of matinee groups -------
+CutsceneWatch::Op* CutsceneWatch::FindOp(UObject* op) {
+    auto it = m_byPtr.find(op);
+    return (it != m_byPtr.end() && it->second < m_ops.size() && m_ops[it->second].op == op) ? &m_ops[it->second] : nullptr;
+}
+
+// v0.18.15 (L6.2/L6.3): the level a host op lives in (the first part of its path, e.g. biod_nor_204kro001_intro), streamed
+// in here; a scene whose path names no level of ours brings in every level the host shows instead.
+void CutsceneWatch::AskLevelFor(PendingStart& ps, const char* kind, double now) {
+    ps.streamAskedMs = now;
+    WorldSync& ws = WorldSync::Get();
+    const std::string pkg = ps.path.substr(0, ps.path.find('.'));
+    const int r = ws.StreamInLevel(pkg, (std::string("the host's ") + kind).c_str());
+    int shown = 0;
+    if (r < 0 && ps.kind != 3) shown = ws.ShowHostVisibleLevels((std::string("the host's ") + kind + " " + ps.path).c_str());
+    Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + " isn't here yet: " +
+        (r > 0 ? "its level " + pkg + " is streaming in" : r == 0 ? "its level " + pkg + " is loaded already" :
+         shown ? std::to_string(shown) + " of the host's levels asked for" : pkg + " isn't one of our levels") +
+        "; waiting up to " + std::to_string(static_cast<int>(kStreamStartTtlMs / 1000)) + " s");
+}
+
+std::string CutsceneWatch::SceneLoadLine() const {
+    const double now = EngineBridge::NowMs();
+    for (const PendingStart& ps : m_starts)
+        if (ps.kind != 3 && ps.streamAskedMs > 0 && now - ps.streamAskedMs < kStreamStartTtlMs) return "Loading the host's scene...";
+    return std::string();
+}
+
+// v0.18.15 (L1): the objects an op's variable link (by its description) holds: object variables and object lists; a
+// SeqVar_Player (the local player's pawn, on a client the squadmate it plays) sets `player`. Named variables resolve at run
+// time and aren't followed (an attach through one never counts as ours).
+void CutsceneWatch::LinkObjects(UObject* op, const char* desc, std::vector<UObject*>& out, bool& player) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < std::min(links.Count, 24); ++l) {
+        const uint8_t* link = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        if (EngineBridge::FStringToUtf8(Field<FStringRaw>(link, SeqVarLink_LinkDesc)) != desc) continue;
+        auto& vars = Field<TArray<UObject*>>(link, SeqVarLink_LinkedVariables);
+        for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) {
+            UObject* var = vars.Data[v];
+            if (!var || !eb.IsLiveObject(var)) continue;
+            if (eb.IsA(var, "SeqVar_Player")) { player = true; continue; }
+            if (eb.IsA(var, "SeqVar_ObjectList")) {
+                auto& list = Field<TArray<UObject*>>(var, SeqVarObjectList_ObjList);
+                for (int k = 0; list.Data && k < std::min(list.Count, 32); ++k) if (list.Data[k]) out.push_back(list.Data[k]);
+                continue;
+            }
+            if (eb.IsA(var, "SeqVar_Object"))
+                if (UObject* obj = Field<UObject*>(var, SeqVarObject_ObjValue)) out.push_back(obj);
+        }
+    }
+}
+
+int CutsceneWatch::DisableInputs(UObject* op) {
+    auto& ins = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
+    int n = 0;
+    for (int i = 0; ins.Data && i < std::min(ins.Count, 8); ++i, ++n) {
+        uint8_t* link = ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride;
+        uint32_t& flags = Field<uint32_t>(link, SeqInputLink_Flags);
+        flags = (flags | SeqInputLink_bDisabled) & ~SeqInputLink_bHasImpulse;
+        Field<int32_t>(link, SeqInputLink_QueuedActivations) = 0;
+    }
+    return n;
+}
+
+int CutsceneWatch::InputByName(UObject* op, const char* name) {
+    auto& ins = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
+    for (int i = 0; ins.Data && i < std::min(ins.Count, 8); ++i)
+        if (EngineBridge::FStringToUtf8(Field<FStringRaw>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, 0)) == name) return i;
+    return -1;
+}
+
+// Called from the ProcessEvent detour before SequenceOp.Activated runs: the input that fired still has its impulse.
+void CutsceneWatch::OnOpActivated(UObject* op) {
+    NetManager& net = NetManager::Get();
+    if (!net.IsHost()) return;
+    if (net.IsActive()) {                       // v0.18.0 (P5.1): every op, for the game-over line
+        if (!m_sawAnyActivated) {
+            m_sawAnyActivated = true;
+            Log("CutsceneWatch: SequenceOp.Activated reaches the hook (first op: " + std::string(EngineBridge::Get().Name(EngineBridge::Get().ClassOf(op))) + " " +
+                EngineBridge::Get().FullPath(op, 12) + ")");
+        }
+        m_recent[m_recentHead] = Recent{ op, EngineBridge::NowMs() };
+        m_recentHead = (m_recentHead + 1) % 64;
+        EngineBridge& eb = EngineBridge::Get();
+        std::string cls = eb.Name(eb.ClassOf(op));
+        for (auto& ch : cls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if ((cls.find("fail") != std::string::npos || cls.find("gameover") != std::string::npos || cls.find("endgame") != std::string::npos) && m_failLogs < 20) {
+            ++m_failLogs;
+            Log(std::string("CutsceneWatch: host Kismet ran ") + eb.Name(eb.ClassOf(op)) + " " + eb.FullPath(op, 12) + " (a fail / game-over action)");
+        }
+        // v0.18.15 (WORKLIST_2026-10-25, the user: "clients probably should just watch in this room"): an op of a sequence named
+        // for the decontamination room keeps the co-op players watching (SquadManager lends every claimed squadmate)
+        if (UObject* parent = Field<UObject*>(op, SeqObj_ParentSequence)) {
+            const char* seq = eb.Name(parent);
+            if (seq && (strstr(seq, "Decontamination") || strstr(seq, "decontamination")))
+                SquadManager::Get().NoteWatchedSection("the decontamination room", op);
+        }
+    }
+    // v0.18.40 (ME3 QA 000534, W38-3: the airlock talk started while no client was connected, so HostSendOp never ran and a
+    // player joining during it got no op): the last mission conversation op is remembered with or without clients
+    if (net.ConnectedClientCount() == 0) {
+        // the op index isn't built without clients (Tick is idle), so the class decides, as the scan's isConv does
+        EngineBridge& ceb = EngineBridge::Get();
+        const char* ccls = ceb.Name(ceb.ClassOf(op));
+        if (ceb.InMission() && !InHub() && ccls && strstr(ccls, "StartConversation") && ceb.IsA(op, "SFXSeqAct_StartAmbientConv")) {
+            {
+                uint8_t in = kOpInputUnknown;
+                auto& cins = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
+                for (int i = 0; cins.Data && i < std::min(cins.Count, 16); ++i)
+                    if (Field<uint32_t>(cins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) & SeqInputLink_bHasImpulse) { in = static_cast<uint8_t>(i); break; }
+                m_lastConvOp = op; m_lastConvInput = in; m_lastConvMs = EngineBridge::NowMs();
+                Log("CutsceneWatch: no client connected; remembered the host's conversation op " + EngineBridge::Get().FullPath(op, 12) +
+                    " (input " + (in == kOpInputUnknown ? std::string("?") : std::to_string(in)) + ") for a player who joins during it");
+            }
+        }
+        return;
+    }
+    if (m_activated.size() >= 128) return;
+    Op* o = FindOp(op);
+    if (!o || !(o->toggle || o->interp || o->conv || o->dummyFire)) return;   // v0.18.6 (T8.1, T9): conversations, scripted shots too
+    if (!m_sawActivated)   // v0.18.0 (X5): the question the one-PC run answers
+        Log("CutsceneWatch: SequenceOp.Activated reaches the hook (first watched op: " + std::string(EngineBridge::Get().Name(EngineBridge::Get().ClassOf(op))) + ")");
+    m_sawActivated = true;
+    uint8_t input = kOpInputUnknown;
+    auto& ins = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
+    for (int i = 0; ins.Data && i < std::min(ins.Count, 16); ++i)
+        if (Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) & SeqInputLink_bHasImpulse) { input = static_cast<uint8_t>(i); break; }
+    m_activated.emplace_back(op, input);
+}
+
+// A plain matinee worth mirroring moves or shows a world actor (lift, truck, tram, door, glass, laser); one that only
+// animates pawns is an AI route and stays local.
+bool CutsceneWatch::MovesWorldActors(UObject* interp) const {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& groups = Field<TArray<UObject*>>(interp, Interp_GroupInst);
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+        UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+        if (a && !eb.IsPendingKill(a) && eb.IsA(a, "Actor") && !eb.IsA(a, "Pawn") && !eb.IsA(a, "Controller")) return true;
+    }
+    // Not set up yet: look at what its variable links hold.
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    auto& links = Field<TArray<uint8_t>>(interp, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < std::min(links.Count, 24); ++l) {
+        auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(l) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+        for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) {
+            UObject* var = vars.Data[v];
+            if (!var || !objVar || !eb.IsA(var, objVar) || eb.IsA(var, "SeqVar_Player")) continue;
+            UObject* a = Field<UObject*>(var, SeqVarObject_ObjValue);
+            if (a && !eb.IsPendingKill(a) && eb.IsA(a, "Actor") && !eb.IsA(a, "Pawn") && !eb.IsA(a, "Controller")) return true;
+        }
+    }
+    return false;
+}
+
+// v0.21.12 (A1): see the header. The first pick is an op whose conversation it is and that has run (ActivateCount > 0)
+void CutsceneWatch::HostConvFallbackTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    WorldSync& ws = WorldSync::Get();
+    UObject* running = ws.LocalConversationRunning() ? ws.LocalConversationData() : nullptr;
+    if (running != m_fbConv) { m_fbConv = running; m_fbSinceMs = now; m_fbDone = false; }
+    if (!running || m_fbDone || now - m_fbSinceMs < 1000.0) return;
+    m_fbDone = true;
+    const bool sentIt = m_lastConvOp && eb.IsLiveObject(m_lastConvOp) && !eb.IsPendingKill(m_lastConvOp) &&
+                        eb.IsA(m_lastConvOp, "SFXSeqAct_StartAmbientConv") && Field<UObject*>(m_lastConvOp, StartAmbientConv_Conv) == running &&
+                        now - m_lastConvMs < 60000.0;
+    if (sentIt) return;
+    UObject* pick = nullptr;
+    int matches = 0;
+    for (auto& o : m_ops) {
+        if (!o.conv || !Alive(o) || !eb.IsA(o.op, "SFXSeqAct_StartAmbientConv") || Field<UObject*>(o.op, StartAmbientConv_Conv) != running) continue;
+        ++matches;
+        if (!pick || (Field<int32_t>(o.op, SeqOp_ActivateCount) > 0 && Field<int32_t>(pick, SeqOp_ActivateCount) == 0)) pick = o.op;
+    }
+    const int32_t resref = Field<int32_t>(running, Conversation_ResRefID);
+    if (!pick) {
+        if (m_fbLogs++ < 20) Log("CutsceneWatch: the host's conversation " + std::to_string(resref) + " runs and no conversation op of ours was sent for it; none found by the conversation either");
+        return;
+    }
+    m_lastSentMs.erase(pick);
+    HostSendOp(pick, static_cast<uint8_t>(KismetOpKind::Conversation), 0, now, true);
+    if (m_fbLogs++ < 20)
+        Log("CutsceneWatch: the host's conversation " + std::to_string(resref) + " started without its op's Activated (an input into an op already active?): found " +
+            eb.FullPath(pick, 12) + " by the conversation (count " + std::to_string(Field<int32_t>(pick, SeqOp_ActivateCount)) + ", " +
+            std::to_string(matches) + " match) and sent it (input 0, count unknown)");
+}
+
+void CutsceneWatch::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now, bool countUnknown) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto last = m_lastSentMs.find(op);
+    // v0.18.25 (e16, the 25 Oct session: a late joiner got only the turret's "Stop Firing", never a "Start Firing"): one
+    // start per activation and input; a Stop and the next Start of a burst come within 300 ms and both go out
+    auto lastIn = m_lastSentInput.find(op);
+    const bool sameInput = lastIn != m_lastSentInput.end() && lastIn->second == input;
+    if (last != m_lastSentMs.end() && now - last->second < 300.0 && sameInput) return;
+    m_lastSentMs[op] = now;
+    m_lastSentInput[op] = input;
+    KismetOpStartPacket p{};
+    p.kind = static_cast<KismetOpKind>(kind);
+    p.inputIndex = input;
+    p.hostActivateCount = countUnknown ? 0 : Field<int32_t>(op, SeqOp_ActivateCount);   // v0.21.12 (A1): 0 = unknown (no "ran as often")
+    const std::string path = eb.FullPath(op, 12);
+    CopyToField(p.path, path);
+    p.pathHash = Fnv1a32(p.path);
+    const bool sent = SendOpPacket(p, op);   // v0.18.107 (QA 001040): false when no client gets it (a hub op nobody watches)
+    // v0.18.15 (L9, L11): the last state of the ops a player who loads in later must get (a turret firing, the flashlight)
+    if (eb.IsA(op, "SFXSeqAct_DummyWeaponFire") || eb.IsA(op, "SFXSeqAct_AttachWeaponFlashlight"))
+        m_opStates[op] = OpState{ kind, input, now };
+    if (kind == static_cast<uint8_t>(KismetOpKind::Conversation)) { m_lastConvOp = op; m_lastConvInput = input; m_lastConvMs = now; }   // v0.18.38
+    if (m_logs < kMaxLogsPerMap) {
+        ++m_logs;
+        Log(std::string(sent ? "CutsceneWatch: told clients the host started " : "CutsceneWatch: no client gets the host's start of ") +
+            eb.Name(eb.ClassOf(op)) + " " + path + " (input " + (input == kOpInputUnknown ? std::string("?") : std::to_string(input)) + ")");
+    }
+}
+
+// v0.18.15 (WORKLIST_2026-10-25 L9: the host's flashlight runs from touch events never reached the clients, whose own touch
+// copies do nothing; the op wasn't among the watched ones there): the host sends every run of the level's flashlight op itself
+void CutsceneWatch::HostSendFlashlight(UObject* op, bool on) {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!net.IsHost() || net.ConnectedClientCount() == 0 || !op || !eb.InMission()) return;
+    HostSendOp(op, static_cast<uint8_t>(KismetOpKind::Op), on ? 0 : 1, EngineBridge::NowMs());
+}
+
+// v0.18.15 (L11: Player 2, who joined at 00:06:31, got only the turret's "Stop Firing", never a "Start Firing"): a client whose
+// world just loaded (its plot resync request) gets the current state of the host's state ops: a turret still firing, the
+// level's flashlight
+void CutsceneWatch::SendOpCatchUp(uint8_t slot) {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    std::string names;
+    int n = 0;
+    for (const auto& [op, st] : m_opStates) {
+        if (!eb.IsLiveObject(op) || eb.IsPendingKill(op) || now - st.ms > 600000.0) continue;
+        if (eb.IsA(op, "SFXSeqAct_DummyWeaponFire") && st.input != 0) continue;   // stopped: nothing to catch up
+        KismetOpStartPacket p{};
+        p.kind = static_cast<KismetOpKind>(st.kind);
+        p.inputIndex = st.input;
+        p.hostActivateCount = Field<int32_t>(op, SeqOp_ActivateCount);
+        const std::string path = eb.FullPath(op, 12);
+        CopyToField(p.path, path);
+        p.pathHash = Fnv1a32(p.path);
+        NetManager::Get().SendToSlot(slot, CH_WORLD, p, true);
+        names += " " + eb.NameWithNumber(op) + "(" + std::to_string(st.input) + ")";
+        ++n;
+    }
+    if (n) Log("CutsceneWatch: Player " + std::to_string(slot + 1) + "'s world loaded: sent the current state of " + std::to_string(n) + " op(s):" + names);
+    // v0.18.38 (ME3 QA 000516: a client that joined during the airlock talk got the talk's matinees but never its conversation,
+    // so its lines and wheel never ran and the host's picks were "never reached here"): the conversation op the host's running
+    // conversation came from is sent again to a player whose world just loaded; its game starts the talk from the beginning
+    // and the catch-up (CatchUpConversation) skips it to the host's line. Missions only (hub talks have their own watchers).
+    UObject* conv = nullptr;
+    std::string why;
+    // v0.18.107 (WORKLIST_2026-11-10 S3, KroGru 9 Nov 21:30:22: both clients loaded into the host's arrival conversation
+    // krogru_shuttle_in, which the map started while the host's world was still loading, so no op was remembered; the clients
+    // played in combat through 13 of its matinees): the op is found by the conversation that runs now (an
+    // SFXSeqAct_StartAmbientConv whose Conv it is), and sent as below.
+    if (!m_lastConvOp && !InHub() && WorldSync::Get().LocalConversationRunning()) {
+        UObject* running = WorldSync::Get().LocalConversationData();
+        UClass* convCls = eb.FindClass("SFXSeqAct_StartAmbientConv");
+        TArray<UObject*>* objs = eb.GObjects();
+        for (int32_t i = 0; running && convCls && objs && objs->Data && i < objs->Count; ++i) {
+            UObject* op = objs->Data[i];
+            if (!op || !eb.IsA(op, convCls) || eb.IsPendingKill(op) || Field<UObject*>(op, StartAmbientConv_Conv) != running) continue;
+            m_lastConvOp = op;
+            m_lastConvInput = 0;
+            m_lastConvMs = now;
+            Log("CutsceneWatch: Player " + std::to_string(slot + 1) + "'s world loaded during a host conversation no op was seen for; found its op " +
+                eb.FullPath(op, 12) + " by the conversation that runs (input 0)");
+            break;
+        }
+    }
+    if (!m_lastConvOp) {   // v0.18.40 (000534): was silent
+        if (WorldSync::Get().LocalConversationRunning())
+            Log("CutsceneWatch: Player " + std::to_string(slot + 1) + "'s world loaded during a host conversation, but no conversation op was seen on this map");
+        return;
+    }
+    if (InHub()) why = "a hub";
+    else if (!eb.IsLiveObject(m_lastConvOp) || eb.IsPendingKill(m_lastConvOp) || !eb.IsA(m_lastConvOp, "SFXSeqAct_StartAmbientConv")) why = "its op is gone";
+    else if (!(conv = Field<UObject*>(m_lastConvOp, StartAmbientConv_Conv))) why = "its op has no conversation";
+    else if (WorldSync::Get().LocalConversationData() != conv) why = WorldSync::Get().LocalConversationRunning() ? "another conversation runs now" : "no conversation runs now";
+    const std::string path = eb.FullPath(m_lastConvOp, 12);
+    if (!why.empty()) {
+        Log("CutsceneWatch: Player " + std::to_string(slot + 1) + "'s world loaded; the host's last conversation op " + path + " not sent again (" + why + ")");
+        return;
+    }
+    KismetOpStartPacket p{};
+    p.kind = KismetOpKind::Conversation;
+    p.inputIndex = m_lastConvInput;
+    p.hostActivateCount = Field<int32_t>(m_lastConvOp, SeqOp_ActivateCount);
+    CopyToField(p.path, path);
+    p.pathHash = Fnv1a32(p.path);
+    NetManager::Get().SendToSlot(slot, CH_WORLD, p, true);
+    Log("CutsceneWatch: Player " + std::to_string(slot + 1) + "'s world loaded during the host's conversation " +
+        std::to_string(Field<int32_t>(conv, Conversation_ResRefID)) + ": sent its op " + path + " again (input " + std::to_string(m_lastConvInput) +
+        ", started " + std::to_string(static_cast<int>((now - m_lastConvMs) / 1000.0)) + " s ago)");
+}
+
+void CutsceneWatch::HostSendBindings(UObject* interp) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string opPath = eb.FullPath(interp, 12);
+    char pathField[kMaxKismetPath] = {0};
+    CopyToField(pathField, opPath);
+    const uint32_t hash = Fnv1a32(pathField);
+    auto& groups = Field<TArray<UObject*>>(interp, Interp_GroupInst);
+    int sent = 0;
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48) && sent < 24; ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+        UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+        UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+        if (!g || !a || eb.IsPendingKill(a) || eb.IsA(g, "InterpGroupDirector")) continue;
+        KismetOpBindPacket b{};
+        b.opPathHash = hash;
+        CopyToField(b.groupName, eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName)));
+        CopyToField(b.actorClass, std::string(eb.Name(eb.ClassOf(a))));
+        CopyToField(b.actorPath, eb.FullPath(a, 12));
+        if (eb.IsA(a, "Actor")) { const FVector at = eb.Location(static_cast<AActor*>(a)); b.posX = at.X; b.posY = at.Y; b.posZ = at.Z; }
+        if (eb.IsA(a, "Actor") && !(Field<uint32_t>(a, Actor_Flags25C) & Actor_bHidden)) b.flags |= kOpBindHostShown;   // v0.18.22 (S6)
+        if (InHub()) {                              // v0.18.2 (P6.4): the hub scene's watchers only
+            for (uint8_t s = 1; s < kMaxPlayers; ++s)
+                if (m_hostHub.active && (m_hostHub.watchers & (1u << s))) NetManager::Get().SendToSlot(s, CH_WORLD, b, true);
+        } else {
+            NetManager::Get().Broadcast(CH_WORLD, b, true);
+        }
+        ++sent;
+    }
+}
+
+void CutsceneWatch::HandleOpBind(const KismetOpBindPacket& p) {
+    std::vector<Bind>& list = m_binds[p.opPathHash];
+    const std::string group = SafeString(p.groupName);
+    // v0.18.15 (L10): one entry per actor of a group (a group can move several), the same actor updated; a new run's binds
+    // (every entry applied already) start the list over
+    bool allApplied = !list.empty();
+    for (const Bind& b : list) allApplied = allApplied && b.applied;
+    if (allApplied) list.clear();
+    for (Bind& b : list) if (b.group == group && b.actorPath == SafeString(p.actorPath)) { b.actorClass = SafeString(p.actorClass); b.pos = FVector(p.posX, p.posY, p.posZ); b.applied = false; b.hostShown = (p.flags & kOpBindHostShown) != 0; return; }
+    if (list.size() >= 32) return;
+    Bind b;
+    b.group = group;
+    b.actorPath = SafeString(p.actorPath);
+    b.actorClass = SafeString(p.actorClass);
+    b.pos = FVector(p.posX, p.posY, p.posZ);
+    b.hostShown = (p.flags & kOpBindHostShown) != 0;
+    list.push_back(b);
+    if (m_binds.size() > 256) m_binds.clear();     // a long session: the newest matter
+}
+
+// v0.18.22 (WORKLIST_2026-10-27 S6: in ANIMCUTSCENE_promar_liara_intro.SeqAct_Interp_2 the groups HMM_Grd01_/HMM_Grd02_
+// were shown on the host and "(hidden)" on both clients, so the guards chasing Liara didn't show): a group actor the host
+// showed when its matinee started is shown here once ours has started.
+void CutsceneWatch::RebindTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (net.IsHost()) {
+        std::vector<Rebind> keep;
+        for (Rebind& r : m_rebinds) {
+            if (now < r.atMs) { keep.push_back(r); continue; }
+            if (!r.op || !eb.IsLiveObject(r.op) || !(Field<uint32_t>(r.op, Interp_Flags) & Interp_bIsPlaying) || net.ConnectedClientCount() == 0) continue;
+            HostSendBindings(r.op);
+            if (--r.left > 0) { r.atMs = now + 2000.0; keep.push_back(r); }
+        }
+        m_rebinds.swap(keep);
+        return;
+    }
+    m_rebinds.clear();
+    std::vector<ShowWatch> keep;
+    for (ShowWatch& w : m_showWatch) {
+        if (now > w.untilMs || !w.op || !eb.IsLiveObject(w.op) || !(Field<uint32_t>(w.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        keep.push_back(w);
+        auto bit = m_binds.find(w.hash);
+        if (bit == m_binds.end()) continue;
+        std::string shown;
+        if (ShowHostShownGroups(w.op, bit->second, shown) && m_showLogs++ < 20)
+            Log("CutsceneWatch: " + eb.NameWithNumber(w.op) + ": shown as on the host:" + shown);
+    }
+    m_showWatch.swap(keep);
+}
+
+int CutsceneWatch::ShowHostShownGroups(UObject* interp, const std::vector<Bind>& binds, std::string& names) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& groups = Field<TArray<UObject*>>(interp, Interp_GroupInst);
+    int n = 0;
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+        UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+        UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+        if (!g || !a || eb.IsPendingKill(a) || !eb.IsA(a, "Actor") || eb.IsA(g, "InterpGroupDirector")) continue;
+        if (!(Field<uint32_t>(a, Actor_Flags25C) & Actor_bHidden)) continue;
+        if (a == SquadManager::Get().PossessedPawn() || a == eb.PlayerPawn()) continue;   // our own pawns stay as the game has them
+        const std::string name = eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName));
+        bool shown = false;
+        for (const Bind& b : binds) if (b.group == name && b.hostShown) { shown = true; break; }
+        if (!shown) continue;
+        Parms::SetHidden sh{ 0 };
+        eb.Call(a, "SetHidden", "Actor", &sh);
+        names += " " + name + "=" + eb.NameWithNumber(a);
+        ++n;
+    }
+    return n;
+}
+
+// The host's actor here: the same object path, else the nearest actor of the same class within 1500 units.
+UObject* CutsceneWatch::ResolveActor(const Bind& b) const {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!objs || !objs->Data) return nullptr;
+    const size_t dot = b.actorPath.find_last_of('.');
+    const std::string leaf = dot == std::string::npos ? b.actorPath : b.actorPath.substr(dot + 1);
+    UClass* cls = b.actorClass.empty() ? nullptr : eb.FindClass(b.actorClass.c_str());
+    UObject* nearest = nullptr;
+    float best = 1500.0f;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.IsPendingKill(o)) continue;
+        if (cls && !eb.IsA(o, cls)) continue;
+        if (!cls && !eb.IsA(o, "Actor")) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+        if (eb.NameWithNumber(o) == leaf && eb.FullPath(o, 12) == b.actorPath) return o;
+        if (!cls) continue;
+        const float d = (eb.Location(static_cast<AActor*>(o)) - b.pos).Size();
+        if (d < best) { best = d; nearest = o; }
+    }
+    return nearest;
+}
+
+// Fills the matinee's empty object variables of each group the host bound (variable link name = group name).
+int CutsceneWatch::ApplyBindings(UObject* op, std::vector<Bind>& binds) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    if (!objVar || !links.Data) return 0;
+    int filled = 0;
+    std::string done, missing;
+    // v0.18.15 (WORKLIST_2026-10-25 L10; docs/research/ME3_DUMP_FINDINGS_2026-10-25.md §3): a group can move several actors
+    // (the cable car's "Cablecar" group is an object list of four: InterpActor_67-70, _67 the floor the riders stand on); the
+    // host sends one bind per actor, and all of them are bound here: into the object list when it has room, else the one
+    // our squadmate stands on (else the first)
+    std::vector<std::string> groups;
+    for (Bind& b : binds) if (!b.applied && std::find(groups.begin(), groups.end(), b.group) == groups.end()) groups.push_back(b.group);
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    UObject* myBase = mine ? Field<UObject*>(mine, Actor_Base) : nullptr;
+    for (const std::string& group : groups) {
+        std::vector<UObject*> actors;
+        for (Bind& b : binds) {
+            if (b.applied || b.group != group) continue;
+            b.applied = true;
+            if (UObject* a = ResolveActor(b)) actors.push_back(a);
+        }
+        if (actors.empty()) { missing += (missing.empty() ? "" : ", ") + group; continue; }
+        for (int l = 0; l < std::min(links.Count, 24); ++l) {
+            uint8_t* link = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+            if (EngineBridge::FStringToUtf8(Field<FStringRaw>(link, SeqVarLink_LinkDesc)) != group) continue;
+            auto& vars = Field<TArray<UObject*>>(link, SeqVarLink_LinkedVariables);
+            for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) {
+                UObject* var = vars.Data[v];
+                if (!var || !eb.IsA(var, objVar) || eb.IsA(var, "SeqVar_Player")) continue;
+                if (eb.IsA(var, "SeqVar_ObjectList")) {
+                    auto& list = Field<TArray<UObject*>>(var, SeqVarObjectList_ObjList);
+                    bool live = false;
+                    for (int k = 0; list.Data && k < list.Count; ++k) live = live || (list.Data[k] && !eb.IsPendingKill(list.Data[k]));
+                    if (live) continue;                   // ours is set: keep it
+                    if (list.Data && list.Max >= static_cast<int32_t>(actors.size())) {
+                        for (size_t k = 0; k < actors.size(); ++k) list.Data[k] = actors[k];
+                        list.Count = static_cast<int32_t>(actors.size());
+                        filled += static_cast<int>(actors.size());
+                        if (done.size() < 200) done += (done.empty() ? "" : ", ") + group + "=" + std::to_string(actors.size()) + " actors";
+                        continue;
+                    }
+                }
+                UObject*& val = Field<UObject*>(var, SeqVarObject_ObjValue);
+                if (val && !eb.IsPendingKill(val)) continue;   // ours is set: keep it
+                UObject* a = actors.front();
+                for (UObject* c : actors) if (c == myBase) a = c;
+                val = a;
+                ++filled;
+                if (done.size() < 200) done += (done.empty() ? "" : ", ") + group + "=" + eb.NameWithNumber(a) +
+                                         (actors.size() > 1 ? " (1 of the host's " + std::to_string(actors.size()) + ")" : "");
+            }
+        }
+    }
+    if (filled || !missing.empty())
+        Log("CutsceneWatch: " + eb.FullPath(op, 12) + ": bound " + std::to_string(filled) + " empty groups to the host's actors" +
+            (done.empty() ? "" : " (" + done + ")") + (missing.empty() ? "" : "; not found here: " + missing));
+    return filled;
+}
+
+// SFXGame.SignalEndGame enables game mode 9 and opens the game-over screen (script calls the hook can't see): when the
+// host's mode becomes 9, say so with the Kismet ops of the last 30 s.
+void CutsceneWatch::GameOverWatch(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.CurrentGameMode();
+    // v0.18.21 (S2): on a client the game-over screen can follow mode 9 later (SFXGame.SignalEndGame's timer,
+    // BioWorldInfo.m_fGameOverPauseTime): look again every poll for 15 s
+    const bool clientRecheck = NetManager::Get().IsClient() && mode == 9 && m_lastMode == 9 && m_mode9SinceMs > 0 &&
+                               now - m_mode9SinceMs < 15000.0 && !m_clientGameOverDone;
+    if (mode == m_lastMode && !clientRecheck) return;
+    const int was = clientRecheck ? m_mode9Was : m_lastMode;
+    if (!clientRecheck) {
+        m_lastMode = mode;
+        if (mode == 9) { m_mode9SinceMs = now; m_mode9Was = was; m_clientGameOverDone = false; }
+    }
+    if (mode != 9 || was < 0) return;
+    std::string ops;
+    int n = 0;
+    for (int k = 1; k <= 64 && n < 30; ++k) {
+        const Recent& r = m_recent[(m_recentHead - k + 64) % 64];
+        if (!r.op || now - r.ms > 30000.0) break;
+        if (!eb.IsLiveObject(r.op)) continue;
+        char ago[24];
+        snprintf(ago, sizeof(ago), "\n    -%.1f s ", (now - r.ms) / 1000.0);
+        ops += ago + std::string(eb.Name(eb.ClassOf(r.op))) + " " + eb.FullPath(r.op, 12);
+        ++n;
+    }
+    // v0.18.4 (WORKLIST_2026-10-20d S8, "the host went down at 21:33:29 and GAME OVER came 10 s later"): mode 9 is any
+    // screen on the UI world (squad selection, the squad record, the mission computer...): 21:33:39 went 0 -> 9 -> 0 -> 9
+    // while Shepard was down, and he died only at 21:34:11 (everyone down). It is a game over when the game-over screen
+    // (BioSFHandler_GameOver, SFXGUIInteraction.ShowGameOverGui) is up; otherwise the open screens are named.
+    bool gameOver = false;
+    std::string screens;
+    UClass* goCls = eb.FindClass("BioSFHandler_GameOver");
+    UClass* movieCls = eb.FindClass("SFXGUIMovie");
+    TArray<UObject*>* objs = eb.GObjects();
+    for (int32_t i = 0; objs && objs->Data && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        // v0.21.13 (ME3 QA 001503: "our game wanted a game over" 3 s after a mission load, where the mission's UI had only loaded the
+        // handler): a game over is a game-over screen that is open (BioSFHandler_GameOver is an SFXGUIMovie), not one that exists
+        if (goCls && eb.IsA(o, goCls)) {
+            Parms::BoolReturn up{ 0 };
+            if (eb.Call(o, "IsOpen", "SFXGUIMovie", &up) && up.ReturnValue) gameOver = true;
+            continue;
+        }
+        if (!movieCls || !eb.IsA(o, movieCls) || screens.size() > 200) continue;
+        Parms::BoolReturn open{ 0 };
+        if (eb.Call(o, "IsOpen", "SFXGUIMovie", &open) && open.ReturnValue) screens += std::string(screens.empty() ? "" : ", ") + eb.Name(eb.ClassOf(o));
+    }
+    const bool downed = NetManager::Get().IsHost() && SquadManager::Get().HostDowned();
+    // v0.18.21 (WORKLIST_2026-10-27 S2: the clients saw a mission-fail screen in the Eva chase and the mod logged nothing):
+    // a client's own game never ends a mission; the host decides. Its game-over screen is taken down at once.
+    if (NetManager::Get().IsClient()) {
+        if (!gameOver) {
+            if (!clientRecheck && m_screenLogs++ < 20) Log("CutsceneWatch: game mode 9 on our game (a screen: " + (screens.empty() ? std::string("none open") : screens) + ") on " + eb.MapName());
+            return;
+        }
+        UClass* gi = eb.FindClass("SFXGUIInteraction");
+        UObject* gui = nullptr;
+        for (int32_t i = 0; gi && objs && objs->Data && i < objs->Count && !gui; ++i) {
+            UObject* o = objs->Data[i];
+            if (o && eb.ClassOf(o) == gi && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) gui = o;
+        }
+        Parms::ObjectParm pc{ eb.PC() };
+        const bool hidden = gui && pc.Object && eb.Call(gui, "HideGameOverGui", "SFXGUIInteraction", &pc);
+        m_clientGameOverDone = true;
+        Log("CutsceneWatch: our game wanted a game over on " + eb.MapName() + " (game mode " + std::to_string(was) + " -> 9); the host's game goes on: " +
+            (hidden ? "its screen is taken down" : "its screen could NOT be taken down") + "; its last " + std::to_string(n) + " Kismet ops (newest first):" +
+            (ops.empty() ? std::string(" none seen") : ops));
+        return;
+    }
+    Log(std::string("CutsceneWatch: ") + (gameOver ? "GAME OVER" : "game mode 9 (a screen, not a game over: " + (screens.empty() ? std::string("none open") : screens) + ")") +
+        " on the host (game mode " + std::to_string(was) + " -> 9) on " + eb.MapName() + (downed ? " while Shepard is down (co-op revive running)" : "") +
+        "; its last " + std::to_string(n) + " Kismet ops (newest first):" + (ops.empty() ? std::string(" none seen") : ops));
+}
+
+int CutsceneWatch::PlayingCount(std::string* first) const {
+    int n = 0;
+    for (const auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        if (n++ == 0 && first) *first = EngineBridge::Get().NameWithNumber(o.op);
+    }
+    return n;
+}
+
+UObject* CutsceneWatch::PlayingHolding(UObject* actor) const {
+    if (!actor) return nullptr;
+    for (const auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (gi && IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) && Field<UObject*>(gi, InterpGroupInst_GroupActor) == actor) return o.op;
+        }
+    }
+    return nullptr;
+}
+
+float CutsceneWatch::GroupMoveEnd(UObject* group) {
+    EngineBridge& eb = EngineBridge::Get();
+    float end = -1.0f;
+    if (!group) return end;
+    auto& tracks = Field<TArray<UObject*>>(group, InterpGroup_InterpTracks);
+    for (int t = 0; tracks.Data && t < std::min(tracks.Count, 32); ++t) {
+        UObject* tr = tracks.Data[t];
+        if (!tr || !eb.IsA(tr, "InterpTrackMove")) continue;
+        auto& pts = Field<TArray<uint8_t>>(tr, InterpTrackMove_PosTrackPoints);
+        if (pts.Data && pts.Count > 0 && pts.Count < 4096)
+            end = std::max(end, *reinterpret_cast<const float*>(pts.Data + static_cast<size_t>(pts.Count - 1) * InterpCurvePointVector_Stride));
+    }
+    return end;
+}
+
+double CutsceneWatch::LendRemainingMs(APawn* pawn, std::string* which) const {
+    EngineBridge& eb = EngineBridge::Get();
+    double best = -1.0;
+    for (const auto& o : m_ops) {
+        if (!o.interp || !Alive(o)) continue;
+        const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+        if (!(f & Interp_bIsPlaying) || (f & (Interp_bPaused | Interp_bLooping))) continue;
+        UObject* group = nullptr;
+        bool cinematic = false;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+            UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+            if (g && eb.IsA(g, "InterpGroupDirector")) cinematic = true;
+            if (Field<UObject*>(gi, InterpGroupInst_GroupActor) == pawn) group = g;
+        }
+        if (!group) continue;
+        UObject* data = Field<UObject*>(o.op, Interp_InterpData);
+        if (!data) continue;
+        const float pos = Field<float>(o.op, Interp_Position);
+        float rate = Field<float>(o.op, Interp_PlayRate);
+        if (!(rate > 0.01f)) rate = 1.0f;
+        float end = Field<float>(data, InterpData_InterpLength);
+        const float moveEnd = cinematic ? -1.0f : GroupMoveEnd(group);
+        if (moveEnd >= 0.0f && moveEnd < end) end = moveEnd;
+        const double ms = std::max(0.0, (end - pos) / rate * 1000.0);
+        if (ms > best) {
+            best = ms;
+            if (which) {   // v0.18.8b (22c S2): with its position, to see a matinee whose time doesn't move
+                char at[48];
+                snprintf(at, sizeof(at), ", at %.1f of %.1f s", pos, end);
+                *which = eb.NameWithNumber(o.op) + " (" + (cinematic ? "a cutscene" : moveEnd >= 0.0f && moveEnd <= end ? "its walk" : "a scene") + at + ")";
+            }
+        }
+    }
+    return best;
+}
+
+int CutsceneWatch::ReleasePawn(APawn* pawn, std::string* names) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn)) return 0;
+    int n = 0;
+    for (auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) || Field<UObject*>(gi, InterpGroupInst_GroupActor) != pawn) continue;
+            Field<UObject*>(gi, InterpGroupInst_GroupActor) = nullptr;   // the rest of the scene plays on
+            ++n;
+            if (names && names->size() < 160) *names += (names->empty() ? "" : ", ") + eb.NameWithNumber(o.op);
+        }
+    }
+    if (n) {
+        Parms::FinishAnimControl fin{ nullptr };                          // its own anim sets back (the T3 reset)
+        if (eb.IsA(pawn, "BioPawn")) eb.Call(pawn, "FinishAnimControl", "BioPawn", &fin);
+    }
+    return n;
+}
+
+// v0.18.28 (WORKLIST_2026-10-27 A2): the playing, looping matinees with no cinematic camera that hold this pawn (route loops
+// such as the cover tutorial's Liara_Right_Route) let go of it; the rest of each loop plays on. How many.
+int CutsceneWatch::ReleaseFromLoops(APawn* pawn, std::string* names) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn)) return 0;
+    int n = 0;
+    for (auto& o : m_ops) {
+        if (!o.interp || !Alive(o)) continue;
+        const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+        if (!(f & Interp_bIsPlaying) || !(f & Interp_bLooping) || IsCinematic(o)) continue;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) || Field<UObject*>(gi, InterpGroupInst_GroupActor) != pawn) continue;
+            Field<UObject*>(gi, InterpGroupInst_GroupActor) = nullptr;
+            ++n;
+            if (names && names->size() < 200) *names += (names->empty() ? "" : ", ") + eb.FullPath(o.op, 4);
+        }
+    }
+    if (n) {
+        Parms::FinishAnimControl fin{ nullptr };
+        if (eb.IsA(pawn, "BioPawn")) eb.Call(pawn, "FinishAnimControl", "BioPawn", &fin);
+    }
+    return n;
+}
+
+int CutsceneWatch::UnbindRides(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn)) return 0;
+    int n = 0;
+    for (auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying) || IsCinematic(o)) continue;
+        auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+        UObject* mine = nullptr;
+        // v0.18.15 (WORKLIST_2026-10-25 L10, the cable car left without the clients: they rode the car they stood on,
+        // InterpActor_67, while their matinee's Cablecar group was bound to the host's InterpActor_70): the vehicle is the
+        // InterpActor this screen's matinee really moves (a group with a movement track) nearest the pawn; the pawn's base
+        // only if the matinee moves none nearby
+        UObject* moved = nullptr;
+        float movedD = 1500.0f;
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+            UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+            if (a == pawn) { mine = gi; continue; }
+            UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+            if (!a || !g || !eb.IsLiveObject(a) || !eb.IsA(a, "InterpActor") || GroupMoveEnd(g) < 0.0f) continue;
+            const float d = (eb.Location(static_cast<AActor*>(a)) - eb.Location(pawn)).Size();
+            if (d < movedD) { movedD = d; moved = a; }
+        }
+        UObject* base = Field<UObject*>(pawn, Actor_Base);
+        if (base && (!eb.IsLiveObject(base) || !eb.IsA(base, "InterpActor"))) base = nullptr;
+        UObject* car = moved ? moved : base;
+        if (!mine || !car) continue;
+        Field<UObject*>(mine, InterpGroupInst_GroupActor) = nullptr;   // the matinee no longer moves it (UpdateTrack skips a None actor)
+        ++n;
+        Parms::FinishAnimControl fin{ nullptr };                       // and won't end its anim control: give its own anim sets back now
+        if (eb.IsA(pawn, "BioPawn")) eb.Call(pawn, "FinishAnimControl", "BioPawn", &fin);
+        std::string rebased;
+        if (car != base) {
+            Parms::SetBase b{ car, { 0.0f, 0.0f, 1.0f }, nullptr, {} };
+            eb.Call(pawn, "SetBase", "Actor", &b);
+            rebased = " (based on it here; it stood on " + (base ? eb.NameWithNumber(base) : std::string("no mover")) + ")";
+        }
+        m_rideChecks.push_back(RideCheck{ pawn, car, eb.Location(static_cast<AActor*>(car)), eb.Location(pawn), EngineBridge::NowMs() + 1000.0, false });
+        if (m_guardLogs++ < 40)
+            Log("CutsceneWatch: " + eb.FullPath(o.op, 12) + " carried " + eb.NameWithNumber(pawn) + " with " + eb.NameWithNumber(car) +
+                "; it rides " + eb.NameWithNumber(car) + " under its player's control instead" + rebased);
+    }
+    return n;
+}
+
+// v0.18.15 (L10): a second after a ride began, the car has moved and the squadmate with it; if not, it is based on the car
+// again (once) and the result logged
+void CutsceneWatch::RideCheckTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < m_rideChecks.size();) {
+        RideCheck& c = m_rideChecks[i];
+        if (now < c.atMs) { ++i; continue; }
+        if (!eb.IsLiveObject(c.pawn) || !eb.IsLiveObject(c.car) || eb.IsPendingKill(c.pawn) || eb.IsPendingKill(c.car)) { m_rideChecks.erase(m_rideChecks.begin() + i); continue; }
+        const float carMoved = (eb.Location(static_cast<AActor*>(c.car)) - c.carAt).Size();
+        const float pawnMoved = (eb.Location(c.pawn) - c.pawnAt).Size();
+        const bool with = carMoved < 30.0f || pawnMoved > carMoved * 0.5f;
+        char line[220];
+        snprintf(line, sizeof(line), "CutsceneWatch: ride check: %s moved %.0f units in 1 s, %s %.0f: %s", eb.NameWithNumber(c.car).c_str(), carMoved,
+                 eb.NameWithNumber(c.pawn).c_str(), pawnMoved, with ? "together" : c.retried ? "still left behind" : "left behind; based on it again");
+        if (m_guardLogs++ < 60) Log(line);
+        if (!with && !c.retried) {
+            Parms::SetBase b{ c.car, { 0.0f, 0.0f, 1.0f }, nullptr, {} };
+            eb.Call(c.pawn, "SetBase", "Actor", &b);
+            c.retried = true;
+            c.carAt = eb.Location(static_cast<AActor*>(c.car));
+            c.pawnAt = eb.Location(c.pawn);
+            c.atMs = now + 1000.0;
+            ++i;
+            continue;
+        }
+        m_rideChecks.erase(m_rideChecks.begin() + i);
+    }
+}
+
+int CutsceneWatch::StopAllPlaying(bool direct) {
+    EngineBridge& eb = EngineBridge::Get();
+    int n = 0;
+    for (const auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        // v0.18.105 (WORKLIST_2026-11-10 S1, both clients hung at 20:56 on 9 Nov): a Stop input only acts when the op's
+        // sequence ticks, and a level loaded but not visible doesn't tick its Kismet. BioA_ProMar_200Facility's looping
+        // red-light SeqAct_Interp_1 (LevelIsLive -> Play, bLooping; E:/ME LE 3 DUMP/BioA_ProMar_200Facility.txt #1198) started
+        // when the level showed for 0.25 s and stayed "playing" through four Stop inputs, then the trip to the main menu hung.
+        // A matinee still playing after its Stop input gets the native SeqAct_Interp.Stop() (Engine_classes.h), which ends it now.
+        if (direct) {
+            Parms::NoParms np{};
+            const bool called = eb.Call(o.op, "Stop", "SeqAct_Interp", &np);
+            const bool stopped = !(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying);
+            Log("CutsceneWatch: stopped " + eb.FullPath(o.op, 12) + " by its native Stop() (its Stop input didn't act: " +
+                (called ? (stopped ? "now stopped" : "STILL playing") : "the call FAILED") + ")");
+            if (called) ++n;
+            continue;
+        }
+        const int stop = InputByName(o.op, "Stop");
+        Parms::ForceActivateInput f{ stop };
+        const bool ok = stop >= 0 && eb.Call(o.op, "ForceActivateInput", "SequenceOp", &f);
+        Log("CutsceneWatch: stopped " + eb.FullPath(o.op, 12) + (ok ? "" : stop < 0 ? " (no Stop input)" : " (Stop FAILED)"));
+        if (ok) ++n;
+    }
+    return n;
+}
+
+void CutsceneWatch::ProbeList() {
+    EngineBridge& eb = EngineBridge::Get();
+    int n = 0;
+    for (auto& o : m_ops) {
+        if (!o.interp || !Alive(o)) continue;
+        if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        Log("CutsceneWatch:   " + eb.FullPath(o.op, 12) + ": " + DescribeInterp(o.op));
+        ++n;
+    }
+    Log("CutsceneWatch: " + std::to_string(n) + " matinees playing (" + std::to_string(m_ops.size()) + " ops watched" +
+        (m_forced ? "" : "; `matineewatch on` watches without a session") + ")");
+}
+
+// ---- v0.18.2 (P6.4, protocol 433): the host's conversations and cutscenes in hubs -----------------------------------
+bool CutsceneWatch::InHub() {
+    return !EngineBridge::Get().InMission() && WalkBodies::Get().Active();
+}
+
+bool CutsceneWatch::HubTalkMatinee(UObject* op) {
+    if (!NetManager::Get().IsHost() || !InHub()) return false;
+    if (WorldSync::Get().LocalConversationRunning()) return true;     // v0.18.30: a full conversation
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string path = eb.FullPath(op, 12);
+    const std::string root = TalkRoot(path);
+    if (root.empty()) return false;                                   // not a conversation's line
+    const int32_t count = Field<int32_t>(op, SeqOp_ActivateCount);
+    auto known = m_talkDecided.find(op);
+    if (known != m_talkDecided.end() && known->second.first == count) return known->second.second;
+    const double now = EngineBridge::NowMs();
+    const TalkInfo t = AmbientTalkInputs(op, root);
+    const double useAgo = m_hostUseMs > 0 ? now - m_hostUseMs : -1.0;
+    const bool useNear = useAgo >= 0.0 && useAgo <= kHostUseTalkMs;
+    bool yes = false;
+    std::string why;
+    if (m_hostHub.active && m_hostHub.talkRoot == root) { yes = true; why = "a later line of the scene's own conversation"; }
+    else if (m_pendingWatchers && now - m_pendingWatchersMs < 10000.0) { yes = true; why = "a co-op player's use we accepted"; }
+    else if (t.ours) { yes = true; why = "our Shepard speaks or listens in it"; }
+    // v0.18.32 (WORKLIST_2026-10-28b, 000438: both Traynor talks passed on the speaker/listener test): the use window only
+    // for a line no running conversation holds (a crew bark right after a use of ours has its own conversation, without us)
+    else if (useNear && t.matched)
+        why = "our Shepard's use was " + std::to_string(static_cast<int>(useAgo)) + " ms before, but the conversation that runs it doesn't have our Shepard";
+    else if (useNear) { yes = true; why = "our Shepard's use " + std::to_string(static_cast<int>(useAgo)) + " ms before, " + m_hostUseWhat; }
+    else why = useAgo < 0 ? std::string("no use of ours on this map, and our Shepard isn't in it") :
+                            "our last use was " + std::to_string(static_cast<int>(useAgo / 1000.0)) + " s before, and our Shepard isn't in it";
+    if (m_talkDecided.size() > 256) m_talkDecided.clear();
+    m_talkDecided[op] = { count, yes };
+    if (m_talkLogs < 40) {
+        ++m_talkLogs;
+        Log("CutsceneWatch: hub talk check, " + path + ": game mode " + std::to_string(eb.CurrentGameMode()) + "; no full conversation; " +
+            t.text + " -> " + (yes ? "a hub scene (" : "not a hub scene (") + why + ")");
+    }
+    return yes;
+}
+
+// The conversations the game runs now (ambient ones too) and which of them this line belongs to: its sequence is the
+// conversation's Node_Data_Sequence, or the conversation's package is the line's.
+CutsceneWatch::TalkInfo CutsceneWatch::AmbientTalkInputs(UObject* op, const std::string& root) {
+    EngineBridge& eb = EngineBridge::Get();
+    TalkInfo t;
+    UObject* wi = eb.WorldInfo();
+    UObject* mgr = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_ConversationManager) : nullptr;
+    if (!mgr) { t.text = "no conversation manager"; return t; }
+    APawn* me = eb.PlayerPawn();
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    auto who = [&](UObject* a) -> std::string {
+        if (!a) return "None";
+        if (!eb.IsLiveObject(a)) return "a dead object";
+        if (a == me) return "our Shepard";
+        const std::string tag = eb.IsA(a, "Actor") ? eb.FNameToString(eb.TagOf(static_cast<AActor*>(a))) : std::string();
+        return eb.NameWithNumber(a) + (tag.empty() || tag == "None" ? "" : " (" + tag + ")");
+    };
+    auto& active = Field<TArray<UObject*>>(mgr, ConvManager_ActiveConversations);
+    std::string list;
+    int n = 0;
+    for (int i = 0; active.Data && i < active.Count && i < 16; ++i) {
+        UObject* ctrl = active.Data[i];
+        if (!ctrl || !eb.IsLiveObject(ctrl)) continue;
+        ++n;
+        const uint32_t f = Field<uint32_t>(ctrl, ConvController_Flags358);
+        UObject* conv = Field<UObject*>(ctrl, ConvController_ConvData);
+        const std::string convPath = conv && eb.IsLiveObject(conv) ? eb.FullPath(conv, 12) : std::string("?");
+        const bool bySeq = seq && Field<UObject*>(ctrl, ConvController_EvtSysSeq) == seq;
+        const bool byName = !root.empty() && convPath.substr(0, convPath.find('.')) == root;
+        UObject* owner = Field<UObject*>(ctrl, ConvController_Owner);
+        UObject* speaker = Field<UObject*>(ctrl, ConvController_Speaker);
+        UObject* listener = Field<UObject*>(ctrl, ConvController_Listener);
+        UObject* prev = Field<UObject*>(ctrl, ConvController_PrevSpeaker);
+        UObject* player = Field<UObject*>(ctrl, ConvController_Player);
+        const bool ownerOk = owner && eb.IsLiveObject(owner) && eb.IsA(owner, "Actor");
+        const float units = (me && ownerOk) ? (eb.Location(static_cast<AActor*>(owner)) - eb.Location(me)).Size() : -1.0f;
+        const bool mine = bySeq || byName;
+        if (mine) {
+            t.matched = true;
+            // v0.18.34 (WORKLIST_2026-10-31 H6: the Citadel news announcer, 5908 units away, made a host hub scene): an ambient
+            // line's listener is the player by default, so being its listener counts only near the line's owner
+            if (me && (speaker == me || prev == me || (listener == me && units >= 0.0f && units <= kAmbientListenerUnits))) t.ours = true;
+            t.ownerUnits = units;
+            if (ownerOk) {
+                const std::string tag = eb.FNameToString(eb.TagOf(static_cast<AActor*>(owner)));
+                t.owner = tag.empty() || tag == "None" ? eb.NameWithNumber(owner) : tag;
+            }
+        }
+        const std::string dist = units < 0 ? std::string() : " (" + std::to_string(static_cast<int>(units)) + " units)";
+        if (list.size() < 900)
+            list += (list.empty() ? "" : "; ") + convPath + ((f & ConvController_bCurrentlyAmbient) ? " ambient" : " full") +
+                    ((f & ConvController_bConversationEnded) ? ", ended" : "") + ((f & ConvController_bKismetInitiated) ? ", by Kismet" : ", not by Kismet") +
+                    (mine ? (bySeq ? ", runs this line" : ", this line's package") : "") + ", owner " + who(owner) + dist + ", speaker " + who(speaker) +
+                    ", listener " + who(listener) + ", previous " + who(prev) + ", player " + who(player);
+    }
+    t.text = std::to_string(n) + " conversation(s) running" + (list.empty() ? std::string() : ": " + list);
+    if (n && !t.matched) t.text += "; none runs this line";
+    return t;
+}
+
+// The game's own use goes through the exec input (never ProcessEvent): the Use key's press is polled, and the game's
+// selection is what it uses.
+void CutsceneWatch::HostUseKeyTick(double) {
+    const CoopSettings& c = GameState::Get().Settings();
+    const bool down = Gamepad::KeyDown(LootSync::UseKey()) || PadCombo::Single(c.padUse.load());
+    const bool pressed = down && !m_hostUseWasDown;
+    m_hostUseWasDown = down;
+    if (!pressed) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UObject* sel = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_PlayerSelection) : nullptr;
+    UObject* target = sel ? Field<UObject*>(sel, PlayerSelection_CurrentTarget) : nullptr;
+    if (target && !eb.IsPendingKill(target)) NoteHostUse(target);
+}
+
+void CutsceneWatch::NoteHostUse(UObject* target) {
+    if (!NetManager::Get().IsHost() || !target) return;
+    EngineBridge& eb = EngineBridge::Get();
+    m_hostUseMs = EngineBridge::NowMs();
+    const std::string tag = eb.IsA(target, "Actor") ? eb.FNameToString(eb.TagOf(static_cast<AActor*>(target))) : std::string();
+    m_hostUseWhat = eb.NameWithNumber(target) + (tag.empty() || tag == "None" ? "" : " (" + tag + ")");
+    if (m_talkLogs < 40 && InHub()) { ++m_talkLogs; Log("CutsceneWatch: our Shepard used " + m_hostUseWhat + " (kept 5 s for the hub talk check)"); }
+}
+
+bool CutsceneWatch::LocalSceneRunning() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (WorldSync::Get().LocalConversationRunning()) return true;
+    UObject* pc = eb.PC();
+    if (!pc) return false;
+    if (Field<uint32_t>(pc, PC_Flags77C) & PC_bCinematicMode) return true;
+    UObject* vt = Field<UObject*>(pc, PC_ViewTarget);
+    if (!vt || vt == pc || vt == eb.PlayerPawn()) return false;
+    // v0.18.108 (WORKLIST_2026-11-10 S4, 9 Nov 21:16:05-21:17:03 in the Docks holding area: the host and Player 2 hid each
+    // other's bodies for 58 s with no scene running): after BioD_CitHub_001ProCit's SFXSeqAct_ToggleCombatPawn swapped
+    // Shepard's pawn, the view target was still a Shepard pawn other than ours. A Shepard pawn as the view target is no
+    // scene; a cutscene's camera is a camera actor (or the scene's other actors).
+    if (eb.IsA(vt, "SFXPawn_Player")) {
+        static UObject* s_last = nullptr;
+        static int s_logs = 0;
+        if (vt != s_last && s_logs < 10) {
+            s_last = vt; ++s_logs;
+            Log("CutsceneWatch: the view target is " + eb.NameWithNumber(vt) + ", a Shepard pawn that isn't ours (a pawn swap): no scene");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool CutsceneWatch::SendOpPacket(const KismetOpStartPacket& p, UObject* op) {
+    NetManager& net = NetManager::Get();
+    if (!InHub()) { net.Broadcast(CH_WORLD, p, true); return true; }
+    const uint8_t to = HubRecipients(op);
+    for (uint8_t s = 1; s < kMaxPlayers; ++s)
+        if (to & (1u << s)) net.SendToSlot(s, CH_WORLD, p, true);
+    return to != 0;
+}
+
+// The client slots that watch the host's hub scene: near the host's Shepard when it starts, or playing a squadmate the
+// scene uses (its real stunt actor plays the scene, so that player's copy hides everywhere). The first op of a scene
+// starts it and tells every client; later ops of the same scene go to the same players (and to anyone whose squadmate
+// they add).
+uint8_t CutsceneWatch::HubRecipients(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    SquadManager& sm = SquadManager::Get();
+    // v0.18.4 (WORKLIST_2026-10-20d S4.1, the Citadel's news announcer every 11 s hid every body for 4 s): an ambient
+    // conversation (an "Amb..." sequence, an ambient op class) is never a hub scene; each game plays its own.
+    {
+        std::string path = eb.FullPath(op, 12), cls = eb.Name(eb.ClassOf(op));
+        for (auto& c : path) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        for (auto& c : cls) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (path.find(".amb") != std::string::npos || path.find("_amb") != std::string::npos || cls.find("ambient") != std::string::npos) {
+            static int s_logs = 0;
+            if (s_logs++ < 10) Log("CutsceneWatch: " + eb.FullPath(op, 12) + " is ambient: not a hub scene, not sent");
+            return 0;
+        }
+        // v0.18.106 (WORKLIST_2026-11-10 S5, 9 Nov 21:19:34-21:19:56: the host's drink at the Flux bar pulled both clients
+        // into watching it, twice): the bar's Drinking and the dance floor's Dancing sequences (BioD_CitHub_WardsFlux
+        // Main_Sequence.Drinking / .Dancing) are each player's own (user decision X2, 4 Nov: never routed through the host);
+        // the host's drink or dance is its own scene, not one its clients watch.
+        if (path.find("wardsflux") != std::string::npos &&
+            (path.find("main_sequence.drinking.") != std::string::npos || path.find("main_sequence.dancing.") != std::string::npos)) {
+            static int s_fluxLogs = 0;
+            if (s_fluxLogs++ < 10) Log("CutsceneWatch: " + eb.FullPath(op, 12) + " is the host's own Flux drink or dance: not a hub scene, not sent");
+            return 0;
+        }
+    }
+    // The actors the op names: object variables, and a matinee's group actors.
+    std::vector<UObject*> actors;
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    for (int l = 0; objVar && links.Data && l < std::min(links.Count, 24); ++l) {
+        auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(l) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+        for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) {
+            UObject* var = vars.Data[v];
+            if (!var || !eb.IsA(var, objVar) || eb.IsA(var, "SeqVar_Player")) continue;
+            UObject* a = Field<UObject*>(var, SeqVarObject_ObjValue);
+            if (a && !eb.IsPendingKill(a) && eb.IsA(a, "Actor")) actors.push_back(a);
+        }
+    }
+    if (eb.IsA(op, "SeqAct_Interp")) {
+        auto& groups = Field<TArray<UObject*>>(op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+            UObject* a = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+            if (a && !eb.IsPendingKill(a) && eb.IsA(a, "Actor")) actors.push_back(a);
+        }
+    }
+    uint8_t involved = 0;
+    std::string speaker;
+    for (UObject* a : actors) {
+        if (a == eb.PlayerPawn()) continue;
+        const std::string tag = eb.FNameToString(eb.TagOf(static_cast<AActor*>(a)));
+        const SquadmateID id = SquadmateFromActorTag(tag);
+        if (id != SquadmateID::None) {
+            for (uint8_t s = 1; s < kMaxPlayers; ++s) if (net.IsSlotReady(s) && sm.ClaimOf(s) == id) involved |= static_cast<uint8_t>(1u << s);
+            if (speaker.empty() && GetSquadmateInfo(id)) speaker = GetSquadmateInfo(id)->name;
+        } else if (speaker.empty() && (eb.IsA(a, "Pawn") || eb.IsA(a, "SFXStuntActor"))) {
+            speaker = tag.empty() || tag == "None" ? eb.NameWithNumber(a) : tag;
+            // v0.21.44 (002036: the banner read "The host is talking to global_joker."): the Normandy crew's global_<name> tags
+            if (speaker.size() > 7 && speaker.compare(0, 7, "global_") == 0) {
+                speaker = speaker.substr(7);
+                speaker[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(speaker[0])));
+            }
+        }
+    }
+    const std::string talkRoot = eb.IsA(op, "SeqAct_Interp") ? TalkRoot(eb.FullPath(op, 12)) : std::string();   // v0.18.31 (D1)
+    // v0.21.44 (me3-qa 002036: after the client's Tuchanka landing the host played Joker's radio, then the war-room talk with
+    // Victus, and the client stayed on a banner by the galaxy map): a conversation's matinee is named by its conversation package
+    // (norkro_mission2_trouble_m_d...), not the briefing level, and the war room's own matinees are BioA_Nor_204WarRoom. Within
+    // 3 min of a landing the host ran, a scene is the mission's start (user decision X1, 4 Nov: every player watches); and a
+    // briefing op joining a running scene pulls in whoever only had its banner.
+    const double landedMs = GalaxyHelm::Get().LandedMs();
+    const bool briefing = IsBriefingLevel(eb.FullPath(op, 12)) || (landedMs > 0 && EngineBridge::NowMs() - landedMs < 180000.0);
+    uint8_t readyMask = 0;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) if (net.IsSlotReady(s)) readyMask |= static_cast<uint8_t>(1u << s);
+    if (briefing) involved |= readyMask;
+    auto noteTalk = [&]() {
+        if (talkRoot.empty()) return;
+        if (m_hostHub.talkRoot.empty()) m_hostHub.talkRoot = talkRoot;
+        if (m_hostHub.talkOps.size() < 16 && std::find(m_hostHub.talkOps.begin(), m_hostHub.talkOps.end(), op) == m_hostHub.talkOps.end())
+            m_hostHub.talkOps.push_back(op);
+    };
+    if (m_hostHub.active) {                         // the same scene: add players whose squadmate this op brings in
+        noteTalk();
+        const uint8_t added = static_cast<uint8_t>(involved & ~m_hostHub.watchers);
+        if (added) {
+            m_hostHub.watchers |= added;
+            m_hostHub.involved |= added;
+            m_hostHub.mask |= added;
+            for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+                if (!net.IsSlotReady(s)) continue;
+                HubScenePacket h{};
+                h.active = 1;
+                h.watching = (m_hostHub.watchers & (1u << s)) ? 1 : 0;
+                h.watcherMask = m_hostHub.mask;
+                CopyToField(h.speaker, m_hostHub.speaker);
+                net.SendToSlot(s, CH_WORLD, h, true);
+            }
+            Log(briefing ? "CutsceneWatch: the host's hub scene is a mission start or briefing now (X1); every player watches"
+                         : "CutsceneWatch: the host's hub scene now also uses a squadmate a player plays; that player watches too");
+        }
+        return m_hostHub.watchers;
+    }
+    // A new scene: who is near the host's Shepard?
+    uint8_t nearMask = 0;
+    std::string who;
+    APawn* me = eb.PlayerPawn();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (!net.IsSlotReady(s)) continue;
+        TransformSample t;
+        float d = -1.0f;
+        if (me && sm.RemoteSample(s, t)) d = (FVector(t.pos[0], t.pos[1], t.pos[2]) - eb.Location(me)).Size();
+        const bool isNear = briefing || (d >= 0.0f && d <= kHubWatchUnits);
+        if (isNear) nearMask |= static_cast<uint8_t>(1u << s);
+        char part[96];
+        snprintf(part, sizeof(part), "%s %s (%s)", sm.PlayerName(s).c_str(),
+                 briefing ? "watches: a mission start or briefing" : (involved & (1u << s)) ? "watches: its squadmate is in it" : isNear ? "watches" : "banner",
+                 d < 0 ? "no position" : (std::to_string(static_cast<int>(d)) + " units").c_str());
+        who += (who.empty() ? "" : ", ") + std::string(part);
+    }
+    // The player whose hub use the host just accepted watches what it starts.
+    const uint8_t pending = EngineBridge::NowMs() - m_pendingWatchersMs < 8000.0 ? m_pendingWatchers : 0;
+    m_pendingWatchers = 0;
+    m_hostHub = HostHub{};
+    m_hostHub.active = true;
+    m_hostHub.watchers = static_cast<uint8_t>(nearMask | involved | pending);
+    m_hostHub.mask = static_cast<uint8_t>(m_hostHub.watchers | 1u);   // the host is in it too
+    // v0.18.34 (WORKLIST_2026-10-31 H6, 30 Oct: "co-op players disappeared for the duration of the talk, even though it was not a
+    // cutscene for the host"): a talk's line with no full conversation and no cinematic is an ambient exchange; watchers still
+    // play it, but only the bodies whose squadmate is in it hide (theirs is the real actor on stage); nobody else's
+    m_hostHub.involved = involved;
+    m_hostHub.ambient = !talkRoot.empty() && !LocalSceneRunning();
+    if (m_hostHub.ambient) m_hostHub.mask = involved;
+    // v0.18.31 (D1): an ambient talk's line names no speaker actor; the conversation's owner does (Traynor = nor_comm)
+    if (speaker.empty() && !talkRoot.empty()) speaker = AmbientTalkInputs(op, talkRoot).owner;
+    m_hostHub.speaker = speaker;
+    m_hostHub.startMs = EngineBridge::NowMs();
+    noteTalk();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (!net.IsSlotReady(s)) continue;
+        HubScenePacket h{};
+        h.active = 1;
+        h.watching = (m_hostHub.watchers & (1u << s)) ? 1 : 0;
+        h.watcherMask = m_hostHub.mask;
+        CopyToField(h.speaker, speaker);
+        net.SendToSlot(s, CH_WORLD, h, true);
+    }
+    Log("CutsceneWatch: host hub scene started (" + std::string(eb.Name(eb.ClassOf(op))) + " " + eb.FullPath(op, 12) + "; speaker " +
+        (speaker.empty() ? std::string("?") : speaker) + (m_hostHub.ambient ? "; ambient: bodies stay shown" : "") + "): " +
+        (who.empty() ? std::string("no clients") : who));
+    return m_hostHub.watchers;
+}
+
+// The scene is over once our game has been out of its conversation and cutscene for 4 s (v0.18.22b; 1.5 s before) (and it ran at least 4 s,
+// as a conversation op takes a moment to start).
+void CutsceneWatch::HostHubSceneTick(double now) {
+    if (!m_hostHub.active) return;
+    if (LocalSceneRunning() && m_hostHub.ambient) {   // v0.18.34 (H6): it became a real conversation or cutscene: bodies hide now
+        m_hostHub.ambient = false;
+        m_hostHub.mask = static_cast<uint8_t>(m_hostHub.watchers | 1u);
+        NetManager& n = NetManager::Get();
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            if (!n.IsSlotReady(s)) continue;
+            HubScenePacket h{};
+            h.active = 1;
+            h.watching = (m_hostHub.watchers & (1u << s)) ? 1 : 0;
+            h.watcherMask = m_hostHub.mask;
+            CopyToField(h.speaker, m_hostHub.speaker);
+            n.SendToSlot(s, CH_WORLD, h, true);
+        }
+        Log("CutsceneWatch: the host's ambient hub talk became a conversation or cutscene; the watchers' bodies hide now");
+    }
+    if (LocalSceneRunning()) { m_hostHub.quietSinceMs = 0; return; }
+    for (UObject* t : m_hostHub.talkOps)            // v0.18.31 (D1): an ambient talk's line still playing keeps it going
+        if (t && EngineBridge::Get().IsLiveObject(t) && (Field<uint32_t>(t, Interp_Flags) & Interp_bIsPlaying)) { m_hostHub.quietSinceMs = 0; return; }
+    if (m_hostHub.quietSinceMs <= 0) { m_hostHub.quietSinceMs = now; return; }
+    // v0.18.22b (WORKLIST_2026-10-27 S9.2: the host's talk with Traynor counted as a hub scene only for its first matinee,
+    // nor_comm_relationship1 ... SeqAct_Interp_551, 4 s; a talk's next matinee or its conversation can follow a gap):
+    // 4 s quiet (was 1.5 s) before the scene is over
+    if (now - m_hostHub.startMs < 4000.0 || now - m_hostHub.quietSinceMs < 4000.0) return;
+    NetManager& net = NetManager::Get();
+    HubScenePacket h{};
+    h.active = 0;
+    h.watcherMask = m_hostHub.mask;
+    CopyToField(h.speaker, m_hostHub.speaker);
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) if (net.IsSlotReady(s)) { h.watching = (m_hostHub.watchers & (1u << s)) ? 1 : 0; net.SendToSlot(s, CH_WORLD, h, true); }
+    Log("CutsceneWatch: host hub scene ended after " + std::to_string(static_cast<int>((now - m_hostHub.startMs) / 1000.0)) + " s; told the clients");
+    m_hostHub = HostHub{};
+}
+
+void CutsceneWatch::HandleHubScene(const HubScenePacket& p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string speaker = SafeString(p.speaker);
+    if (p.active) {
+        const bool fresh = !m_hubScene.active;
+        m_hubScene.active = true;
+        m_hubScene.watching = p.watching != 0 && !GalaxyHelm::Get().WePilot();   // v0.21.16 (crash 1): a pilot keeps flying
+        m_hubScene.mask = p.watcherMask;
+        m_hubScene.speaker = speaker;
+        // A watching client's conversation moves its Shepard to the stage: where it stood goes back after the scene.
+        if (m_hubScene.watching && !m_savedValid && !m_restorePending) {
+            if (APawn* me = eb.PlayerPawn()) { m_savedLoc = eb.Location(me); m_savedRot = eb.Rotation(me); m_savedValid = true; m_savedEpoch = eb.WorldEpoch(); }
+        }
+        if (fresh || m_hubScene.watching)
+            Log(std::string("CutsceneWatch: the host's hub scene") + (speaker.empty() ? "" : " with " + speaker) + ": " +
+                (m_hubScene.watching ? "we watch it (our position is kept for after)" : "we keep walking (banner)"));
+        return;
+    }
+    if (m_hubScene.watching && m_savedValid) { m_restorePending = true; m_restoreDeadlineMs = EngineBridge::NowMs() + 15000.0; }
+    if (m_hubScene.active) Log("CutsceneWatch: the host's hub scene ended");
+    m_hubScene = ClientHub{};
+}
+
+// Back where we stood once our own copy of the scene is over (or 15 s after the host's ended).
+void CutsceneWatch::FaceSpeakerTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const bool live = m_faceActor && m_faceEpoch == eb.WorldEpoch() && eb.IsLiveObject(m_faceActor) && !eb.IsPendingKill(m_faceActor);
+    const bool want = m_hubScene.watching && !m_hubScene.speaker.empty() && !WorldSync::Get().LocalConversationRunning();
+    if (!want) {
+        if (m_faceTurned && live) {
+            Parms::SetRotation r{ { 0, m_faceSavedYaw, 0 }, 0 };
+            eb.Call(m_faceActor, "SetRotation", "Actor", &r);
+            Log("CutsceneWatch: " + m_faceSpeaker + " faces its own way again after the host's hub scene");
+        }
+        m_faceActor = nullptr; m_faceTurned = false; m_faceSpeaker.clear(); m_faceLookupMs = 0;
+        return;
+    }
+    if (!live) {
+        if (m_faceTurned) { m_faceTurned = false; m_faceActor = nullptr; }
+        if (now < m_faceLookupMs) return;
+        m_faceLookupMs = now + 2000.0;               // a GObjects scan: at most every 2 s, until found
+        auto lower = [](std::string t) { for (char& c : t) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return t; };
+        const std::string want = lower(m_hubScene.speaker);
+        TArray<UObject*>* objs = eb.GObjects();
+        UClass* stunt = eb.FindClass("SFXStuntActor");
+        m_faceActor = nullptr;
+        for (int32_t i = 0; stunt && objs && objs->Data && i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || eb.IsPendingKill(o) || !eb.IsA(o, stunt)) continue;
+            if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+            if (lower(eb.FNameToString(eb.TagOf(static_cast<AActor*>(o)))) != want) continue;
+            m_faceActor = o;
+            break;
+        }
+        if (!m_faceActor) return;                    // the speaker is no stunt actor here (a name, not a tag, or not loaded)
+        m_faceEpoch = eb.WorldEpoch();
+        m_faceSpeaker = m_hubScene.speaker;
+    }
+    if (LocalSceneRunning()) return;                 // a matinee here moves it: not while that plays
+    FVector host;
+    if (AActor* body = WalkBodies::Get().BodyActor(0); body && eb.IsLiveObject(body)) host = eb.Location(body);
+    else {
+        TransformSample hs;
+        if (!SquadManager::Get().RemoteSample(0, hs)) return;
+        host = FVector(hs.pos[0], hs.pos[1], hs.pos[2]);
+    }
+    const FVector& at = Field<FVector>(m_faceActor, Actor_Location);
+    const float dx = host.X - at.X, dy = host.Y - at.Y;
+    if (dx * dx + dy * dy < 25.0f * 25.0f || dx * dx + dy * dy > 1500.0f * 1500.0f) return;   // on top of it, or not in the talk
+    const int32_t yaw = static_cast<int32_t>(std::lround(std::atan2(dy, dx) * (65536.0 / 6.283185307179586))) & 0xFFFF;
+    const int32_t cur = Field<FRotator>(m_faceActor, Actor_Rotation).Yaw;
+    int32_t diff = (yaw - cur) & 0xFFFF;
+    if (diff > 32768) diff = 65536 - diff;
+    if (diff < 182) return;                          // within 1 degree
+    if (!m_faceTurned) { m_faceSavedYaw = cur; m_faceTurned = true; }
+    Parms::SetRotation r{ { 0, yaw, 0 }, 0 };
+    eb.Call(m_faceActor, "SetRotation", "Actor", &r);
+    char line[220];
+    snprintf(line, sizeof(line), "CutsceneWatch: %s turned to face the host's Shepard (yaw %d -> %d, %.0f deg; the host's conversation turns it there)",
+             m_faceSpeaker.c_str(), cur, yaw, yaw * 360.0 / 65536.0);
+    if (diff > 1820) Log(line);                      // the first turn and big changes; not every small follow
+}
+
+void CutsceneWatch::ClientHubTick(double now) {
+    FaceSpeakerTick(now);
+    if (!m_restorePending) return;
+    if (LocalSceneRunning() && now < m_restoreDeadlineMs) return;
+    m_restorePending = false;
+    if (!m_savedValid) return;
+    m_savedValid = false;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (!me) return;
+    // v0.18.15 (WORKLIST_2026-10-25 L7: after the Citadel arrival's Liara scene Player 2 was put back 170824 units away, in the
+    // docked Normandy's part of the hub, where it had stood after the travel): a spot from another world, or far from the
+    // host, isn't "where we stood"; then the client goes next to the host's Shepard
+    FVector to = m_savedLoc;
+    int32_t yaw = m_savedRot.Yaw;
+    const char* where = "back where we stood before the host's hub scene";
+    TransformSample hs;
+    if (SquadManager::Get().RemoteSample(0, hs)) {
+        const FVector host(hs.pos[0], hs.pos[1], hs.pos[2]);
+        if (m_savedEpoch != eb.WorldEpoch() || (m_savedLoc - host).Size() > kBackMaxFromHostUnits) {
+            const double a = hs.yaw * (6.283185307179586 / 65536.0);
+            to = FVector(host.X - static_cast<float>(std::cos(a) * 150.0), host.Y - static_cast<float>(std::sin(a) * 150.0), host.Z);
+            yaw = hs.yaw;
+            where = "next to the host's Shepard after its hub scene (where we stood was another area or far from the host)";
+        }
+    }
+    const float moved = (eb.Location(me) - to).Size();
+    Parms::SetLocation loc{ { to.X, to.Y, to.Z }, 0, 0 };
+    eb.Call(me, "SetLocation", "Actor", &loc);
+    Parms::SetRotation r{ { 0, yaw, 0 }, 0 };
+    eb.Call(me, "SetRotation", "Actor", &r);
+    char line[260];
+    snprintf(line, sizeof(line), "CutsceneWatch: %s (%.0f units away): %s", where, moved, loc.ReturnValue ? "OK" : "SetLocation refused");
+    Log(line);
+}
+
+// v0.21.2 (DECISIONS 2683d765, "the host's airlock/decontamination-door use pulls every far-away player through with the host,
+// like mission starts and briefings"; 9 Nov 20:56, L3: clients far from the host were locked out): once the host's airlock or
+// decontamination ops have stopped coming for 3 s and no scene runs here, a client farther than kPullUnits from the host's
+// Shepard is put next to it (where the host came out). One pull per 20 s; the arm lapses after 60 s.
+// v0.21.3 (QA 001331: the airlock's talk ran into more scenes and the arm lapsed silently): the 60 s count only while no scene
+// runs here (the check comes 3 s after the last scene), at most 10 min in all, and a lapse is logged.
+void CutsceneWatch::ClientPullTick(double now) {
+    if (m_pullArmMs <= 0) return;
+    const bool scene = LocalSceneRunning();
+    if (scene) m_pullSceneMs = now;
+    const double quietSince = std::max(m_pullArmMs, m_pullSceneMs);
+    if ((!scene && now - quietSince > 60000.0) || now - m_pullArmMs > 600000.0) {
+        Log(std::string("CutsceneWatch: airlock pull: the arm lapsed with no pull (") + (scene ? "a scene ran for 10 min" : "60 s with no scene") + "; " + m_pullPath + ")");
+        m_pullArmMs = 0;
+        return;
+    }
+    if (scene || now - quietSince < 3000.0 || now - m_pullDoneMs < 20000.0) return;
+    m_pullArmMs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    TransformSample hs;
+    if (!me || !SquadManager::Get().RemoteSample(0, hs)) { Log("CutsceneWatch: airlock pull: no body or no host position here"); return; }
+    const FVector host(hs.pos[0], hs.pos[1], hs.pos[2]);
+    const float d = (eb.Location(me) - host).Size();
+    if (d <= kPullUnits) {
+        Log("CutsceneWatch: airlock pull: we are " + std::to_string(static_cast<int>(d)) + " units from the host; we stay (" + m_pullPath + ")");
+        return;
+    }
+    const double a = hs.yaw * (6.283185307179586 / 65536.0);
+    const FVector to(host.X - static_cast<float>(std::cos(a) * 150.0), host.Y - static_cast<float>(std::sin(a) * 150.0), host.Z);
+    Parms::SetLocation loc{ { to.X, to.Y, to.Z }, 0, 0 };
+    eb.Call(me, "SetLocation", "Actor", &loc);
+    Parms::SetRotation r{ { 0, hs.yaw, 0 }, 0 };
+    eb.Call(me, "SetRotation", "Actor", &r);
+    m_pullDoneMs = now;
+    char line[200];
+    snprintf(line, sizeof(line), "CutsceneWatch: airlock pull: we were %.0f units from the host; put next to the host's Shepard: %s", d,
+             loc.ReturnValue ? "OK" : "SetLocation refused");
+    Log(std::string(line) + " (" + m_pullPath + ")");
+    if (loc.ReturnValue) GameState::Get().SetStatus("The host went through; you are pulled through with it.");
+}
+
+std::string CutsceneWatch::HubSceneBanner() const {
+    if (!m_hubScene.active || m_hubScene.watching || !NetManager::Get().IsClient()) return std::string();
+    return m_hubScene.speaker.empty() ? std::string("The host is in a conversation or cutscene.")
+                                      : "The host is talking to " + m_hubScene.speaker + ".";
+}
+
+void CutsceneWatch::AddPendingWatcher(uint8_t slot) {
+    if (slot == 0 || slot >= kMaxPlayers) return;
+    m_pendingWatchers |= static_cast<uint8_t>(1u << slot);
+    m_pendingWatchersMs = EngineBridge::NowMs();
+}
+
+bool CutsceneWatch::HubSceneWatchedHere() const {
+    if (NetManager::Get().IsHost()) return m_hostHub.active;
+    return m_hubScene.active && m_hubScene.watching;
+}
+
+uint8_t CutsceneWatch::HubSceneMask() const {
+    if (NetManager::Get().IsHost()) return m_hostHub.active ? m_hostHub.mask : 0;
+    return m_hubScene.active ? m_hubScene.mask : 0;
+}
+
+
+} // namespace ME3Coop

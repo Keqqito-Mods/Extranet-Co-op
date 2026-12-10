@@ -1,0 +1,102 @@
+#pragma once
+// RecipeSteps (v0.21.24, automation plan item 3; me3-qa's list of 3 Dec): ME3 probe steps that act and wait the way a person
+// plays, each ending in one standard log line a recipe waits on with the shared `waitfor log <text> <s> [orstop]`:
+//   waitstate <cond> [<cond>...] <seconds>   STATE OK <conds> after <s> s | STATE TIMEOUT <conds> after <s> s: <what failed>
+//       conds: map=<part of the map name>  mission=0|1  settled  conv=none|open  scene=none|any  cinematic=0|1  mode=<game mode>
+//              control=ours (our pawn, no conversation/scene/cinematic/lock, game mode 0)  possessed=0|1
+//              level=<package>:visible|loaded|unloaded  peers=<connected clients, host> | joined (client)
+//   goto <target|x,y,z>[;<target|x,y,z>...] [radius 150] [seconds 120]   GOTO ARRIVED | BLOCKED | TIMEOUT | STOPPED <targets> ...
+//       v0.21.25: several legs walked in order (GOTO LEG <leg> reached between them); a target the path network doesn't reach
+//       (e.g. in a level loaded but not yet visible) is walked toward the nearest navigation point to it that the network
+//       reaches, then asked again.
+//       Walks our pawn (the possessed squadmate on a client) along the level's path network (Controller.FindPathToward /
+//       FindPathTo, straight on when there is no path), steering the view and holding the forward axis (PlayerInput.aBaseY),
+//       so triggers, streaming and doors react as for a player. BLOCKED: no 40 units of progress in 4 s. `goto stop` ends it.
+//   shoot <target> [ms 1500]                 SHOOT DONE <target> after <s> s (dead|time) | SHOOT FAILED <why>
+//       Aims the view at the target and holds PlayerController.StartFire(0) until it dies or ms run out (StopFire).
+//   expect <row> [peer] <name> <field> <a> [<b> [<c>]]   EXPECT OK <row> ... | EXPECT FAIL <row> ...
+//       Compares the state net's newest value (ours, or the peer's: the host's on a client, Player 2's on the host) for
+//       <name>/<field> (StateNet field names: present, hidden, location, health, ...); location within 250 units, health 50.
+//   wheel <power name part|slot 1-8>        WHEEL DONE <power> ... | WHEEL FAILED <why>      (v0.21.25)
+//       The game's own power wheel: the current game mode's EnterCommandMenu (as the wheel key), then on the wheel
+//       SFXSFHandler_PowerWheel.HoverPowerIcon + SelectCurrentPower on our pawn's icon, then ExitCommandMenu (key up), so the
+//       cast goes through the same path as a person's (the host's PowerCastFx diagnostic sees it too).
+//   cover here|nearest|exit [seconds 60]   COVER IN <how> after <s> s ... | COVER OUT after <s> s | COVER FAILED <how>: <why> (v0.21.38)
+//       The action key's own path: SFXGameModeDefault.TryAcquireCover(wide) / TryExitCover on the current game mode, then waits
+//       for BioPawn.IsInCover. `here` takes the cover within reach; `nearest` first walks (goto) to the nearest CoverLink slot
+//       within 3000 units; `exit` leaves it (retried every 0.5 s: the game lets go only 0.65 s after taking cover).
+// Targets: ActorName_N, tag=<tag>, a full path, `nearest` (the nearest live host enemy), body<n>. Game thread only.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "EngineBridge.hpp"
+
+namespace ME3Coop {
+
+class RecipeSteps {
+public:
+    static RecipeSteps& Get();
+    void Tick();                                            // game thread, every tick
+    void WaitState(const std::string& args);
+    struct GoLeg { UObject* target = nullptr; FVector point; std::string label; };
+    void Goto(const std::vector<GoLeg>& legs, float radius, double seconds);
+    void StopGoto(const char* why);
+    void Shoot(UObject* target, const std::string& label, double ms);
+    void Expect(const std::string& args);
+    static UObject* NearestHostEnemy();                     // the nearest live host enemy here (its puppet on a client)
+    void Wheel(const std::string& power);
+    void Cover(const std::string& args);
+private:
+    void TickCover(double now);
+    bool InCover();
+    bool TryAcquire(std::string& why);
+    RecipeSteps() = default;
+    bool CheckConds(const std::string& conds, std::string& failed);
+    void TickWait(double now);
+    void TickGoto(double now);
+    void StartLeg(double now);
+    UObject* NearestReachableNode(const FVector& goal, const FVector& from);
+    void TickShoot(double now);
+    void TickWheel(double now);
+    void ReleaseInput();
+
+    // waitstate
+    bool m_waiting = false;
+    std::string m_waitConds;
+    double m_waitStartMs = 0, m_waitUntilMs = 0;
+    // goto
+    bool m_going = false;
+    UObject* m_goTarget = nullptr;
+    FVector m_goPoint;
+    std::string m_goLabel;
+    float m_goRadius = 150.0f;
+    double m_goStartMs = 0, m_goUntilMs = 0, m_goNextPathMs = 0, m_goProgressMs = 0;
+    FVector m_goWaypoint, m_goProgressAt;
+    bool m_goHasPath = false;
+    uint64_t m_goEpoch = 0;
+    std::vector<GoLeg> m_goLegs;
+    size_t m_goLeg = 0;
+    std::string m_goAll;
+    UObject* m_goVia = nullptr;
+    std::vector<UObject*> m_goRoute;   // v0.21.28: the node phase's route (NearestReachableNode)
+    int m_goNoPath = 0;
+    bool m_goViaTried = false;
+    // shoot
+    bool m_shooting = false;
+    UObject* m_shootTarget = nullptr;
+    std::string m_shootLabel;
+    double m_shootStartMs = 0, m_shootUntilMs = 0;
+    // wheel: 1 opening, 2 open (select), 3 selected (close)
+    int m_wheelStep = 0;
+    std::string m_wheelPower, m_wheelPicked;
+    double m_wheelStartMs = 0, m_wheelStepMs = 0;
+    // cover: 1 walking to the slot, 2 settling after the walk, 3 waiting to be in cover, 4 leaving
+    int m_coverStep = 0;
+    std::string m_coverHow;
+    FVector m_coverPoint;
+    double m_coverStartMs = 0, m_coverStepMs = 0, m_coverUntilMs = 0, m_coverRetryMs = 0;
+};
+
+} // namespace ME3Coop

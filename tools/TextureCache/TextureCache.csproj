@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- v0.18.11 (WORKLIST_2026-10-23b F6): the squad menu's picture cache. Exports the game's own weapon and outfit
+       pictures from the player's ME3 install to PNG for ME3LECoop.asi. 2.0.0 (12 Nov 2026): no LegendaryExplorerCore any more; the
+       packages are read by this tool's own code (clean room, docs/CLEANROOM_texturecache.md). Libraries and licences:
+       THIRD_PARTY_NOTICES.txt. Build: scripts\build_texturecache.ps1 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AssemblyName>ExtranetCoop_TextureCache</AssemblyName>
+    <RootNamespace>ME3Coop.TextureCache</RootNamespace>
+    <Version>2.2.0</Version>   <!-- 2.2.0 = ME1 item icons (ME1 Code, J5: the game folder Game\ME1, GUI_SF_Inventory.PCInventory's category, maker and mod icons); 2.1.0 = ExtranetCoop_TextureCache.exe for both games, the cache folder after the installed ASI (Tier 2 rename, DECISIONS 706e3426); 2.0.1 = no ImageSharp (own PNG writer and Lanczos3); 2.0.0 = own package reader, no LegendaryExplorerCore; 1.2.0 = ME2 power pictures (ME2 Code). Bump with any change to the cache: the installer rebuilds a cache whose stamp names another version -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Configurations>WinRelease;WinDebug</Configurations>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='WinRelease'">
+    <Optimize>true</Optimize>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- MIT OR Unlicense (BCnEncoder.Net, its dependency CommunityToolkit.HighPerformance: MIT); no other packages (2.0.1) -->
+    <PackageReference Include="BCnEncoder.Net" Version="2.2.1" />
+    <None Include="THIRD_PARTY_NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,273 @@
+#include "PortPlot.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+
+#include "Core/Log.hpp"
+#include "Network/NetManager.hpp"
+#include "GameState.hpp"
+#include "PortGame.hpp"
+#include "PortWorld.hpp"
+
+namespace ME3Coop {
+
+using namespace Sdk;
+
+static constexpr int kMaxBoolWords = 16384, kMaxInts = 65536, kMaxFloats = 65536;
+
+PortPlot& PortPlot::Get() {
+    static PortPlot instance;
+    return instance;
+}
+
+void PortPlot::Initialize() {
+    NetManager& net = NetManager::Get();
+    net.RegisterHandler(PacketType::PlotDelta, [this](uint8_t, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsClient()) return;
+        PlotDeltaPacket p; memcpy(&p, d, sizeof(p)); ApplyDelta(p);
+    });
+    net.RegisterHandler(PacketType::PlotBoolWords, [this](uint8_t, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsClient()) return;
+        PlotBoolWordsPacket p; memcpy(&p, d, sizeof(p)); ApplyWords(p);
+    });
+    net.RegisterHandler(PacketType::PlotResyncRequest, [this](uint8_t slot, const uint8_t*, size_t) {
+        if (NetManager::Get().IsHost() && slot != 0 && slot < kMaxPlayers) SendAll(slot);
+    });
+}
+
+void PortPlot::OnSessionEnded() {
+    m_baselined = false;
+    m_bools.clear(); m_ints.clear(); m_floats.clear();
+    m_resyncEpoch = 0;
+    m_holding = false;
+    m_held.clear();
+}
+
+bool PortPlot::Read(std::vector<uint32_t>& bools, std::vector<int32_t>& ints, std::vector<int32_t>& floats) {
+    UObject* t = PortGame::PlotTable();
+    if (!t) return false;
+    auto& b = Field<TArray<uint32_t>>(t, GlobalVars_BoolVariables);
+    auto& i = Field<TArray<int32_t>>(t, GlobalVars_IntVariables);
+    auto& f = Field<TArray<int32_t>>(t, GlobalVars_FloatVariables);   // float bits
+    if (b.Count < 0 || b.Count > kMaxBoolWords || i.Count < 0 || i.Count > kMaxInts || f.Count < 0 || f.Count > kMaxFloats) return false;
+    if ((b.Count && !IsValidReadPtr(b.Data, b.Count * 4u)) || (i.Count && !IsValidReadPtr(i.Data, i.Count * 4u)) ||
+        (f.Count && !IsValidReadPtr(f.Data, f.Count * 4u))) return false;
+    bools.assign(b.Data, b.Data + b.Count);
+    ints.assign(i.Data, i.Data + i.Count);
+    floats.assign(f.Data, f.Data + f.Count);
+    return true;
+}
+
+void PortPlot::Tick() {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!net.IsActive() || !GameState::Get().Settings().plotSync.load() || !eb.InGame() || !eb.WorldSettled()) return;
+    const double now = EngineBridge::NowMs();
+    if (net.IsHost()) { HostTick(now); return; }
+    HoldTick(now);
+    // Client: after every load, the host's whole table (our save may be older than the host's world).
+    if (net.IsHandshaken() && m_resyncEpoch != eb.WorldEpoch()) {
+        m_resyncEpoch = eb.WorldEpoch();
+        net.SendToHost(CH_WORLD, PlotResyncRequestPacket{}, true);
+        Log("PortPlot: asked the host for its plot table (new world)");
+    }
+}
+
+void PortPlot::SendEntries(uint8_t kind, const std::vector<PlotEntry>& entries, int slot) {
+    NetManager& net = NetManager::Get();
+    for (size_t off = 0; off < entries.size(); off += kMaxPlotEntries) {
+        PlotDeltaPacket p{};
+        p.kind = kind;
+        p.count = static_cast<uint8_t>(std::min<size_t>(kMaxPlotEntries, entries.size() - off));
+        for (uint8_t k = 0; k < p.count; ++k) p.entries[k] = entries[off + k];
+        if (slot < 0) net.Broadcast(CH_WORLD, p, true); else net.SendToSlot(static_cast<uint8_t>(slot), CH_WORLD, p, true);
+        ++m_sent;
+    }
+}
+
+void PortPlot::HostTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_baselined = false; }
+    if (now - m_lastPollMs < 1000.0) return;
+    m_lastPollMs = now;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    if (!Read(b, i, f)) return;
+    if (!m_baselined || NetManager::Get().ConnectedClientCount() == 0) { m_bools = b; m_ints = i; m_floats = f; m_baselined = true; return; }
+    std::vector<PlotEntry> bools, ints, floats;
+    for (size_t w = 0; w < b.size(); ++w) {
+        const uint32_t was = w < m_bools.size() ? m_bools[w] : 0;
+        uint32_t diff = b[w] ^ was;
+        while (diff) {
+            const int bit = __builtin_ctz(diff);
+            diff &= diff - 1;
+            bools.push_back({ static_cast<int32_t>(w * 32 + bit), (b[w] >> bit) & 1 ? 1 : 0 });
+        }
+    }
+    for (size_t k = 0; k < i.size(); ++k) if (k >= m_ints.size() || i[k] != m_ints[k]) ints.push_back({ static_cast<int32_t>(k), i[k] });
+    for (size_t k = 0; k < f.size(); ++k) if (k >= m_floats.size() || f[k] != m_floats[k]) floats.push_back({ static_cast<int32_t>(k), f[k] });
+    m_bools.swap(b); m_ints.swap(i); m_floats.swap(f);
+    if (bools.empty() && ints.empty() && floats.empty()) return;
+    SendEntries(PlotKind::Bool, bools, -1);
+    SendEntries(PlotKind::Int, ints, -1);
+    SendEntries(PlotKind::Float, floats, -1);
+    std::string first;
+    for (size_t k = 0; k < bools.size() && k < 6; ++k) first += " b" + std::to_string(bools[k].index) + "=" + std::to_string(bools[k].value);
+    for (size_t k = 0; k < ints.size() && k < 4; ++k) first += " i" + std::to_string(ints[k].index) + "=" + std::to_string(ints[k].value);
+    Log("PortPlot: host plot changed: " + std::to_string(bools.size()) + " bool(s), " + std::to_string(ints.size()) + " int(s), " +
+        std::to_string(floats.size()) + " float(s) sent;" + first);
+}
+
+void PortPlot::SendAll(uint8_t slot) {
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    if (!Read(b, i, f)) { Log("PortPlot: no plot table to send"); return; }
+    NetManager& net = NetManager::Get();
+    for (size_t off = 0; off < b.size(); off += kMaxPlotWords) {
+        PlotBoolWordsPacket p{};
+        p.firstWord = static_cast<uint16_t>(off);
+        p.count = static_cast<uint8_t>(std::min<size_t>(kMaxPlotWords, b.size() - off));
+        for (uint8_t k = 0; k < p.count; ++k) p.words[k] = b[off + k];
+        net.SendToSlot(slot, CH_WORLD, p, true);
+    }
+    std::vector<PlotEntry> ints, floats;
+    for (size_t k = 0; k < i.size(); ++k) if (i[k]) ints.push_back({ static_cast<int32_t>(k), i[k] });
+    for (size_t k = 0; k < f.size(); ++k) if (f[k]) floats.push_back({ static_cast<int32_t>(k), f[k] });
+    SendEntries(PlotKind::Int, ints, slot);
+    SendEntries(PlotKind::Float, floats, slot);
+    Log("PortPlot: sent Player " + std::to_string(slot + 1) + " the whole plot table (" + std::to_string(b.size()) + " bool words, " +
+        std::to_string(ints.size()) + " ints, " + std::to_string(floats.size()) + " floats)");
+}
+
+// True when our table already holds `value` there (have: the table was read)
+static bool Holds(uint8_t kind, int32_t index, int32_t value, bool have, const std::vector<uint32_t>& b,
+                  const std::vector<int32_t>& i, const std::vector<int32_t>& f) {
+    if (!have || index < 0) return false;
+    const size_t x = static_cast<size_t>(index);
+    if (kind == PlotKind::Bool) return x / 32 < b.size() && (((b[x / 32] >> (x % 32)) & 1) != 0) == (value != 0);
+    if (kind == PlotKind::Int) return x < i.size() && i[x] == value;
+    if (kind == PlotKind::Float) return x < f.size() && f[x] == value;
+    return false;
+}
+
+bool PortPlot::ApplyOne(uint8_t kind, int32_t index, int32_t value, bool have, const std::vector<uint32_t>& b,
+                        const std::vector<int32_t>& i, const std::vector<int32_t>& f) {
+    if (index < 0 || Holds(kind, index, value, have, b, i, f)) return false;
+    if (kind == PlotKind::Bool) return PortGame::PlotSetBool(index, value != 0);
+    if (kind == PlotKind::Int) return PortGame::PlotSetInt(index, value);
+    if (kind == PlotKind::Float) { float v; memcpy(&v, &value, sizeof(v)); return PortGame::PlotSetFloat(index, v); }
+    return false;
+}
+
+void PortPlot::HoldForLaunch() {
+    if (!NetManager::Get().IsClient() || !GameState::Get().Settings().plotSync.load()) return;
+    const double now = EngineBridge::NowMs();
+    if (!m_holding) { m_held.clear(); m_heldTotal = m_heldOurs = 0; }
+    m_holding = true;
+    m_holdSinceMs = m_holdCineMs = m_holdCheckMs = now;
+    m_holdEpoch = EngineBridge::Get().WorldEpoch();
+    Log("PortPlot: holding the host's plot changes while our own launch chain runs (it checks values the host's chain set first)");
+}
+
+void PortPlot::HoldTick(double now) {
+    if (!m_holding || now - m_holdCheckMs < 250.0) return;
+    m_holdCheckMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    const bool have = Read(b, i, f);
+    for (auto it = m_held.begin(); it != m_held.end();) {   // our own chain set it too: nothing to apply
+        if (Holds(static_cast<uint8_t>(it->first >> 32), static_cast<int32_t>(it->first & 0xFFFFFFFFu), it->second, have, b, i, f)) {
+            ++m_heldOurs;
+            it = m_held.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (PortWorld::Get().HostInCinematic()) m_holdCineMs = now;
+    const char* why = nullptr;
+    if (eb.WorldEpoch() != m_holdEpoch) why = "a new world";
+    else if (now - m_holdSinceMs >= 120000.0) why = "120 s";
+    else if (now - m_holdSinceMs >= 10000.0 && now - m_holdCineMs >= 3000.0) why = "the host's scene is over";
+    if (!why) return;
+    m_holding = false;
+    int changed = 0;
+    std::string first;
+    for (const auto& [key, value] : m_held) {
+        const uint8_t kind = static_cast<uint8_t>(key >> 32);
+        const int32_t index = static_cast<int32_t>(key & 0xFFFFFFFFu);
+        if (!ApplyOne(kind, index, value, have, b, i, f)) continue;
+        ++changed;
+        if (changed <= 6) first += std::string(" ") + (kind == PlotKind::Bool ? "b" : kind == PlotKind::Int ? "i" : "f") + std::to_string(index);
+    }
+    m_applied += changed;
+    char line[200];
+    snprintf(line, sizeof(line), "PortPlot: launch hold over (%s) after %.1f s: %d of the host's %d held value(s) our own game had set too, %d applied now",
+             why, (now - m_holdSinceMs) / 1000.0, m_heldOurs, m_heldTotal, changed);
+    Log(line + (first.empty() ? std::string() : ";" + first));
+    m_held.clear();
+}
+
+void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
+    if (!GameState::Get().Settings().plotSync.load()) return;
+    int changed = 0;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    const bool have = Read(b, i, f);
+    int held = 0;
+    for (uint8_t k = 0; k < p.count && k < kMaxPlotEntries; ++k) {
+        const PlotEntry& e = p.entries[k];
+        if (e.index < 0) continue;
+        if (m_holding) {   // v0.20.104: our own launch chain goes first
+            if (Holds(p.kind, e.index, e.value, have, b, i, f)) { m_held.erase((static_cast<uint64_t>(p.kind) << 32) | static_cast<uint32_t>(e.index)); continue; }
+            auto [it, added] = m_held.insert_or_assign((static_cast<uint64_t>(p.kind) << 32) | static_cast<uint32_t>(e.index), e.value);
+            (void)it;
+            if (added) ++m_heldTotal;
+            ++held;
+            continue;
+        }
+        if (ApplyOne(p.kind, e.index, e.value, have, b, i, f)) ++changed;
+    }
+    if (held) {
+        std::string first;
+        for (uint8_t k = 0; k < p.count && k < kMaxPlotEntries && k < 6; ++k)
+            first += std::string(" ") + (p.kind == PlotKind::Bool ? "b" : p.kind == PlotKind::Int ? "i" : "f") + std::to_string(p.entries[k].index) + "=" + std::to_string(p.entries[k].value);
+        Log("PortPlot: held " + std::to_string(held) + " of the host's plot value(s) (kind " + std::to_string(p.kind) + ") for our own launch chain;" + first);
+    }
+    m_applied += changed;
+    if (changed) Log("PortPlot: took " + std::to_string(changed) + " of the host's plot value(s) (kind " + std::to_string(p.kind) + ")");
+}
+
+void PortPlot::ApplyWords(const PlotBoolWordsPacket& p) {
+    if (!GameState::Get().Settings().plotSync.load()) return;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    if (!Read(b, i, f)) return;
+    int changed = 0;
+    for (uint8_t k = 0; k < p.count && k < kMaxPlotWords; ++k) {
+        const size_t w = static_cast<size_t>(p.firstWord) + k;
+        const uint32_t mine = w < b.size() ? b[w] : 0;
+        uint32_t diff = mine ^ p.words[k];
+        while (diff) {
+            const int bit = __builtin_ctz(diff);
+            diff &= diff - 1;
+            if (PortGame::PlotSetBool(static_cast<int>(w * 32 + bit), ((p.words[k] >> bit) & 1) != 0)) ++changed;
+        }
+    }
+    m_applied += changed;
+    if (changed) Log("PortPlot: resync: " + std::to_string(changed) + " bool(s) differed from the host's (words " +
+                     std::to_string(p.firstWord) + "+" + std::to_string(p.count) + ")");
+}
+
+void PortPlot::ProbeInfo(const std::string& args) {
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    if (!Read(b, i, f)) { Log("PortPlot: no plot table"); return; }
+    std::string line = "PortPlot: table " + std::to_string(b.size()) + " bool words, " + std::to_string(i.size()) + " ints, " +
+                       std::to_string(f.size()) + " floats; applied " + std::to_string(m_applied) + ", packets sent " + std::to_string(m_sent);
+    std::istringstream in(args);
+    std::string kind; int idx = -1;
+    if (in >> kind >> idx && idx >= 0) {
+        if (kind == "bool" && static_cast<size_t>(idx / 32) < b.size()) line += "; bool " + std::to_string(idx) + " = " + std::to_string((b[idx / 32] >> (idx % 32)) & 1);
+        if (kind == "int" && static_cast<size_t>(idx) < i.size()) line += "; int " + std::to_string(idx) + " = " + std::to_string(i[idx]);
+    }
+    Log(line);
+}
+
+} // namespace ME3Coop

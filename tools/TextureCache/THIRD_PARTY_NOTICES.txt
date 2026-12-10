@@ -1,0 +1,52 @@
+ExtranetCoop_TextureCache (the co-op mods' picture cache tool, version 2.2.0): third-party notices
+====================================================================================================
+
+The tool's own code (tools/TextureCache: Program.cs, PowerIcons.cs, Package.cs, Texture.cs, Oodle.cs, Raster.cs) reads the game's
+packages and writes its PNG files itself. It no longer uses ImageSharp (from 2.0.1).
+
+It uses these libraries (NuGet packages), shipped as DLLs next to the tool or inside "Install Extranet Co-op.exe":
+
+  Library                              Version  Licence                                  Source
+  BCnEncoder.Net (BCnEncoder.dll)      2.2.1    MIT OR Unlicense (used under MIT)        https://github.com/Nominom/BCnEncoder.NET
+  CommunityToolkit.HighPerformance     8.4.0    MIT                                      https://github.com/CommunityToolkit/dotnet
+    (a dependency of BCnEncoder.Net)
+
+It does not ship, copy or contain the game's Oodle decompressor (oo2core_8_win64.dll): at run time it loads the player's own
+copy from the game's Binaries\Win64 folder.
+"Install Extranet Co-op.exe" is a self-contained .NET 10 program: it also carries the .NET runtime (MIT License, (c) .NET Foundation
+and Contributors, https://github.com/dotnet/runtime).
+
+====================================================================================================
+BCnEncoder.Net 2.2.1
+Authors: Nominom (per the package's metadata). Licence expression: MIT OR Unlicense. Used under the MIT License:
+
+Copyright (c) Nominom and BCnEncoder.NET contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+====================================================================================================
+CommunityToolkit.HighPerformance 8.4.0 (the package's License.md)
+
+# .NET Community Toolkit
+
+Copyright © .NET Foundation and Contributors
+
+All rights reserved.
+
+## MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED *AS IS*, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

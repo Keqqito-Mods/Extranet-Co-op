@@ -1,0 +1,1623 @@
+#include "KismetSync.hpp"
+#include "CutsceneWatch.hpp"
+#include "CoopHud.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <unordered_set>
+
+#include "Core/Log.hpp"
+#include "Network/NetManager.hpp"
+#include "Network/PacketInject.hpp"
+#include "Util/KeyNames.hpp"
+#include "Util/Validation.hpp"
+#include "GameState.hpp"
+#include "Gamepad.hpp"
+#include "PadCombos.hpp"
+#include "LootSync.hpp"
+#include "MissionIntro.hpp"
+#include "SquadManager.hpp"
+#include "WalkBodies.hpp"
+#include "WorldSync.hpp"
+
+namespace ME3Coop {
+
+using namespace Sdk;
+
+namespace {
+constexpr int kScanSlice = 30000;          // GObjects entries examined per frame
+constexpr double kOutputSettleMs = 150.0;  // host: wait this long after a fire before reading outputs
+constexpr double kPendingTtlMs = 20000.0;  // client: give up on an event not found after this
+constexpr double kRetryMs = 500.0;
+constexpr int kMaxLoggedPerWorld = 400;    // fired/applied lines per world before going quiet (v0.15.0: was 200)
+constexpr int kMaxProblemLogs = 300;       // v0.15.0: refused/dropped lines per world, counted apart from the rest
+constexpr float kBenchNoteUnits = 300.0f;  // v0.15.0: a client this close to a blocked weapon bench is told why
+constexpr double kApplyDelayMs = 500.0;    // client: let our own Kismet catch up first (downstream events)
+
+// Stage 3 run 3: events the game fires by itself on every machine, or that only the sequence
+// itself can activate. Mirroring them fires them twice (level-live events start spawners) or is
+// refused (SequenceActivated). Conversation nodes follow the local conversation, which now
+// takes the host's replies (WorldSync::ApplyDialogueChoices, v0.4.5).
+bool IsLocalOnlyEvent(const char* cls) {
+    static const char* kSkip[] = { "SeqEvent_SequenceActivated", "SeqEvent_LevelLoaded", "SeqEvent_LevelStartup",
+                                   "SeqEvent_LevelBeginning", "LevelIsLive", "PersistentLevelStarted",
+                                   "BioSeqEvt_ConvNode" };
+    for (const char* k : kSkip) if (strstr(cls, k)) return true;
+    return false;
+}
+
+std::string LowerCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+    return s;
+}
+bool SameMapName(const std::string& a, const std::string& b) {
+    return !a.empty() && LowerCopy(a) == LowerCopy(b);
+}
+
+// v0.15.0 (3-player session fixes 6/7): the screen a use opens, from the Kismet actions it leads to. Walks the
+// output links up to 6 ops deep and into sequence references (their SequenceActivated events), as a Mars
+// datapad goes Used -> SequenceReference (REF_DATAPAD_04) -> SequenceActivated -> CompareBool -> ShowMessage.
+// v0.18.0: the walk itself, shared by the screen and the award lookups; visit() returns true to stop.
+void WalkUseChain(UObject* evt, const std::function<bool(UObject*)>& visit) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* seqRef = eb.FindClass("SequenceReference");
+    UClass* seqCls = eb.FindClass("Sequence");
+    UClass* activated = eb.FindClass("SeqEvent_SequenceActivated");
+    std::vector<std::pair<UObject*, int>> todo{ { evt, 0 } };
+    std::vector<UObject*> seen;
+    while (!todo.empty() && seen.size() < 96) {
+        auto [op, depth] = todo.back();
+        todo.pop_back();
+        if (!op || std::find(seen.begin(), seen.end(), op) != seen.end()) continue;
+        seen.push_back(op);
+        if (op != evt && visit(op)) return;
+        if (depth >= 6 || !IsValidReadPtr(op, SeqOp_OutputLinks + sizeof(TArray<uint8_t>))) continue;
+        // A sequence (or a reference to one) as the target: carry on from its SequenceActivated events.
+        UObject* inner = nullptr;
+        if (seqRef && eb.IsA(op, seqRef)) inner = Field<UObject*>(op, SeqRef_oSequenceReference);
+        else if (op != evt && seqCls && eb.IsA(op, seqCls)) inner = op;
+        if (inner && activated && IsValidReadPtr(inner, Sequence_SequenceObjects + sizeof(TArray<UObject*>))) {
+            auto& objs = Field<TArray<UObject*>>(inner, Sequence_SequenceObjects);
+            for (int i = 0; objs.Data && i < std::min(objs.Count, 256); ++i)
+                if (objs.Data[i] && eb.IsA(objs.Data[i], activated)) todo.emplace_back(objs.Data[i], depth + 1);
+        }
+        auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+        for (int i = 0; outs.Data && i < std::min(outs.Count, 16); ++i) {
+            auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+            for (int k = 0; targets.Data && k < std::min(targets.Count, 16); ++k)
+                todo.emplace_back(Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp), depth + 1);
+        }
+    }
+}
+
+// v0.18.6 (WORKLIST_2026-10-21 T4.1, the 16:47 airlock: Player 2 opened SFXDoor_7 alone and Airlock_and_Helmet ran
+// without Shepard; the inner door then locked): what a door's interaction chain does besides opening it. "" = a plain door.
+std::string StoryChainOf(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const char* kStory[] = { "SFXSeqAct_SetObjective", "SFXSeqAct_EndObjective", "BioSeqAct_SetStreamingState", "SFXSeqAct_ToggleHelmet",
+                                    "SFXSeqAct_StartConversation", "BioSeqAct_StartConversation", "SFXSeqAct_HenchmanUseInteractionPoint",
+                                    "SeqAct_ToggleInput", "BioSeqAct_BlackScreen" };
+    std::string found;
+    WalkUseChain(evt, [&](UObject* op) {
+        for (const char* k : kStory) if (eb.IsA(op, k)) { found = eb.Name(eb.ClassOf(op)); return true; }
+        if (eb.IsA(op, "SeqAct_Interp")) {           // a cinematic (director track): a story scene, not a door's animation
+            UObject* data = Field<UObject*>(op, Interp_InterpData);
+            if (!data) return false;
+            auto& groups = Field<TArray<UObject*>>(data, InterpData_InterpGroups);
+            for (int i = 0; groups.Data && i < std::min(groups.Count, 64); ++i)
+                if (groups.Data[i] && eb.IsA(groups.Data[i], "InterpGroupDirector")) { found = "a cutscene"; return true; }
+        }
+        return false;
+    });
+    return found;
+}
+
+std::string ScreenChainOf(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const struct { const char* cls; const char* screen; } kScreens[] = {
+        { "SFXSeqAct_StoreGUI", "store" }, { "SFXSeqAct_LaunchWeaponSelection", "weapon bench" },
+        { "SFXSeqAct_OpenWeaponSelection", "weapon bench" }, { "BioSeqAct_ShowMessage", "message" },
+        { "SFXSeqAct_ShowCharacterRecordGUI", "character record" },
+        // v0.18.4 (WORKLIST_2026-10-20d S4.3, the Citadel's poi_elevator_* asked a host 14,000 units away): the elevator
+        // screen is personal too, as on the Normandy: each player rides on its own
+        { "SFXSeqAct_ElevatorGUI", "elevator" },
+    };
+    constexpr int kCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
+    UClass* classes[kCount] = {};
+    for (int i = 0; i < kCount; ++i) classes[i] = eb.FindClass(kScreens[i].cls);
+    std::string found;
+    WalkUseChain(evt, [&](UObject* op) {
+        for (int i = 0; i < kCount; ++i) if (classes[i] && eb.IsA(op, classes[i])) { found = kScreens[i].screen; return true; }
+        return false;
+    });
+    return found;
+}
+
+// v0.18.0 (P4.1, P3 20:39:59: locker rewards (gauntlets, a chestplate) stayed with the client because the use shows a
+// message): the actions in a use's chain that give the squad something. Those run on the host (the shared save).
+std::vector<UObject*> AwardOpsOf(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const char* kAwards[] = { "SFXSeqAct_AwardTreasure", "SFXSeqAct_AwardResource", "SFXSeqAct_GiveWeapon",
+                                     "SFXSeqAct_GivePlotWeapon", "SFXSeqAct_AwardGAWAsset" };
+    UClass* classes[5] = {};
+    for (int i = 0; i < 5; ++i) classes[i] = eb.FindClass(kAwards[i]);
+    std::vector<UObject*> out;
+    WalkUseChain(evt, [&](UObject* op) {
+        for (int i = 0; i < 5; ++i) if (classes[i] && eb.IsA(op, classes[i])) { if (out.size() < 8) out.push_back(op); break; }
+        return false;
+    });
+    return out;
+}
+
+// v0.11.0 (two-PC: a client's weapon bench and datapad opened on the host's screen): uses that open a
+// personal screen run only for the player who used them, never on the host. Matched on the names of the
+// event's sequences (not the level: "230Lockers" is a map name) and of its originator and its class.
+// Returns the matching word, or "" for a world use (doors, lifts, consoles), which the host fires.
+std::string PersonalUseWhy(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const char* kPersonal[] = { "weaponbench", "bench", "datapad", "pda", "locker", "store", "shop", "kiosk",
+                                       "armor", "armour", "email", "codex", "journal", "upgrade" };
+    std::string text;
+    UObject* seq = Field<UObject*>(evt, SeqObj_ParentSequence);
+    for (int depth = 0; seq && depth < 4; ++depth, seq = Field<UObject*>(seq, SeqObj_ParentSequence))
+        text += " " + std::string(eb.Name(seq));
+    if (UObject* orig = Field<UObject*>(evt, SeqEvent_Originator))
+        if (!eb.IsPendingKill(orig)) text += " " + std::string(eb.Name(orig)) + " " + eb.Name(eb.ClassOf(orig));
+    text = LowerCopy(text);
+    // v0.15.0: a keyword must start a word ("store" in "restore", "pda" in "update", "shop" in "workshop" don't count).
+    for (const char* k : kPersonal)
+        for (size_t at = text.find(k); at != std::string::npos; at = text.find(k, at + 1))
+            if (at == 0 || !std::isalpha(static_cast<unsigned char>(text[at - 1]))) return k;
+    return ScreenChainOf(evt);   // v0.15.0 (fix 7: Mars datapads matched no name): what the use opens
+}
+} // namespace
+
+KismetSync& KismetSync::Get() {
+    static KismetSync instance;
+    return instance;
+}
+
+void KismetSync::Initialize() {
+    NetManager::Get().RegisterHandler(PacketType::KismetEventFired, [this](uint8_t, const uint8_t* d, size_t n) {
+        if (!NetManager::Get().IsClient()) return;
+        if (CutsceneWatch::Get().LagHold(d, n)) return;   // v0.18.74 (probe oplag)
+        KismetEventPacket p;
+        memcpy(&p, d, sizeof(p));
+        p.path[kMaxKismetPath - 1] = 0;
+        HandleEvent(p);
+    });
+    NetManager::Get().RegisterHandler(PacketType::KismetOpResult, [this](uint8_t, const uint8_t* d, size_t) {   // v0.18.92 (C2)
+        if (!NetManager::Get().IsClient()) return;
+        KismetOpResultPacket p;
+        memcpy(&p, d, sizeof(p));
+        p.path[kMaxKismetPath - 1] = 0;
+        OnOpResult(p);
+    });
+    NetManager::Get().RegisterHandler(PacketType::KismetUseRequest, [this](uint8_t slot, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsHost()) return;
+        KismetUseRequestPacket p;
+        memcpy(&p, d, sizeof(p));
+        p.path[kMaxKismetPath - 1] = 0;
+        p.originator[kMaxKismetPath - 1] = 0;
+        HandleUseRequest(slot, p);
+    });
+    // v0.17.0 (protocol 430): the host started a cutscene matinee or conversation op (CutsceneWatch starts it here).
+    NetManager::Get().RegisterHandler(PacketType::KismetOpStart, [](uint8_t, const uint8_t* d, size_t n) {
+        if (!NetManager::Get().IsClient()) return;
+        if (CutsceneWatch::Get().LagHold(d, n)) return;   // v0.18.73/74 (probe oplag)
+        KismetOpStartPacket p;
+        memcpy(&p, d, sizeof(p));
+        p.path[kMaxKismetPath - 1] = 0;
+        CutsceneWatch::Get().HandleOpStart(p);
+    });
+    // v0.18.0 (protocol 431): the actor a host matinee group plays on.
+    NetManager::Get().RegisterHandler(PacketType::KismetOpBind, [](uint8_t, const uint8_t* d, size_t n) {
+        if (!NetManager::Get().IsClient()) return;
+        if (CutsceneWatch::Get().LagHold(d, n)) return;   // v0.18.74 (probe oplag)
+        KismetOpBindPacket p;
+        memcpy(&p, d, sizeof(p));
+        CutsceneWatch::Get().HandleOpBind(p);
+    });
+    // v0.18.2 (protocol 433, P6): the host's answer to our hub use; the host's hub scene started / ended.
+    NetManager::Get().RegisterHandler(PacketType::HubUseResult, [this](uint8_t, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsClient()) return;
+        HubUseResultPacket p;
+        memcpy(&p, d, sizeof(p));
+        HandleHubUseResult(p);
+    });
+    NetManager::Get().RegisterHandler(PacketType::HubScene, [](uint8_t, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsClient()) return;
+        HubScenePacket p;
+        memcpy(&p, d, sizeof(p));
+        CutsceneWatch::Get().HandleHubScene(p);
+    });
+}
+
+void KismetSync::ResetWorld() {
+    m_events.clear();
+    m_opResults.clear();   // v0.18.92 (C2): results name the old world's ops
+    m_overRuns.clear();    // v0.18.100
+    m_ownRuns.clear();
+    m_touchBlocked = 0;   // v0.11.0: the events went with the world
+    m_byPtr.clear();
+    m_byHash.clear();
+    m_scanCursor = 0;
+    m_fullPassDone = false;
+    m_logged = 0;
+    m_pending.clear();
+    m_ownerCache.clear();
+    m_blockedUses = 0;                  // the world's events are gone with it
+    m_useGated = 0;                     // v0.17.0
+    m_byNorm.clear();
+    m_byNormFor = static_cast<size_t>(-1);
+    m_benchBlocked = 0;
+    m_problemLogs = 0;
+    m_quietLogged = false;
+    m_shipBlockLogged = false;
+    m_hubGated = 0;                     // v0.18.2: the events went with the world
+    m_hubSortLogs = 0;
+    m_guardPath.clear();
+}
+
+bool KismetSync::Alive(const Entry& e) const {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!objs || e.gobjIndex < 0 || e.gobjIndex >= objs->Count) return false;
+    if (objs->Data[e.gobjIndex] != e.evt) return false;            // freed (GC after a level unload)
+    if (eb.IsPendingKill(e.evt)) return false;
+    return eb.IsA(e.evt, m_seqEventClass);                          // slot reused by another object
+}
+
+void KismetSync::SnapshotDownstream(Entry& e) const {
+    e.downstreamCounts.clear();
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    if (!outs.Data || outs.Count <= 0 || outs.Count > 32) return;
+    for (int i = 0; i < outs.Count; ++i) {
+        uint8_t* link = outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride;
+        auto& targets = Field<TArray<uint8_t>>(link, SeqOutputLink_Links);
+        int32_t sum = 0;
+        for (int k = 0; targets.Data && k < targets.Count && k < 64; ++k) {
+            UObject* op = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+            if (op && IsValidReadPtr(op, SeqOp_ActivateCount + 4)) sum += Field<int32_t>(op, SeqOp_ActivateCount);
+        }
+        e.downstreamCounts.push_back(sum);
+    }
+}
+
+uint32_t KismetSync::FiredOutputs(const Entry& e) const {
+    Entry now = e;
+    SnapshotDownstream(now);
+    uint32_t mask = 0;
+    for (size_t i = 0; i < now.downstreamCounts.size() && i < e.downstreamCounts.size() && i < 32; ++i)
+        if (now.downstreamCounts[i] > e.downstreamCounts[i]) mask |= 1u << i;
+    return mask;
+}
+
+uint32_t KismetSync::ImpulseMask(const Entry& e) const {
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    uint32_t mask = 0;
+    for (int i = 0; outs.Data && i < outs.Count && i < 32; ++i)
+        if (Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) & SeqOutputLink_bHasImpulse)
+            mask |= 1u << i;
+    return mask;
+}
+
+void KismetSync::ScanSlice() {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!objs || !objs->Data) return;
+    if (!m_seqEventClass) m_seqEventClass = eb.FindClass("SequenceEvent");
+    if (!m_seqEventClass) return;
+    if (m_scanCursor >= objs->Count) {
+        m_scanCursor = 0;
+        m_fullPassDone = true;
+        // Compact: drop events that were freed with their level.
+        std::vector<Entry> keep;
+        keep.reserve(m_events.size());
+        for (auto& e : m_events) if (e.evt && Alive(e)) keep.push_back(std::move(e));
+        m_events.swap(keep);
+        m_byPtr.clear();
+        m_byHash.clear();
+        m_byNormFor = static_cast<size_t>(-1);   // v0.17.0: indices changed
+        for (size_t i = 0; i < m_events.size(); ++i) {
+            m_byPtr[m_events[i].evt] = i;
+            m_byHash.emplace(m_events[i].hash, i);
+        }
+    }
+    const int end = std::min(objs->Count, m_scanCursor + kScanSlice);
+    for (int i = m_scanCursor; i < end; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, m_seqEventClass)) continue;
+        if (m_byPtr.count(o)) continue;
+        if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        Entry e;
+        e.evt = o;
+        e.gobjIndex = i;
+        e.lastCount = Field<int32_t>(o, SeqEvent_TriggerCount);   // baseline: only new fires count
+        e.isUsed = eb.IsA(o, "SeqEvent_Used");
+        e.isTouch = eb.IsA(o, "SeqEvent_Touch");
+        e.isDoor = eb.IsA(o, "SFXSeqEvt_SFXDoorInteraction");   // v0.18.0 (P2.4)
+        e.isDamage = eb.IsA(o, "SeqEvent_TakeDamage");          // v0.18.74 (O3)
+        e.path = eb.FullPath(o, 12);
+        // v0.18.4 (WORKLIST_2026-10-20d S2.3): the UI world (menus, the character screen) is each PC's own
+        if (e.path.rfind("BIOG_UIWorld", 0) == 0) { m_byPtr[o] = static_cast<size_t>(-1); continue; }
+        e.hash = Fnv1a32(e.path.c_str());
+        SnapshotDownstream(e);
+        m_byPtr[o] = m_events.size();
+        m_byHash.emplace(e.hash, m_events.size());
+        m_events.push_back(std::move(e));
+    }
+    m_scanCursor = end;
+}
+
+void KismetSync::Tick() {
+    EngineBridge& eb = EngineBridge::Get();
+    RestoreSwitchOutputs();                                 // v0.18.92 (C2): RandomSwitch links we turned off for one run
+    OverRunTick(EngineBridge::NowMs());                     // v0.18.100
+    if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); ResetWorld(); }
+    NetManager& net = NetManager::Get();
+    const bool enabled = GameState::Get().Settings().kismetSync.load();
+    const bool active = m_watch || m_scanAlways || (enabled && net.IsActive());
+    // v0.9.0 (5.5): while a client walks the Normandy (or a hub) with bodies, its own uses stay off.
+    // v0.18.2 (P6): that is now the "all off" mode; "sorted" (the default) is below, "off" leaves every use ours.
+    const int hubMode = GameState::Get().Settings().hubUseMode.load();
+    const bool hubClient = net.IsClient() && WalkBodies::Get().Active() && eb.InGame() && eb.WorldSettled();
+    const bool shipBlock = hubClient && hubMode == 1;
+    if (shipBlock) { if (m_hubGated) HubGate(false); ScanSlice(); ShipUseBlock(true); ShipElevatorWatch(EngineBridge::NowMs()); return; }
+    if (m_blockedUses) ShipUseBlock(false);
+    // v0.15.0 (fix 6): a client's weapon bench uses stay off while it is in a session (missions and hubs).
+    // v0.16.8 (Cowork 2026-10-17: 146 off/on cycles in 74 s on Mars): the "back on" branch ran on every tick between two
+    // 500 ms scans. Uses go back on only when the session ends; a new world clears the count (ResetWorld).
+    const bool inSession = net.IsClient() && net.IsHandshaken();
+    const bool benchBlock = inSession && eb.InGame() && eb.WorldSettled();
+    if (benchBlock && EngineBridge::NowMs() >= m_benchNextMs) { m_benchNextMs = EngineBridge::NowMs() + 500.0; ScanSlice(); BenchBlock(true, EngineBridge::NowMs()); }
+    else if (!inSession && m_benchBlocked) BenchBlock(false, EngineBridge::NowMs());
+    // v0.18.2 (P6): a client's hub uses sorted by effect; story and mission ones go to the host with a prompt.
+    if (hubClient && hubMode == 0 && inSession) {
+        ScanSlice();
+        HubClientTick(EngineBridge::NowMs());
+        ShipElevatorWatch(EngineBridge::NowMs());
+        return;
+    }
+    // v0.18.80 (QA 000836: after the host's hub scene the client's Aria use ran locally): a scene or a load can make WorldSettled flicker,
+    // and that gave every gated use back to our game; they go back only when we are really no hub client any more
+    const bool stillHubClient = net.IsClient() && inSession && !eb.InMission() && hubMode == 0;
+    if (m_hubGated && !stillHubClient) HubGate(false);
+    if (net.IsHost() && WalkBodies::Get().Active() && !eb.InMission() && eb.InGame()) HostHubTick(EngineBridge::NowMs());
+    else if (net.IsHost() && eb.InMission() && m_prompt.open) HostHubTick(EngineBridge::NowMs());   // v0.18.6 (T4.1): story doors
+    if (m_touchBlocked && (!active || !net.IsClient() || !SquadManager::Get().IsPossessing())) PlayerTouchBlock(false);   // v0.11.0
+    if (!active || !eb.InGame() || !eb.WorldSettled()) return;
+    if (!m_watch && !eb.InMission()) return;
+
+    ScanSlice();
+    const double now = EngineBridge::NowMs();
+    if (net.IsClient()) {
+        if (now >= m_touchBlockNextMs) {   // v0.11.0, twice a second (streamed-in levels add events)
+            m_touchBlockNextMs = now + 500.0;
+            PlayerTouchBlock(SquadManager::Get().IsPossessing() && GameState::Get().Settings().hostOnlyTriggers.load());
+        }
+        // v0.17.0 (P2.1): route our Use through the host while we control a squadmate here.
+        const bool gate = SquadManager::Get().IsPossessing() && net.IsHandshaken() && GameState::Get().Settings().kismetSync.load();
+        if (gate && now >= m_useGateNextMs) { m_useGateNextMs = now + 500.0; UseGate(true); }
+        else if (!gate && m_useGated) UseGate(false);
+        if (gate) ClientUsePress(now);
+        ClientApplyPending(now);
+        ClientReportUses(now);
+    }
+    else if (m_useGated) UseGate(false);
+    else if (m_watch || net.IsActive()) HostPoll(now);   // v0.13.0: storywatch alone only scans
+}
+
+UObject* KismetSync::FindActiveOpUsing(const std::vector<UObject*>& objs, const std::function<bool(UObject*)>& accept) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (objs.empty()) return nullptr;
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    if (!objVar) return nullptr;
+    std::unordered_set<UObject*> seen;
+    for (const Entry& e : m_events) {
+        if (!e.evt || !Alive(e)) continue;
+        UObject* seq = Field<UObject*>(e.evt, SeqObj_ParentSequence);
+        for (int depth = 0; seq && depth < 8 && seen.insert(seq).second; ++depth, seq = Field<UObject*>(seq, SeqObj_ParentSequence)) {
+            if (!IsValidReadPtr(seq, Sequence_ActiveSequenceOps + sizeof(TArray<UObject*>))) break;
+            auto& ops = Field<TArray<UObject*>>(seq, Sequence_ActiveSequenceOps);
+            if (!ops.Data || ops.Count <= 0 || ops.Count > 128) continue;
+            for (int i = 0; i < ops.Count; ++i) {
+                UObject* op = ops.Data[i];
+                if (!op || !IsValidReadPtr(op, SeqOp_Flags + 4)) continue;
+                auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+                if (!links.Data || links.Count <= 0 || links.Count > 32) continue;
+                for (int l = 0; l < links.Count; ++l) {
+                    auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(l) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+                    if (!vars.Data || vars.Count <= 0 || vars.Count > 32) continue;
+                    for (int v = 0; v < vars.Count; ++v) {
+                        UObject* var = vars.Data[v];
+                        if (!var || !eb.IsA(var, objVar)) continue;
+                        UObject* val = Field<UObject*>(var, SeqVarObject_ObjValue);
+                        if (val && std::find(objs.begin(), objs.end(), val) != objs.end() && (!accept || accept(op))) return op;
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// v0.11.0: see KismetSync.hpp. Applied to every touch event the scan finds, so streamed-in levels are
+// covered; undone when the client stops controlling a squadmate or the setting goes off.
+void KismetSync::PlayerTouchBlock(bool on) {
+    int changed = 0;
+    for (auto& e : m_events) {
+        if (!e.isTouch || !e.evt || !Alive(e)) continue;
+        uint8_t& who = Field<uint8_t>(e.evt, SeqEvent_WhoTriggers);
+        if (on && e.savedWho < 0 && (who == WT_PlayerOnly || who == WT_PlayerOnlyLocal)) {
+            e.savedWho = static_cast<int8_t>(who);
+            who = WT_TagList;
+            ++m_touchBlocked;
+            ++changed;
+        } else if (!on && e.savedWho >= 0) {
+            if (who == WT_TagList) who = static_cast<uint8_t>(e.savedWho);
+            e.savedWho = -1;
+            ++changed;
+        }
+    }
+    if (!on && changed) {
+        Log("KismetSync: our " + std::to_string(changed) + " player-only touch events trigger for us again");
+        m_touchBlocked = 0;
+    } else if (on && changed && m_logged < kMaxLoggedPerWorld) {
+        ++m_logged;
+        Log("KismetSync: " + std::to_string(changed) + " more player-only touch events only fire from the host now (" +
+            std::to_string(m_touchBlocked) + " in all; the squadmate you control would trigger Shepard's story triggers here)");
+    }
+}
+
+// v0.9.0 (5.5, walkaround phase 3): a client's own uses on the ship would start conversations, terminals
+// or the galaxy map in its game only (KismetSync sees a use after it has fired). While bodies are on,
+// disable its SeqEvent_Used events except the ones that only move the player (elevator, doors, ladders),
+// and put them back when that ends. The host's game keeps the ship's story.
+// v0.14.0 (stage 9 F1): a use whose Kismet chain opens a store screen stays on (purchases go through the host).
+// v0.15.0: generalised to every personal screen (ScreenChainOf above).
+std::string KismetSync::ScreenUseOf(UObject* evt) { return ScreenChainOf(evt); }
+
+const std::string& KismetSync::ScreenOf(Entry& e) {
+    if (!e.screenChecked) { e.screen = PersonalUseWhy(e.evt); e.screenChecked = 1; }   // names, then the chain
+    return e.screen;
+}
+
+void KismetSync::ShipUseBlock(bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const char* kAllowed[] = { "elev", "door", "lift", "ladder", "stair" };
+    int newlyBlocked = 0, restored = 0;
+    std::string names;
+    for (auto& e : m_events) {
+        if (!e.isUsed || !e.evt || !Alive(e)) continue;
+        uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+        if (!on) {
+            if (e.blockedByUs) { flags |= SeqEvent_bEnabled; e.blockedByUs = false; ++restored; }
+            continue;
+        }
+        if (e.blockedByUs || !(flags & SeqEvent_bEnabled)) continue;
+        std::string what = e.path;
+        if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+            if (!eb.IsPendingKill(orig)) what += std::string(" ") + eb.Name(orig);
+        for (char& ch : what) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        bool allowed = false;
+        for (const char* k : kAllowed) if (what.find(k) != std::string::npos) allowed = true;
+        if (!allowed && !e.screenChecked && ScreenOf(e) == "store")   // v0.14.0: stores stay usable (purchases go through the host)
+            Log("KismetSync: " + e.path + " opens a store; left on for us (purchases go through the host)");
+        if (!allowed && ScreenOf(e) == "store") allowed = true;
+        if (allowed) continue;
+        flags &= ~SeqEvent_bEnabled;
+        e.blockedByUs = true;
+        ++newlyBlocked;
+        if (names.size() < 600) {   // v0.11.0: which ones (two-PC: the elevator didn't work for the client)
+            UObject* parent = Field<UObject*>(e.evt, SeqObj_ParentSequence);
+            UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+            names += std::string(names.empty() ? " [" : ", ") + (parent ? eb.Name(parent) : "?") + "/" + (orig && !eb.IsPendingKill(orig) ? eb.Name(orig) : "?");
+        }
+    }
+    if (on) {
+        m_blockedUses += newlyBlocked;
+        // v0.10.1 (Cowork fix 6): every increase is logged, as "+N (total)", so the "back on" count matches.
+        if (newlyBlocked) {
+            Log("KismetSync: " + std::to_string(newlyBlocked) + " more use events off on this ship for us (" + std::to_string(m_blockedUses) + " in all" +
+                (m_shipBlockLogged ? std::string(")") : std::string("; the host's game keeps its story; elevator and doors still work)")) +
+                (names.empty() ? std::string() : names + "]"));
+            m_shipBlockLogged = true;
+        }
+    } else if (m_blockedUses) {
+        Log("KismetSync: our " + std::to_string(restored) + " ship use events are back on" +
+            (restored < m_blockedUses ? " (" + std::to_string(m_blockedUses - restored) + " of the " + std::to_string(m_blockedUses) + " went with their unloaded levels)" : std::string()));
+        m_blockedUses = 0;
+        m_shipBlockLogged = false;
+    }
+}
+
+// v0.15.0 (3-player session fix 6; user decision 2026-10-17: co-op players change their squadmate's weapons only in
+// the overlay's Squad -> Loadout). Player 3 used a weapon bench on Mars: it opened on Shepard's data in its own game
+// ("Shepard must have ...") and soft-locked it. A client's bench uses are off while it is in a session.
+void KismetSync::BenchBlock(bool on, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    int changed = 0;
+    std::string names;
+    AActor* nearBench = nullptr;
+    APawn* me = eb.PlayerPawn();
+    for (auto& e : m_events) {
+        if (!e.isUsed || !e.evt || !Alive(e)) continue;
+        uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+        if (!on) {
+            if (e.benchBlocked) { flags |= SeqEvent_bEnabled; e.benchBlocked = false; ++changed; }
+            continue;
+        }
+        if (!e.benchBlocked) {
+            const std::string& why = ScreenOf(e);
+            const bool bench = why == "weapon bench" || why == "weaponbench" || why == "bench";
+            if (!bench || !(flags & SeqEvent_bEnabled)) continue;
+            flags &= ~SeqEvent_bEnabled;
+            e.benchBlocked = true;
+            ++changed;
+            if (names.size() < 600) names += (names.empty() ? "" : ", ") + e.path;   // v0.16.8: one line per change
+        }
+        UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+        if (me && orig && !eb.IsPendingKill(orig) && eb.IsA(orig, "Actor") &&
+            (eb.Location(static_cast<AActor*>(orig)) - eb.Location(me)).Size() < kBenchNoteUnits)
+            nearBench = static_cast<AActor*>(orig);
+    }
+    if (on && changed) {
+        m_benchBlocked += changed;
+        Log("KismetSync: " + std::to_string(changed) + " weapon bench use(s) off for us, " + std::to_string(m_benchBlocked) +
+            " in all (co-op players change weapons in the overlay: Squad -> Loadout) [" + names + "]");
+    }
+    else if (!on && changed) { Log("KismetSync: our " + std::to_string(changed) + " weapon bench uses are back on"); m_benchBlocked = 0; }
+    // v0.21.21 (me3-qa 001873, V2120-1: the note sat on top of the intro's cover while the loadout waited): not under the cover.
+    // v0.21.22 (me3-qa 001876: still posted 3.7 s before the loadout opened, in the uncovered gap after our squad screen's
+    // launch): not during any part of our mission intro (loading, squad screen, launch, the loadout wait)
+    if (nearBench && now - m_benchNoteMs > 20000.0 && !MissionIntro::Get().ClientIntroBusy() && !MissionIntro::Get().CoverScreen()) {
+        m_benchNoteMs = now;
+        GameState::Get().SetStatus("Weapon benches are Shepard's. Change your squadmate's weapons in the overlay: Squad -> Loadout.");
+    }
+}
+
+void KismetSync::HostPoll(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    const bool send = net.IsHost() && net.ConnectedClientCount() > 0 && eb.InMission();
+    for (auto& e : m_events) {
+        if (!e.evt || !Alive(e)) { e.evt = nullptr; continue; }
+        const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        if (c < e.lastCount) { e.lastCount = c; SnapshotDownstream(e); continue; }   // Reset()
+        if (c > e.lastCount && e.pendingSinceMs <= 0) {
+            e.pendingSinceMs = now;
+            e.pendingCount = c;
+            e.impulseMask = ImpulseMask(e);
+        }
+        if (e.pendingSinceMs > 0 && now - e.pendingSinceMs >= kOutputSettleMs) {
+            const uint32_t mask = e.impulseMask | FiredOutputs(e);
+            e.lastCount = std::max(c, e.pendingCount);
+            e.pendingSinceMs = 0;
+            SnapshotDownstream(e);
+            bool localOnly = IsLocalOnlyEvent(eb.Name(eb.ClassOf(e.evt)));
+            // v0.15.0 (3-player session fix 6: the host's own weapon bench opened on both clients): a use that opens
+            // a personal screen stays with the player who used it.
+            if (send && !localOnly && e.isUsed) {
+                const std::string personal = PersonalUseWhy(e.evt);
+                if (!personal.empty()) {
+                    localOnly = true;
+                    if (m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: our use of " + e.path + " opens a personal screen (" + personal + "); not sent"); }
+                }
+            }
+            if (send && !localOnly) {
+                KismetEventPacket p{};
+                p.triggerCount = e.lastCount;
+                p.outputMask = mask;
+                p.pathHash = e.hash;
+                CopyToField(p.path, e.path);
+                if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+                    if (!eb.IsPendingKill(orig)) CopyToField(p.originator, eb.FullPath(orig, 12));
+                net.Broadcast(CH_WORLD, p, true);
+                ++m_sent;
+            }
+            if (((send && !localOnly) || m_watch) && m_logged < kMaxLoggedPerWorld) {
+                ++m_logged;
+                char line[64];
+                snprintf(line, sizeof(line), " (count %d, outputs 0x%X)", e.lastCount, mask);
+                Log(std::string("KismetSync: ") + (send ? "sent " : "fired ") + e.path + line);
+            }
+        }
+    }
+}
+
+void KismetSync::ClientReportUses(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    const bool send = net.IsHandshaken() && eb.InMission() && SameMapName(WorldSync::Get().HostMap(), eb.MapName());
+    for (auto& e : m_events) {
+        if ((!e.isUsed && !e.isDamage) || !e.evt || !Alive(e)) continue;   // v0.18.74 (O3): our own shot's TakeDamage events too
+        const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        if (c < e.lastCount) { e.lastCount = c; SnapshotDownstream(e); continue; }
+        if (c > e.lastCount && e.pendingSinceMs <= 0) {      // Activate() (host events) already moved lastCount
+            e.pendingSinceMs = now;
+            e.pendingCount = c;
+            e.impulseMask = ImpulseMask(e);
+        }
+        if (e.pendingSinceMs <= 0 || now - e.pendingSinceMs < kOutputSettleMs) continue;
+        const uint32_t mask = e.impulseMask | FiredOutputs(e);
+        e.lastCount = std::max(c, e.pendingCount);
+        e.pendingSinceMs = 0;
+        SnapshotDownstream(e);
+        if (!send) continue;
+        if (e.helmLocal) continue;           // v0.18.125: our own galaxy map, flown under the helm, is never the host's
+        if (e.isDamage) {   // v0.18.74 (QA review O3): the host fires it too (Kismet glass: the Mars window), with our squadmate
+            // not for pawns: damage to the host's characters goes as damage reports, and the host's own TakeDamage fires those
+            UObject* dOrig = Field<UObject*>(e.evt, SeqEvent_Originator);
+            if (!dOrig || eb.IsPendingKill(dOrig) || eb.IsA(dOrig, "Pawn")) continue;
+            KismetUseRequestPacket d{};
+            d.flags = kUseFlagDamage;
+            d.triggerCount = e.lastCount;
+            d.outputMask = mask;
+            d.pathHash = e.hash;
+            CopyToField(d.path, e.path);
+            if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+                if (!eb.IsPendingKill(orig)) CopyToField(d.originator, eb.FullPath(orig, 12));
+            net.SendToHost(CH_WORLD, d, true);
+            if (m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: our damage fired " + e.path + "; asked the host to fire it too"); }
+            continue;
+        }
+        const std::string personal = PersonalUseWhy(e.evt);   // v0.11.0: benches, datapads, lockers... stay ours
+        if (!personal.empty()) {
+            // v0.18.0 (P4.1): our screen stays ours, but what the use gives (armor, a weapon, credits) is the squad's.
+            const auto awards = AwardOpsOf(e.evt);
+            if (!awards.empty() && personal != "store" && personal != "weapon bench") {
+                KismetUseRequestPacket a{};
+                a.flags = kUseFlagAward;
+                a.triggerCount = e.lastCount;
+                a.pathHash = e.hash;
+                CopyToField(a.path, e.path);
+                if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+                    if (!eb.IsPendingKill(orig)) CopyToField(a.originator, eb.FullPath(orig, 12));
+                net.SendToHost(CH_WORLD, a, true);
+                Log("KismetSync: we used " + e.path + ": a personal screen (" + personal + ") that gives the squad " +
+                    std::to_string(awards.size()) + " item(s) (" + eb.Name(eb.ClassOf(awards[0])) + "...); asked the host to award them");
+                continue;
+            }
+            if (m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: we used " + e.path + ": a personal screen (" + personal + "), not sent to the host"); }
+            continue;
+        }
+        KismetUseRequestPacket p{};
+        p.triggerCount = e.lastCount;
+        p.outputMask = mask;
+        p.pathHash = e.hash;
+        CopyToField(p.path, e.path);
+        if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+            if (!eb.IsPendingKill(orig)) CopyToField(p.originator, eb.FullPath(orig, 12));
+        net.SendToHost(CH_WORLD, p, true);
+        char line[64];
+        snprintf(line, sizeof(line), " (count %d, outputs 0x%X)", e.lastCount, mask);
+        std::string origDesc;   // v0.11.0: what was used (for the personal-screen list)
+        if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
+            if (!eb.IsPendingKill(orig)) origDesc = " [" + eb.NameWithNumber(orig) + ", " + eb.Name(eb.ClassOf(orig)) + "]";
+        Log("KismetSync: we used " + e.path + origDesc + line + "; asked the host to fire it");
+    }
+}
+
+void KismetSync::HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string who = "Player " + std::to_string(slot + 1);
+    if (p.flags & kUseFlagHub) { HandleHubUse(slot, p); return; }   // v0.18.2 (protocol 433, P6.3): asked first (HubUses.cpp)
+    if (!GameState::Get().Settings().kismetSync.load() || !eb.InMission()) return;
+    const std::string path = p.path;
+    Entry* e = FindByHash(p.pathHash, path);
+    if (!e) e = FindAttachDup(path, std::string(p.originator));   // v0.11.0
+    if (!e) e = FindNormalized(path, std::string(p.originator), 0x7FFFFFFF);   // v0.17.0 (P3.2)
+    if (!e || (!e->isUsed && !e->isDoor && !e->isDamage)) { Log("KismetSync: " + who + " used " + path + ": no such Used event here, ignored"); return; }
+    const int32_t here = Field<int32_t>(e->evt, SeqEvent_TriggerCount);
+    // v0.18.74 (QA review O3): a client's own shot fired this TakeDamage event (Kismet glass); fire it here with its squadmate
+    if (p.flags & kUseFlagDamage) {
+        if (!e->isDamage) { Log("KismetSync: " + who + "'s damage event " + path + " isn't a TakeDamage event here; ignored"); return; }
+        if (here >= p.triggerCount) { Log("KismetSync: " + who + "'s damage fired " + path + ": already fired here"); return; }
+        APawn* compD = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
+        const bool okD = Activate(*e, p.outputMask, (who + " damage").c_str(), std::string(p.originator), compD);
+        Log("KismetSync: " + who + "'s damage fired " + path + (okD ? "; fired here too" : "; REFUSED here"));
+        return;
+    }
+    if (p.flags & kUseFlagAward) {                       // v0.18.0 (protocol 431, P4.1): only the awards, no screen here
+        if (here >= p.triggerCount) { Log("KismetSync: " + who + " used " + path + ": its awards were given here already"); return; }
+        int started = 0;
+        std::string names;
+        for (UObject* op : AwardOpsOf(e->evt)) {
+            Parms::ForceActivateInput f{ 0 };
+            if (eb.Call(op, "ForceActivateInput", "SequenceOp", &f)) { ++started; if (names.size() < 160) names += (names.empty() ? "" : ", ") + eb.NameWithNumber(op); }
+        }
+        Field<int32_t>(e->evt, SeqEvent_TriggerCount) = std::max(here, p.triggerCount);   // ours can't give it a second time
+        e->lastCount = Field<int32_t>(e->evt, SeqEvent_TriggerCount);
+        Log("KismetSync: " + who + " used " + path + " (a personal screen there): started its " + std::to_string(started) + " award(s) here" +
+            (names.empty() ? "" : " (" + names + ")"));
+        return;
+    }
+    const bool press = (p.flags & kUseFlagPress) != 0;   // v0.17.0 (protocol 430): a Use press, not a count the client reached
+    if (press) {
+        double& last = m_lastPressFrom[std::to_string(slot) + "|" + path];
+        const double nowMs = EngineBridge::NowMs();
+        if (nowMs - last < 400.0) return;                 // one fire per press (P4.6: the ladder was sent ~6 times a second)
+        last = nowMs;
+    } else if (here >= p.triggerCount) { Log("KismetSync: " + who + " used " + path + ": already fired here"); return; }
+    const std::string personal = PersonalUseWhy(e->evt);   // v0.11.0: never open a client's screen on the host
+    if (!personal.empty()) { Log("KismetSync: " + who + " used " + path + ": a personal screen (" + personal + "), not fired here"); return; }
+    // The client may only use what its squadmate stands next to (the host's copy of it is there too).
+    UObject* originator = ResolveOriginator(*e, std::string(p.originator));
+    APawn* comp = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
+    if (originator && comp && eb.IsA(originator, "Actor")) {
+        // v0.17.0: a press was selectable in the client's game, so its squadmate stood in reach there; ours lags by a beat.
+        const float useDist = e->isUsed ? Field<float>(e->evt, SeqEventUsed_InteractDistance) : 200.0f;   // door events have no distance
+        const float reach = press ? std::max(useDist * 3.0f, 1200.0f) : std::max(useDist * 2.0f, 400.0f);
+        const float dist = (eb.Location(comp) - eb.Location(static_cast<AActor*>(originator))).Size();
+        if (dist > reach) {
+            char line[200];
+            snprintf(line, sizeof(line), ": refused, %s is %.0f units from it here (reach %.0f)", eb.NameWithNumber(comp).c_str(), dist, reach);
+            Log("KismetSync: " + who + " used " + path + line);
+            return;
+        }
+    }
+    // v0.18.0 (P2.4): a door press opens the host's door the game's way (SFXDoor.OnUse fires its interaction and state
+    // events here, which every client then gets as host events).
+    if (e->isDoor) {
+        if (!originator || !eb.IsA(originator, "SFXDoor")) { Log("KismetSync: " + who + " used door event " + path + ": its door isn't here"); return; }
+        // v0.18.6 (T4.1): a door whose interaction runs a story step (an airlock, decontamination, a sealed door) needs the
+        // host within 15 m and the host's OK, as hub story uses do.
+        const std::string story = StoryChainOf(e->evt);
+        if (!story.empty()) {
+            const std::string what = "open " + eb.NameWithNumber(originator) + " (it starts a story step)";
+            APawn* me = eb.PlayerPawn();
+            const float d = me ? (eb.Location(me) - eb.Location(static_cast<AActor*>(originator))).Size() : 1e9f;
+            if (d > CutsceneWatch::kHubWatchUnits) {
+                SendHubResult(slot, HubUseResultCode::TooFar, HubUseGroup::Story, p.pathHash, what);
+                Log("KismetSync: " + who + " used " + eb.NameWithNumber(originator) + ": its interaction runs " + story + "; our Shepard is " +
+                    std::to_string(static_cast<int>(d)) + " units away: told them to bring the host");
+                return;
+            }
+            if (m_prompt.open || CutsceneWatch::LocalSceneRunning()) {
+                SendHubResult(slot, HubUseResultCode::Busy, HubUseGroup::Story, p.pathHash, what);
+                Log("KismetSync: " + who + " used story door " + eb.NameWithNumber(originator) + "; busy");
+                return;
+            }
+            m_prompt = HubPrompt{};
+            m_prompt.open = true;
+            m_prompt.door = true;
+            m_prompt.slot = slot;
+            m_prompt.group = HubUseGroup::Story;
+            m_prompt.hash = p.pathHash;
+            m_prompt.sinceMs = EngineBridge::NowMs();
+            m_prompt.path = e->path;
+            m_prompt.originator = SafeString(p.originator);
+            m_prompt.what = what;
+            ApplyPromptHold();                       // v0.18.30 (C1)
+            SendHubResult(slot, HubUseResultCode::Asking, HubUseGroup::Story, p.pathHash, what);
+            const CoopSettings& c = GameState::Get().Settings();
+            Log("KismetSync: " + who + " used story door " + eb.NameWithNumber(originator) + " (its interaction runs " + story + "); asking the host: " +
+                KeyName(c.keyHubAccept.load()) + " accepts, " + KeyName(c.keyHubDecline.load()) + " declines (" +
+                std::to_string(static_cast<int>(m_prompt.lengthMs / 1000.0)) + " s)");
+            // v0.18.22 (WORKLIST_2026-10-27 S10: only the asking client saw "Waiting for the host..."): every player gets a line
+            CoopHud::Get().SendChat("[co-op] " + who + " asked the host to open a story door; waiting for the host's answer.");
+            return;
+        }
+        OpenDoorForClient(slot, originator, who);
+        return;
+    }
+    const bool ok = Activate(*e, p.outputMask, (who + " use").c_str(), std::string(p.originator), comp);   // v0.11.0: comp as instigator too
+    // v0.17.0 (P2.2): a press the game refused here still runs (the client's game allowed it): start its outputs directly;
+    // the count rises, so every client gets the event as usual.
+    if (!ok && press) ForceOutputs(*e, p.outputMask ? p.outputMask : 1u, here + 1);
+}
+
+bool KismetSync::OpenDoorForClient(uint8_t slot, UObject* originator, const std::string& who) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* comp = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
+    {
+        Parms::DoorOnUse u{ comp ? static_cast<void*>(comp) : static_cast<void*>(SquadManager::Get().LocalShepard()) };
+        const uint8_t before = Field<uint8_t>(originator, Door_CurrentDoorState);
+        const bool called = eb.Call(originator, "OnUse", "SFXDoor", &u);
+        // v0.18.1 (Cowork X8 "0 -> 0"): a door without m_bOpenWhenInteractedWhileUnlocked is opened by its Kismet (the
+        // interaction event's output), not by OnUse, so its state changes later.
+        const bool selfOpening = (Field<uint32_t>(originator, Door_Flags3D4) & Door_bOpenWhenInteracted) != 0;
+        Log("KismetSync: " + who + " used " + eb.NameWithNumber(originator) + " (door state " + std::to_string(before) + " -> " +
+            std::to_string(Field<uint8_t>(originator, Door_CurrentDoorState)) + "): " +
+            (called ? std::string("SFXDoor.OnUse called; ") + (selfOpening ? "the door opens itself" : "its Kismet opens it (the interaction event ran)")
+                    : std::string("OnUse FAILED")));
+        return called;
+    }
+}
+
+std::string KismetSync::NormalizePath(const std::string& path) {
+    static const char* kRuntime[] = { "SequenceReference_", "PrefabSequence_", "PrefabInstance_" };
+    std::string out;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t dot = path.find('.', start);
+        if (dot == std::string::npos) dot = path.size();
+        std::string part = path.substr(start, dot - start);
+        const size_t dup = part.find("_AttachDup_");
+        if (dup != std::string::npos) part = part.substr(0, dup + 11) + "#";
+        for (const char* k : kRuntime)
+            if (part.rfind(k, 0) == 0) { part = std::string(k) + "#"; break; }
+        out += (out.empty() ? "" : ".") + part;
+        start = dot + 1;
+    }
+    return out;
+}
+
+KismetSync::Entry* KismetSync::FindNormalized(const std::string& path, const std::string& originatorPath, int32_t hostCount) {
+    const std::string norm = NormalizePath(path);
+    if (norm == path) return nullptr;                   // nothing runtime-numbered in it: the exact lookup already failed
+    if (m_byNormFor != m_events.size()) {               // rebuilt whenever the event list changed
+        m_byNorm.clear();
+        for (size_t i = 0; i < m_events.size(); ++i) {
+            const std::string n = NormalizePath(m_events[i].path);
+            if (n != m_events[i].path) m_byNorm.emplace(n, i);
+        }
+        m_byNormFor = m_events.size();
+    }
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string normOrig = originatorPath.empty() ? std::string() : NormalizePath(originatorPath);
+    Entry* best = nullptr;
+    int bestScore = -1;
+    auto range = m_byNorm.equal_range(norm);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second >= m_events.size()) continue;
+        Entry& e = m_events[it->second];
+        if (!e.evt || !Alive(e)) continue;
+        int score = 0;
+        if (!normOrig.empty()) {
+            UObject* o = Field<UObject*>(e.evt, SeqEvent_Originator);
+            if (o && !eb.IsPendingKill(o) && NormalizePath(eb.FullPath(o, 12)) == normOrig) score += 2;
+        }
+        if (Field<int32_t>(e.evt, SeqEvent_TriggerCount) < hostCount) score += 1;   // not fired here yet
+        if (score > bestScore) { bestScore = score; best = &e; }
+    }
+    if (best && m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: host event " + path + " is " + best->path + " here (runtime copy)"); }
+    return best;
+}
+
+void KismetSync::ShipElevatorWatch(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& e : m_events) {
+        if (!e.isUsed || !e.evt || !Alive(e)) continue;
+        const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        if (c <= e.lastCount) { if (c < e.lastCount) e.lastCount = c; continue; }
+        e.lastCount = c;
+        std::string what = e.path;
+        if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator)) if (!eb.IsPendingKill(orig)) what += std::string(" ") + eb.Name(orig);
+        for (char& ch : what) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (what.find("elev") == std::string::npos && what.find("lift") == std::string::npos) continue;
+        Log("KismetSync: we used the ship's elevator (" + e.path + ", count " + std::to_string(c) + ")" +
+            (now < m_elevTraceUntilMs ? "" : "; logging its calls for 30 s"));
+        if (now >= m_elevTraceUntilMs) {
+            m_elevTraceUntilMs = now + 30000.0;
+            eb.StartFuncTrace(30.0, "elev");
+        }
+    }
+}
+
+void KismetSync::ProbeAwardUse() {
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& e : m_events) {
+        if (!e.isUsed || !e.evt || !Alive(e)) continue;
+        const auto awards = AwardOpsOf(e.evt);
+        if (awards.empty()) continue;
+        const int32_t count = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        const std::string line = "kismetuse path=" + e.path + " award=1 count=" + std::to_string(count + 1);
+        Log("KismetSync: awarduse: " + e.path + " (screen: " + (ScreenOf(e).empty() ? std::string("none") : ScreenOf(e)) + ") awards " +
+            std::to_string(awards.size()) + " (" + eb.Name(eb.ClassOf(awards[0])) + "...); inject " + line);
+        InjectSpec spec;
+        std::string why;
+        if (!BuildInjectPacket(line, spec, why) || !NetManager::Get().InjectPacket(spec.fromSlot, spec.bytes, why)) Log("KismetSync: awarduse refused: " + why);
+        return;
+    }
+    Log("KismetSync: awarduse: no Used event here leads to an award (" + std::to_string(m_events.size()) + " events scanned)");
+}
+
+void KismetSync::UseGate(bool on) {
+    int changed = 0;
+    for (auto& e : m_events) {
+        // v0.18.0 (P2.4, 20:59:01 and 20:41:53: a client's own door interaction ran Cover_Movement_Tutorial and the helmet
+        // matinee before the host): door interaction events are the host's too.
+        if ((!e.isUsed && !e.isDoor) || !e.evt || !Alive(e)) continue;
+        uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+        if (!on) {
+            if (e.useGated) { flags |= SeqEvent_bEnabled; e.useGated = false; ++changed; }
+            continue;
+        }
+        if (e.useGated || e.benchBlocked || e.blockedByUs || !(flags & SeqEvent_bEnabled)) continue;
+        if (!ScreenOf(e).empty()) continue;            // personal screens (datapads, stores) stay ours
+        flags &= ~SeqEvent_bEnabled;
+        e.useGated = true;
+        ++changed;
+    }
+    if (on && changed) {
+        m_useGated += changed;
+        Log("KismetSync: " + std::to_string(changed) + " more use events go through the host for us (" + std::to_string(m_useGated) +
+            " in all; Use asks the host, its event runs here)");
+    } else if (!on && changed) {
+        Log("KismetSync: our " + std::to_string(changed) + " use events are ours again");
+        m_useGated = 0;
+    }
+}
+
+int KismetSync::ClientUsePress(double now, UObject* forced) {   // v0.18.28 (A4): forced = the probe's `use <actor>`
+    EngineBridge& eb = EngineBridge::Get();
+    if (!forced) {
+        const CoopSettings& c = GameState::Get().Settings();
+        const bool down = Gamepad::KeyDown(LootSync::UseKey()) || PadCombo::Single(c.padUse.load());
+        const bool pressed = down && !m_useWasDown;
+        m_useWasDown = down;
+        if (!pressed || now - m_lastPressMs < 400.0) return 0;
+    }
+    const int mode = eb.CurrentGameMode();
+    if (mode == 3 || mode == 4 || mode == 5 || (mode >= 7 && mode <= 11)) return 0;   // wheels, conversations, menus
+    UObject* pc = eb.PC();
+    UObject* sel = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_PlayerSelection) : nullptr;
+    UObject* target = forced ? forced : sel ? Field<UObject*>(sel, PlayerSelection_CurrentTarget) : nullptr;
+    // v0.18.8b (WORKLIST_2026-10-22c M3: Player 3's Liara pressed at the Mars airlock twice with "target none" while
+    // Player 2's Kaidan got the door as its target): with no selection, the nearest door whose use goes through the host,
+    // within 250 units in front of the squadmate we control, is the target
+    bool fallback = false;
+    if (!target || eb.IsPendingKill(target)) {
+        APawn* me = SquadManager::Get().PossessedPawn();
+        if (!me || !eb.IsLiveObject(me)) return 0;
+        const FVector at = eb.Location(me);
+        const double yaw = eb.Rotation(me).Yaw * (6.283185307179586 / 65536.0);
+        float best = 250.0f;
+        for (auto& e : m_events) {
+            if (!e.useGated || !e.isDoor || !e.evt || !Alive(e)) continue;
+            UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+            if (!orig) orig = ResolveOriginator(e, std::string());
+            if (!orig || eb.IsPendingKill(orig) || !eb.IsA(orig, "Actor")) continue;
+            FVector d = eb.Location(static_cast<AActor*>(orig)) - at;
+            const float dist = d.Size();
+            if (dist >= best) continue;
+            d.Z = 0.0f;
+            const float len = d.Size2D();
+            if (len > 1.0f && (d.X * static_cast<float>(std::cos(yaw)) + d.Y * static_cast<float>(std::sin(yaw))) / len < 0.3f) continue;
+            best = dist;
+            target = orig;
+        }
+        if (!target) return 0;
+        fallback = true;
+    }
+    int sent = 0;
+    bool doorSent = false;                         // v0.18.0: one OnUse per press, however many events the door has
+    for (auto& e : m_events) {
+        if (!e.useGated || !e.evt || !Alive(e)) continue;
+        UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+        if (!orig) orig = ResolveOriginator(e, std::string());
+        if (orig != target) continue;
+        if (e.isDoor && doorSent) continue;
+        doorSent = doorSent || e.isDoor;
+        KismetUseRequestPacket r{};
+        r.flags = kUseFlagPress;
+        r.triggerCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        r.pathHash = e.hash;
+        CopyToField(r.path, e.path);
+        CopyToField(r.originator, eb.FullPath(target, 12));
+        NetManager::Get().SendToHost(CH_WORLD, r, true);
+        Log("KismetSync: we pressed Use on " + eb.NameWithNumber(target) + (fallback ? " (not our selection: the nearest host door in front of us)" : "") +
+            "; asked the host to fire " + e.path);
+        ++sent;
+    }
+    if (sent) {
+        m_lastPressMs = now;
+        // v0.18.53 (3 Nov session: "Using SFXPointOfInterest_3..." stayed up after the host refused the use): no "..." (a wait
+        // pop-up stays up until the status changes, and a refused mission use sends nothing back); a plain 4 s line
+        GameState::Get().SetStatus("Using " + eb.NameWithNumber(target) + " through the host.");
+    }
+    return sent;
+}
+
+void KismetSync::ProbeUse(UObject* target) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!target || !eb.IsLiveObject(target) || !eb.IsA(target, "Actor")) { Log("KismetSync: use: no such actor"); return; }
+    const double now = EngineBridge::NowMs();
+    NetManager& net = NetManager::Get();
+    std::string route = "none of ours";
+    if (net.IsClient() && net.IsHandshaken()) {
+        ScanSlice();
+        if (m_hubGated) route = HubClientUsePress(now, target) ? "a hub request to the host" : "no hub request (see the line above)";
+        else if (m_useGated) {
+            const int n = ClientUsePress(now, target);
+            route = n ? std::to_string(n) + " request(s) to the host" : "no request: none of the host-routed uses has it as its originator";
+        }
+    }
+    UObject* pc = eb.PC();
+    if (net.IsHost()) CutsceneWatch::Get().NoteHostUse(target);   // v0.18.31 (D1): a talk it starts is the host's own
+    Parms::TryUse tu{ target, 0 };
+    const bool called = pc && eb.IsA(pc, "BioPlayerController") && eb.Call(pc, "TryUse", "BioPlayerController", &tu);
+    APawn* me = eb.PlayerPawn();
+    const float d = me ? (eb.Location(static_cast<AActor*>(target)) - eb.Location(me)).Size() : -1.0f;
+    Log("KismetSync: use " + eb.FullPath(target, 8) + " (" + std::to_string(static_cast<int>(d)) + " units from our " +
+        (me ? eb.NameWithNumber(me) : std::string("pawn")) + "): our route: " + route + "; the game's TryUse: " +
+        (!called ? std::string("not called") : tu.ReturnValue ? "used" : "refused (CanUse says no)"));
+}
+
+KismetSync::Entry* KismetSync::FindByHash(uint32_t hash, const std::string& path) {
+    auto range = m_byHash.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second >= m_events.size()) continue;
+        Entry& e = m_events[it->second];
+        if (e.evt && e.path == path && Alive(e)) return &e;
+    }
+    return nullptr;
+}
+
+// v0.11.0 (two-PC: 16 "host event not found here" for ...SequenceReference_N.REF_PlayerCoverLocationMonitor.
+// SFXSeqEvt_Touch_AttachDup_18): Kismet's "attach to event" copies an event at runtime and numbers the copy
+// in creation order, so the number differs between machines. Match the path without the number, and the
+// originator the host sent.
+KismetSync::Entry* KismetSync::FindAttachDup(const std::string& path, const std::string& originatorPath) {
+    const size_t cut = path.rfind("_AttachDup_");
+    if (cut == std::string::npos) return nullptr;
+    const std::string base = path.substr(0, cut + 11);   // "..._AttachDup_"
+    EngineBridge& eb = EngineBridge::Get();
+    Entry* best = nullptr;
+    for (auto& e : m_events) {
+        if (!e.evt || e.path.size() <= base.size() || e.path.compare(0, base.size(), base) != 0 || !Alive(e)) continue;
+        if (!originatorPath.empty()) {
+            UObject* o = Field<UObject*>(e.evt, SeqEvent_Originator);
+            if (!o || eb.IsPendingKill(o) || eb.FullPath(o, 12) != originatorPath) continue;
+        }
+        if (!best || Field<int32_t>(e.evt, SeqEvent_TriggerCount) < Field<int32_t>(best->evt, SeqEvent_TriggerCount)) best = &e;
+    }
+    if (best && m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: host event " + path + " is " + best->path + " here (attached copy)"); }
+    return best;
+}
+
+void KismetSync::HandleEvent(const KismetEventPacket& p) {
+    if (!GameState::Get().Settings().kismetSync.load()) return;
+    const double now = EngineBridge::NowMs();
+    m_pending.push_back({ p, now, now + kApplyDelayMs, 0 });
+    // v0.17.0 (P3.1, two-PC 22:15:36: the host's spawn start for 220MeleeHall never showed on the client): never grow
+    // without bound, but drop the oldest touch event first (cover-monitor touches come by the hundred), and say so.
+    if (m_pending.size() > 2048) {
+        auto victim = std::find_if(m_pending.begin(), m_pending.end(), [](const Pending& pd) { return std::strstr(pd.pkt.path, "Touch") != nullptr; });
+        if (victim == m_pending.end()) victim = m_pending.begin();
+        if (m_problemLogs < kMaxProblemLogs) { ++m_problemLogs; Log("KismetSync: too many host events waiting; dropped " + std::string(victim->pkt.path)); }
+        m_pending.erase(victim);
+    }
+}
+
+void KismetSync::ClientApplyPending(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_pending.empty()) return;
+    if (!SameMapName(WorldSync::Get().HostMap(), eb.MapName())) return;   // not in the host's mission yet
+    std::vector<Pending> keep;
+    for (auto& pd : m_pending) {
+        const std::string path = pd.pkt.path;
+        Entry* e = FindByHash(pd.pkt.pathHash, path);
+        if (!e) e = FindAttachDup(path, std::string(pd.pkt.originator));   // v0.11.0
+        if (!e) e = FindNormalized(path, std::string(pd.pkt.originator), pd.pkt.triggerCount);   // v0.17.0 (P3.2)
+        if (!e) {
+            // v0.17.0 (P3.1): an event in a level that is still streaming in here waits for it (2 min at most).
+            const std::string pkg = path.substr(0, path.find('.'));
+            const int lvl = eb.StreamingLevelState(pkg);
+            const double ttl = (lvl == 0 || lvl == 1) ? 120000.0 : kPendingTtlMs;
+            if ((lvl == 0 || lvl == 1) && !pd.waitLogged && m_problemLogs < kMaxProblemLogs) {
+                pd.waitLogged = true;
+                ++m_problemLogs;
+                Log("KismetSync: host event " + path + " waits for " + pkg + " to stream in here");
+            }
+            if (m_fullPassDone && now - pd.firstMs > ttl) {
+                if (m_problemLogs < kMaxProblemLogs) {
+                    ++m_problemLogs;
+                    Log("KismetSync: host event not found here, dropped after " + std::to_string(static_cast<int>(ttl / 1000)) + " s: " + path +
+                        (lvl < 0 ? " (its level isn't a streaming level here)" : lvl == 2 ? " (its level is loaded: a runtime copy?)" : " (its level never came in)"));
+                }
+                continue;
+            }
+            keep.push_back(pd);
+            continue;
+        }
+        const int32_t local = Field<int32_t>(e->evt, SeqEvent_TriggerCount);
+        e->hostCount = std::max(e->hostCount, pd.pkt.triggerCount);        // v0.18.99: the host's latest count
+        if (local >= pd.pkt.triggerCount) {                                 // our own Kismet already fired it
+            if (!e->isTouch && m_logged < kMaxLoggedPerWorld) {            // v0.17.0 (P3.1): say so (it was silent)
+                ++m_logged;
+                Log("KismetSync: host event " + path + ": already fired here (count " + std::to_string(local) + ", host " +
+                    std::to_string(pd.pkt.triggerCount) + ")");
+            }
+            continue;
+        }
+        if (e->isUsed) {                                                  // v0.15.0 (fix 6): never open the host's screens here
+            const std::string personal = PersonalUseWhy(e->evt);
+            if (!personal.empty()) {
+                if (m_problemLogs < kMaxProblemLogs) { ++m_problemLogs; Log("KismetSync: host event " + path + " opens a personal screen (" + personal + "); not fired here"); }
+                continue;
+            }
+        }
+        if (now < pd.nextTryMs) { keep.push_back(pd); continue; }         // waiting for a retry slot
+        if (Activate(*e, pd.pkt.outputMask, "host", std::string(pd.pkt.originator))) { e->firedForHost = true; continue; }
+        if (++pd.tries < 3) {                                             // ReTriggerDelay, still busy...
+            pd.nextTryMs = now + kRetryMs;
+            keep.push_back(pd);
+        } else if (!e->isTouch) {   // touches (cover tutorial monitors) are positional: refusing them is normal
+            ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);     // v0.15.0: the host's game ran it, so its outputs run
+        }
+    }
+    m_pending.swap(keep);
+}
+
+// v0.15.0 (3-player session: host uses of Environmental_Control_Station and Truck_Lift were refused on both clients
+// with every check passing: enabled, count 0/0, no retrigger delay, Shepard 56 units away). After the third refusal,
+// the ops the host's event fired are started directly (SequenceOp.ForceActivateInput on each linked op's input),
+// and the event's count is set to the host's so our own Kismet doesn't run it a second time.
+void KismetSync::ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    if (!outs.Data || outs.Count <= 0) return;
+    const uint32_t mask = outputMask ? outputMask : 1u;   // unknown: the first output, as Activate does
+    int started = 0;
+    std::string names;
+    for (int i = 0; i < std::min(outs.Count, 32); ++i) {
+        if (!(mask & (1u << i))) continue;
+        auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        for (int k = 0; targets.Data && k < std::min(targets.Count, 16); ++k) {
+            uint8_t* link = targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride;
+            UObject* op = Field<UObject*>(link, SeqOutputInputLink_LinkedOp);
+            if (!op || eb.IsPendingKill(op)) continue;
+            Parms::ForceActivateInput f{ Field<int32_t>(link, SeqOutputInputLink_InputLinkIdx) };
+            if (eb.Call(op, "ForceActivateInput", "SequenceOp", &f)) {
+                ++started;
+                if (names.size() < 200) names += (names.empty() ? "" : ", ") + eb.NameWithNumber(op);
+            }
+        }
+    }
+    if (started) {
+        Field<int32_t>(e.evt, SeqEvent_TriggerCount) = std::max(Field<int32_t>(e.evt, SeqEvent_TriggerCount), hostCount);
+        e.lastCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        ++m_applied;
+    }
+    if (m_problemLogs < kMaxProblemLogs) {
+        ++m_problemLogs;
+        Log("KismetSync: host event " + e.path + " refused 3 times here; " +
+            (started ? "started its " + std::to_string(started) + " next ops directly (" + names + ")" : std::string("nothing linked to start")));
+    }
+}
+
+bool KismetSync::Activate(Entry& e, uint32_t outputMask, const char* why, const std::string& originatorPath, APawn* user) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    const int nOut = outs.Data ? outs.Count : 0;
+    int32_t indices[32];
+    int nIdx = 0;
+    if (outputMask != 0) {
+        for (int i = 0; i < nOut && i < 32; ++i) if (outputMask & (1u << i)) indices[nIdx++] = i;
+    } else if (nOut > 1) {
+        indices[nIdx++] = 0;               // unknown: the first output (Touched, Used, ...) is the usual one
+    }
+
+    // Instigator: the local Shepard (Kismet expects the player), else our pawn, else the originator.
+    UObject* originator = ResolveOriginator(e, originatorPath);
+    // v0.11.0 (two-PC: every client use with an SFXPointOfInterest originator was refused; those POIs are
+    // used through an SFXSimpleUseModule with a 512-unit range, and the host's Shepard was far away because
+    // the client walked ahead): the client's own character on the host, standing where it used it, is tried too.
+    APawn* candidates[4] = { SquadManager::Get().LocalShepard(), eb.PlayerPawn(), user, originator };
+    // v0.17.0 (P2.2, two-PC 22:04: the airlock was refused because Shepard stood 2,471 units away; the client's Kaidan was
+    // 890): a client's request is tried with that client's squadmate first.
+    if (user) { candidates[0] = user; candidates[2] = SquadManager::Get().LocalShepard(); }
+    // A Used event also checks that the instigator stands within InteractDistance of the originator
+    // and maybe aims at it. The host's player did; our mirror of the host's Shepard may lag behind,
+    // and in the single-PC probe Shepard is elsewhere. Lift both checks for this one activation.
+    const bool isUsed = eb.IsA(e.evt, "SeqEvent_Used");
+    const int8_t blockedWho = e.savedWho;   // v0.11.0: a player-only touch we block locally fires for the host here
+    if (blockedWho >= 0) Field<uint8_t>(e.evt, SeqEvent_WhoTriggers) = static_cast<uint8_t>(blockedWho);
+    float savedDistance = 0.0f; uint32_t savedUsedFlags = 0;
+    if (isUsed) {
+        savedDistance = Field<float>(e.evt, SeqEventUsed_InteractDistance);
+        savedUsedFlags = Field<uint32_t>(e.evt, SeqEventUsed_Flags);
+        Field<float>(e.evt, SeqEventUsed_InteractDistance) = 1.0e7f;
+        Field<uint32_t>(e.evt, SeqEventUsed_Flags) = savedUsedFlags & ~SeqEventUsed_bAimToInteract;
+    }
+    uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+    const bool wasEnabled = (flags & SeqEvent_bEnabled) != 0;
+    bool ok = false;
+    // v0.18.74 (QA review O3): a TakeDamage event fires the game's way (HandleDamage: its damage types, threshold and the
+    // "Damaged Actor" variable the glass sequence reads), with enough damage to pass; CheckActivate below if that doesn't fire
+    if (e.isDamage && originator && !eb.IsPendingKill(originator) && eb.IsA(originator, "Actor")) {
+        auto& types = Field<TArray<UObject*>>(e.evt, SeqEvtTakeDamage_DamageTypes);
+        UObject* dmgType = types.Data && types.Count > 0 ? types.Data[0] : nullptr;
+        const float need = std::max(Field<float>(e.evt, SeqEvtTakeDamage_DamageThreshold) - Field<float>(e.evt, SeqEvtTakeDamage_CurrentDamage),
+                                    Field<float>(e.evt, SeqEvtTakeDamage_MinDamageAmount));
+        const FVector at = eb.Location(static_cast<AActor*>(originator));
+        for (int attempt = 0; attempt < 4 && !ok; ++attempt) {
+            APawn* instigator = candidates[attempt];
+            if (!instigator) continue;
+            const int32_t before = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+            Parms::SeqTakeDamageHandle h{ originator, instigator, dmgType, std::max(need, 1.0f) + 1.0f, { at.X, at.Y, at.Z }, nullptr };
+            eb.Call(e.evt, "HandleDamage", "SeqEvent_TakeDamage", &h);
+            ok = Field<int32_t>(e.evt, SeqEvent_TriggerCount) > before;
+        }
+    }
+    for (int attempt = 0; attempt < 5 && !ok; ++attempt) {
+        APawn* instigator = attempt < 4 ? candidates[attempt] : (candidates[0] ? candidates[0] : user);
+        if (attempt < 4 && !instigator) continue;
+        if (attempt == 4) flags |= SeqEvent_bEnabled;      // last try: the host's Kismet enabled it, ours didn't
+        Parms::CheckActivate p{};
+        p.inOriginator = originator;
+        p.inInstigator = instigator;
+        p.bTest = 0;
+        p.ActivateIndices = { nIdx ? indices : nullptr, nIdx, nIdx };
+        p.bPushTop = 0;
+        p.bSFXForceThisFrame = 1;
+        eb.Call(e.evt, "CheckActivate", "SequenceEvent", &p);
+        ok = p.ReturnValue != 0;
+    }
+    // v0.18.80 (QA 000836): a hub use gated for the host goes off again after the host's firing ran it here, too
+    if (!wasEnabled && (flags & SeqEvent_bEnabled) && (!ok || e.hubGated)) flags &= ~SeqEvent_bEnabled;
+    // The game's own path for actor events (BioPlayerController.TryUse -> Selection.TriggerEventClass
+    // (class'SeqEvent_Used', Pawn)): ask the originator actor to trigger its events of this class.
+    if (!ok && originator && !eb.IsPendingKill(originator) && eb.IsA(originator, "Actor")) {
+        APawn* users[2] = { candidates[0] ? candidates[0] : eb.PlayerPawn(), user };   // v0.11.0: then the client's character
+        for (int u = 0; u < 2 && !ok; ++u) {
+            if (!users[u]) continue;
+            const int32_t before = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+            Parms::TriggerEventClass t{};
+            t.InEventClass = eb.ClassOf(e.evt);
+            t.inInstigator = users[u];
+            t.ActivateIndex = nIdx == 1 ? indices[0] : -1;
+            t.bTest = 0;
+            eb.Call(originator, "TriggerEventClass", "Actor", &t);
+            ok = t.ReturnValue != 0 && Field<int32_t>(e.evt, SeqEvent_TriggerCount) > before;
+            if (ok && m_logged < kMaxLoggedPerWorld)
+                Log("KismetSync: fired through " + eb.NameWithNumber(originator) + ".TriggerEventClass (instigator " + eb.NameWithNumber(users[u]) + ")");
+        }
+    }
+    if (blockedWho >= 0) Field<uint8_t>(e.evt, SeqEvent_WhoTriggers) = WT_TagList;   // v0.11.0: blocked for our pawn again
+    if (e.useGated) flags &= ~SeqEvent_bEnabled;   // v0.17.0 (P2.1): ours stays off; the next press goes to the host again
+    if (isUsed) {
+        Field<float>(e.evt, SeqEventUsed_InteractDistance) = savedDistance;
+        Field<uint32_t>(e.evt, SeqEventUsed_Flags) = savedUsedFlags;
+    }
+    if (!ok && m_problemLogs < kMaxProblemLogs) {
+        ++m_problemLogs;
+        UObject* parent = Field<UObject*>(e.evt, SeqObj_ParentSequence);
+        char line[256];
+        snprintf(line, sizeof(line), "KismetSync: refused: originator %s, parent %s (%s), count %d/%d, retrigger %.1f s, activated at %.1f, who %u",
+                 originator ? eb.NameWithNumber(originator).c_str() : "None",
+                 parent ? eb.NameWithNumber(parent).c_str() : "None",
+                 parent ? ((Field<uint32_t>(parent, Sequence_Flags) & Sequence_bEnabled) ? "enabled" : "DISABLED") : "-",
+                 Field<int32_t>(e.evt, SeqEvent_TriggerCount), Field<int32_t>(e.evt, SeqEvent_MaxTriggerCount),
+                 Field<float>(e.evt, SeqEvent_ReTriggerDelay), Field<float>(e.evt, SeqEvent_ActivationTime),
+                 Field<uint8_t>(e.evt, SeqEvent_WhoTriggers));
+        std::string dists;   // v0.11.0: how far each instigator stood from the originator
+        if (originator && eb.IsA(originator, "Actor")) {
+            const FVector at = eb.Location(static_cast<AActor*>(originator));
+            for (APawn* c : { candidates[0], user })
+                if (c) dists += ", " + eb.NameWithNumber(c) + " " + std::to_string(static_cast<int>((eb.Location(c) - at).Size())) + " units away";
+        }
+        Log(line + dists);
+    }
+    if (ok) {
+        ++m_applied;
+        e.lastCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+    }
+    if (m_logged < kMaxLoggedPerWorld || !ok) {
+        if (ok) ++m_logged;
+        char line[96];
+        snprintf(line, sizeof(line), " (outputs 0x%X%s) -> %s", outputMask, wasEnabled ? "" : ", was disabled here",
+                 ok ? "fired" : "refused");
+        if (ok || m_problemLogs <= kMaxProblemLogs) Log(std::string("KismetSync: ") + why + " event " + e.path + line);
+    } else if (!m_quietLogged) {
+        m_quietLogged = true;
+        Log("KismetSync: " + std::to_string(kMaxLoggedPerWorld) + " event lines on this map; fired events aren't logged any more here "
+            "(refusals and drops still are; " + std::to_string(m_applied) + " applied so far)");
+    }
+    return ok;
+}
+
+UObject* KismetSync::ResolveOriginator(Entry& e, const std::string& originatorPath) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* o = Field<UObject*>(e.evt, SeqEvent_Originator);
+    if (o && !eb.IsPendingKill(o)) return o;
+    auto cached = m_ownerCache.find(e.evt);
+    if (cached != m_ownerCache.end() && cached->second && !eb.IsPendingKill(cached->second)) return cached->second;
+    o = originatorPath.empty() ? nullptr : FindObjectByPath(originatorPath);
+    if (!o) o = FindOwnerActor(e.evt);
+    m_ownerCache[e.evt] = o;
+    if (o && m_logged < kMaxLoggedPerWorld) { ++m_logged; Log("KismetSync: originator of " + e.path + " is " + eb.FullPath(o, 12)); }
+    return o;
+}
+
+UObject* KismetSync::FindObjectByPath(const std::string& path) {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!objs || !objs->Data) return nullptr;
+    const size_t dot = path.find_last_of('.');
+    const std::string leaf = dot == std::string::npos ? path : path.substr(dot + 1);
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.IsPendingKill(o)) continue;
+        if (eb.NameWithNumber(o) != leaf) continue;
+        if (eb.FullPath(o, 12) == path) return o;
+    }
+    return nullptr;
+}
+
+UObject* KismetSync::FindOwnerActor(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* actorClass = eb.FindClass("Actor");
+    if (!objs || !objs->Data || !actorClass) return nullptr;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, actorClass) || eb.IsPendingKill(o)) continue;
+        auto& gen = Field<TArray<UObject*>>(o, Actor_GeneratedEvents);
+        if (!gen.Data || gen.Count <= 0 || gen.Count > 256) continue;
+        for (int k = 0; k < gen.Count; ++k) if (gen.Data[k] == evt) return o;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (single-PC probe)
+// ---------------------------------------------------------------------------
+void KismetSync::List(const std::string& filter) {
+    const std::string f = LowerCopy(filter);
+    int shown = 0, fired = 0;
+    for (auto& e : m_events) {
+        if (!e.evt || !Alive(e)) continue;
+        const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        if (c > 0) ++fired;
+        if (!f.empty() && LowerCopy(e.path).find(f) == std::string::npos) continue;
+        if (f.empty() && c == 0) continue;
+        if (shown++ >= 150) continue;
+        const bool en = (Field<uint32_t>(e.evt, SeqEvent_Flags) & SeqEvent_bEnabled) != 0;
+        auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+        char line[96];
+        snprintf(line, sizeof(line), " | count %d/%d | %s | outputs %d", c, Field<int32_t>(e.evt, SeqEvent_MaxTriggerCount),
+                 en ? "enabled" : "disabled", outs.Data ? outs.Count : 0);
+        Log("KismetSync:   " + e.path + line);
+    }
+    Log("KismetSync: " + std::to_string(m_events.size()) + " events known (" + std::to_string(fired) + " fired at least once, " +
+        std::to_string(shown) + " matched '" + filter + "'; scan " + (m_fullPassDone ? "complete" : "in progress") + ")");
+}
+
+void KismetSync::FireLocal(const std::string& filter) {
+    const std::string f = LowerCopy(filter);
+    for (auto& e : m_events) {
+        if (!e.evt || !Alive(e)) continue;
+        if (LowerCopy(e.path).find(f) == std::string::npos) continue;
+        Activate(e, 0, "probe");
+        return;
+    }
+    Log("KismetSync: probe: no event matches '" + filter + "'");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v0.18.92 (docs/LE3/WORKLIST_2026-11-07_census.md C2, protocol 455): checks and random picks follow the host in missions.
+// A host event replayed here runs our copy of its chain, and the checks in it asked about our own player (25 Oct §5,
+// §10.1), random picks used our own numbers. The host sends the outputs each of these ops fired; our copy takes them.
+// Script ops (their outputs are set in their script Activated) are skipped and given the host's outputs; RandomSwitch picks
+// natively among its enabled links, so for one run only the host's links stay enabled.
+namespace {
+constexpr double kOpResultKeepMs = 10000.0;   // a host result older than this is dropped (our chain didn't come)
+constexpr size_t kOpResultQueue = 16;         // per op
+// v0.18.93 (QA 000929: a looping ambient RandomSwitch ran here 2.35 s before the host's, which was then kept and taken by our
+// next loop, one run late): a host result that comes this soon after a run of ours that had none belongs to that run; dropped.
+constexpr double kOwnRunPairMs = 4000.0;
+}
+
+int KismetSync::ResultKind(UObject* op) {
+    if (!op) return 0;
+    EngineBridge& eb = EngineBridge::Get();
+    static const char* kScript[] = { "BioSeqAct_CheckIfInVolume", "SFXSeqCond_IsVolumeEmpty", "SFXSeqAct_ConeCheck", "BioSeqAct_SwitchWeighted" };
+    for (const char* k : kScript) if (eb.IsA(op, k)) return 1;
+    if (eb.IsA(op, "SeqAct_RandomSwitch")) return 2;
+    return 0;
+}
+
+void KismetSync::OnOpResult(const KismetOpResultPacket& p) {
+    if (!p.outputMask) return;
+    const double now = EngineBridge::NowMs();
+    auto own = m_ownRuns.find(p.pathHash);
+    if (own != m_ownRuns.end()) {
+        auto& runs = own->second;
+        while (!runs.empty() && now - runs.front() > kOwnRunPairMs) runs.erase(runs.begin());
+        if (!runs.empty()) {
+            const double ahead = now - runs.front();
+            runs.erase(runs.begin());
+            if (runs.empty()) m_ownRuns.erase(own);
+            if (m_resultLogs < 60) {
+                ++m_resultLogs;
+                char line[64];
+                snprintf(line, sizeof(line), "%.2f s after our own run of it", ahead / 1000.0);
+                Log(std::string("KismetSync: the host's result for ") + SafeString(p.path) + " came " + line + "; it was that run's, dropped");
+            }
+            return;
+        }
+        m_ownRuns.erase(own);
+    }
+    auto& q = m_opResults[p.pathHash];
+    while (!q.empty() && (q.size() >= kOpResultQueue || now - q.front().ms > kOpResultKeepMs)) q.erase(q.begin());
+    q.push_back(HostOpResult{ p.outputMask, now });
+    if (m_resultLogs < 30) {
+        ++m_resultLogs;
+        char mask[16];
+        snprintf(mask, sizeof(mask), "0x%X", p.outputMask);
+        Log(std::string("KismetSync: the host's result for ") + SafeString(p.path) + ": outputs " + mask + " (kept 10 s for our copy)");
+    }
+}
+
+void KismetSync::OnResultOpActivated(UObject* op) {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op || !net.IsHost() || net.ConnectedClientCount() <= 0 || !eb.InMission() || !GameState::Get().Settings().kismetSync.load()) return;
+    const int kind = ResultKind(op);
+    if (!kind) return;
+    auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+    const int n = outs.Data ? std::min(outs.Count, 32) : 0;
+    uint32_t mask = 0;
+    for (int i = 0; i < n; ++i)
+        if (Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) & SeqOutputLink_bHasImpulse) mask |= 1u << i;
+    const std::string path = NormalizePath(eb.FullPath(op, 12));
+    if (!mask) {
+        // a RandomSwitch whose native pick comes after its script event shows nothing yet: logged so a run tells
+        if (m_resultSendLogs < 40) { ++m_resultSendLogs; Log("KismetSync: " + path + " (" + eb.Name(eb.ClassOf(op)) + ") ran here with no output set yet; nothing sent"); }
+        return;
+    }
+    KismetOpResultPacket p{};
+    CopyToField(p.path, path);
+    p.pathHash = Fnv1a32(p.path);
+    p.outputMask = mask;
+    net.Broadcast(CH_WORLD, p, true);
+    ++m_resultsSent;
+    if (m_resultSendLogs < 40) {
+        ++m_resultSendLogs;
+        char m[16];
+        snprintf(m, sizeof(m), "0x%X", mask);
+        Log("KismetSync: told clients " + path + " (" + eb.Name(eb.ClassOf(op)) + ") fired outputs " + m + " (" + std::to_string(m_resultsSent) + " results sent)");
+    }
+}
+
+bool KismetSync::OnResultOpActivating(UObject* op) {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op || !net.IsClient() || !eb.InMission() || !GameState::Get().Settings().kismetSync.load()) return true;
+    const int kind = ResultKind(op);
+    if (!kind) return true;
+    const double now = EngineBridge::NowMs();
+    const std::string path = NormalizePath(eb.FullPath(op, 12));
+    uint32_t mask = 0;
+    auto it = m_opResults.find(Fnv1a32(path.c_str()));
+    if (it != m_opResults.end()) {
+        auto& q = it->second;
+        while (!q.empty() && now - q.front().ms > kOpResultKeepMs) q.erase(q.begin());
+        if (!q.empty()) { mask = q.front().mask; q.erase(q.begin()); }
+        if (q.empty()) m_opResults.erase(it);
+    }
+    const std::string cls = eb.Name(eb.ClassOf(op));
+    if (!mask) {
+        auto& runs = m_ownRuns[Fnv1a32(path.c_str())];       // v0.18.93: the host's result for this run may still come
+        while (!runs.empty() && (runs.size() >= kOpResultQueue || now - runs.front() > kOwnRunPairMs)) runs.erase(runs.begin());
+        runs.push_back(now);
+        ++m_resultsMissed;
+        if (m_resultMissLogs < 30) { ++m_resultMissLogs; Log("KismetSync: our " + path + " (" + cls + ") ran with no host result here; it decides for itself (" + std::to_string(m_resultsMissed) + " so far)"); }
+        return true;
+    }
+    auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+    const int n = outs.Data ? std::min(outs.Count, 32) : 0;
+    if (n <= 0 || (n < 32 && (mask >> n))) {
+        if (m_resultMissLogs < 30) { ++m_resultMissLogs; Log("KismetSync: the host's outputs for " + path + " don't fit our copy's " + std::to_string(n) + " outputs; it decides for itself"); }
+        return true;
+    }
+    auto flagsOf = [&](int i) -> uint32_t& { return Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags); };
+    ++m_resultsTaken;
+    char m[16];
+    snprintf(m, sizeof(m), "0x%X", mask);
+    bool already = false;                                     // RandomSwitch: did the native pick run before its event?
+    for (int i = 0; i < n; ++i) if (flagsOf(i) & SeqOutputLink_bHasImpulse) already = true;
+    if (kind == 1 || already) {
+        for (int i = 0; i < n; ++i) {
+            if (mask & (1u << i)) flagsOf(i) |= SeqOutputLink_bHasImpulse;
+            else flagsOf(i) &= ~SeqOutputLink_bHasImpulse;
+        }
+        if (m_resultLogs < 60) { ++m_resultLogs; Log("KismetSync: our " + path + " (" + cls + ") takes the host's outputs " + m + (kind == 1 ? " (its script skipped)" : " (set over its own pick)")); }
+        return kind != 1;
+    }
+    SwitchRestore r;
+    r.op = op;
+    r.epoch = eb.WorldEpoch();
+    for (int i = 0; i < n; ++i) {
+        uint32_t& f = flagsOf(i);
+        if (!(mask & (1u << i)) && !(f & SeqOutputLink_bDisabled)) { f |= SeqOutputLink_bDisabled; r.links.push_back(i); }
+    }
+    if (!r.links.empty()) m_switchRestore.push_back(r);
+    if (m_resultLogs < 60) { ++m_resultLogs; Log("KismetSync: our " + path + " (" + cls + ") picks the host's links " + m + " (" + std::to_string(r.links.size()) + " others off for this run)"); }
+    return true;
+}
+
+void KismetSync::RestoreSwitchOutputs() {
+    if (m_switchRestore.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    for (const SwitchRestore& r : m_switchRestore) {
+        if (r.epoch != eb.WorldEpoch() || !eb.IsLiveObject(r.op) || !eb.IsA(r.op, "SeqAct_RandomSwitch")) continue;   // went with its world
+        auto& outs = Field<TArray<uint8_t>>(r.op, SeqOp_OutputLinks);
+        for (int i : r.links)
+            if (outs.Data && i < outs.Count)
+                Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) &= ~SeqOutputLink_bDisabled;
+    }
+    m_switchRestore.clear();
+}
+
+// v0.18.99 (QA 000949). On a client, an event the host mirrors (hostCount > 0) whose own TriggerCount passes the host's latest count
+// has run here more often than on the host: either our own chain fired it after the host's mirror did (a double run), or the host's
+// next fire is still on its way. Logged with the output impulses seen here, which tells whether a fix can hold such a run back at
+// this point. Diagnostic only: nothing is changed.
+void KismetSync::OnEventActivated(UObject* evt) {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!evt || !net.IsClient() || !eb.InMission()) return;
+    auto it = m_byPtr.find(evt);
+    if (it == m_byPtr.end() || it->second >= m_events.size()) return;
+    Entry& e = m_events[it->second];
+    if (e.evt != evt || e.hostCount <= 0) return;
+    const int32_t local = Field<int32_t>(evt, SeqEvent_TriggerCount);
+    if (local <= e.hostCount || local <= e.overLogged) return;
+    e.overLogged = local;
+    auto& outs = Field<TArray<uint8_t>>(evt, SeqOp_OutputLinks);
+    uint32_t mask = 0;
+    for (int i = 0; outs.Data && i < std::min(outs.Count, 32); ++i)
+        if (Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) & SeqOutputLink_bHasImpulse) mask |= 1u << i;
+    if (m_overRuns.size() < 64) m_overRuns.push_back(OverRun{ evt, it->second, local, mask, EngineBridge::NowMs() });   // v0.18.100: checked in 3 s
+}
+
+void KismetSync::OverRunTick(double now) {
+    if (m_overRuns.empty()) return;
+    std::vector<OverRun> keep;
+    for (const OverRun& o : m_overRuns) {
+        if (now - o.atMs < 3000.0) { keep.push_back(o); continue; }
+        if (o.index >= m_events.size() || m_events[o.index].evt != o.evt) continue;   // gone with its world
+        const Entry& e = m_events[o.index];
+        if (e.hostCount >= o.local) continue;   // the host's own run came after all (it was on its way)
+        static int s_logs = 0;
+        if (s_logs >= 60) continue;
+        ++s_logs;
+        char m[16];
+        snprintf(m, sizeof(m), "0x%X", o.mask);
+        Log("KismetSync: our own " + e.path + " fired past the host's count (here " + std::to_string(o.local) + ", host " + std::to_string(e.hostCount) +
+            " 3 s later" + (e.firedForHost ? "; we fired it for the host before" : "; never fired for the host here") + "; outputs with impulse then " + m +
+            "): it ran here more often than on the host");
+    }
+    m_overRuns.swap(keep);
+}
+
+// v0.18.92 (C4, user decision 7 Nov ~18:35, option a). SeqAct_Teleport calls OnTeleport (through ProcessEvent) on each of its
+// targets. "The player" here is our PC, or the squadmate it plays: a host scene's teleport of Shepard put our squadmate on
+// Shepard's spot. Our Shepard copy follows the host's Shepard anyway, so a teleport that reaches our squadmate only as the
+// player is skipped; one whose own variables name our squadmate (a henchman teleport) still runs.
+bool KismetSync::OnTeleportHandler(UObject* target, void* parms) {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    if (!target || !parms || !net.IsClient() || !eb.InMission()) return true;
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    if (!mine) return true;
+    UObject* pc = eb.PC();
+    if (target != mine && target != pc) return true;
+    UObject* action = *static_cast<UObject**>(parms);
+    if (!action || !eb.IsLiveObject(action) || !eb.IsA(action, "SeqAct_Teleport")) return true;
+    std::vector<UObject*> objs;
+    bool player = false;
+    CutsceneWatch::LinkObjects(action, "Target", objs, player);
+    for (UObject* o : objs) {
+        if (o == mine) return true;                                                  // a henchman teleport of our squadmate
+        if (o != pc && eb.IsA(o, "Controller") && Field<APawn*>(o, Controller_Pawn) == mine) return true;
+    }
+    if (target == mine && !player) return true;                                  // reached it some other way: leave it
+    if (m_teleportLogs < 30) {
+        ++m_teleportLogs;
+        Log("KismetSync: our " + eb.FullPath(action, 10) + " would move " + eb.NameWithNumber(mine) + " as the player; skipped (" +
+            (target == pc ? "our controller" : "our squadmate") + "; our Shepard copy follows the host's)");
+    }
+    return false;
+}
+
+} // namespace ME3Coop

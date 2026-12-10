@@ -1,0 +1,742 @@
+#include "RecipeSteps.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "Core/Log.hpp"
+#include "Network/NetManager.hpp"
+#include "SdkLayout.hpp"
+#include "StateNet.hpp"
+#include "CombatSync.hpp"
+#include "CutsceneWatch.hpp"
+#include "HotbarSync.hpp"
+#include "SquadManager.hpp"
+#include "WorldSync.hpp"
+
+namespace ME3Coop {
+using namespace Sdk;
+
+namespace {
+constexpr double kPathEveryMs = 400.0;
+constexpr double kBlockedMs = 4000.0;
+constexpr float kBlockedUnits = 40.0f;
+constexpr float kWaypointReached = 60.0f;
+
+std::string Secs(double ms) { char b[32]; snprintf(b, sizeof(b), "%.1f", ms / 1000.0); return b; }
+std::string Lower(std::string s) { for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return s; }
+std::string Vec(const FVector& v) { char b[64]; snprintf(b, sizeof(b), "(%.0f,%.0f,%.0f)", v.X, v.Y, v.Z); return b; }
+
+int32_t YawTo(const FVector& from, const FVector& to) {
+    const FVector d = to - from;
+    return static_cast<int32_t>(std::atan2(d.Y, d.X) * (32768.0 / 3.141592653589793)) & 0xFFFF;
+}
+
+bool FieldByName(const std::string& name, StateNet::Field& out) {
+    for (int f = 1; f <= 14; ++f)
+        if (Lower(name) == StateNet::FieldName(static_cast<StateNet::Field>(f))) { out = static_cast<StateNet::Field>(f); return true; }
+    return false;
+}
+} // namespace
+
+RecipeSteps& RecipeSteps::Get() { static RecipeSteps s; return s; }
+
+UObject* RecipeSteps::NearestHostEnemy() {   // as `face nearest` picks it (v0.18.111/112)
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = SquadManager::Get().PossessedPawn() ? SquadManager::Get().PossessedPawn() : eb.PlayerPawn();
+    UObject* target = nullptr;
+    float best = 1e30f;
+    for (auto& [id, pawn] : CombatSync::Get().BuildLocalIndex()) {
+        if (!me || !pawn || !eb.IsLiveObject(pawn) || eb.IsDownOrDead(pawn) || eb.IsA(pawn, "SFXPawn_PlayerParty")) continue;
+        const float d = (eb.Location(pawn) - eb.Location(me)).Size();
+        if (d < best) { best = d; target = pawn; }
+    }
+    return target;
+}
+
+// ---- waitstate ---------------------------------------------------------------------------------------------------------
+bool RecipeSteps::CheckConds(const std::string& conds, std::string& failed) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    std::istringstream in(conds);
+    std::string c;
+    failed.clear();
+    auto fail = [&](const std::string& cond, const std::string& have) { if (!failed.empty()) failed += ", "; failed += cond + " (now " + have + ")"; };
+    while (in >> c) {
+        const size_t eq = c.find('=');
+        const std::string key = Lower(eq == std::string::npos ? c : c.substr(0, eq)), val = eq == std::string::npos ? "" : Lower(c.substr(eq + 1));
+        const bool conv = WorldSync::Get().LocalConversationRunning();
+        const bool cine = WorldSync::Get().LocalCinematic();
+        const bool scene = CutsceneWatch::LocalSceneRunning() || cine;
+        if (key == "map") { const std::string m = Lower(eb.MapName()); if (m.find(val) == std::string::npos) fail(c, m); }
+        else if (key == "mission") { if (eb.InMission() != (val == "1")) fail(c, eb.InMission() ? "1" : "0"); }
+        else if (key == "settled") { if (!eb.WorldSettled() || !eb.InGame()) fail(c, "not settled"); }
+        else if (key == "conv") { if (conv != (val == "open")) fail(c, conv ? "open" : "none"); }
+        else if (key == "scene") { if (scene != (val == "any")) fail(c, scene ? "any" : "none"); }
+        else if (key == "cinematic") { if (cine != (val == "1")) fail(c, cine ? "1" : "0"); }
+        else if (key == "mode") { const int m = eb.CurrentGameMode(); if (std::to_string(m) != val) fail(c, std::to_string(m)); }
+        else if (key == "possessed") { const bool p = SquadManager::Get().PossessedPawn() != nullptr; if (p != (val == "1")) fail(c, p ? "1" : "0"); }
+        else if (key == "control") {
+            const bool ours = eb.InGame() && eb.PlayerPawn() && !conv && !scene && !SquadManager::Get().ShouldLockInput() &&
+                              !eb.InputLockedByUs() && eb.CurrentGameMode() == 0;
+            if (!ours) fail(c, std::string("no:") + (conv ? " conversation" : "") + (scene ? " scene" : "") +
+                               (SquadManager::Get().ShouldLockInput() ? " locked" : "") + " mode " + std::to_string(eb.CurrentGameMode()));
+        }
+        else if (key == "level") {
+            const size_t colon = val.find(':');
+            const std::string pkg = val.substr(0, colon), want = colon == std::string::npos ? "visible" : val.substr(colon + 1);
+            const int st = eb.StreamingLevelState(pkg);
+            const char* have = st == 2 ? "visible" : st == 1 ? "loaded" : st == 0 ? "unloaded" : "not a streaming level here";
+            const bool ok = want == "visible" ? st == 2 : want == "loaded" ? st >= 1 : want == "unloaded" ? st == 0 : false;
+            if (!ok) fail(c, have);
+        }
+        else if (key == "peers") {
+            const int n = static_cast<int>(net.ConnectedClientCount());
+            if (!net.IsHost() || std::to_string(n) != val) fail(c, net.IsHost() ? std::to_string(n) : "not hosting");
+        }
+        else if (key == "joined") { if (!net.IsHandshaken()) fail(c, "not joined"); }
+        else fail(c, "unknown condition");
+    }
+    return failed.empty();
+}
+
+void RecipeSteps::WaitState(const std::string& args) {
+    const size_t sp = args.find_last_of(' ');
+    const std::string conds = sp == std::string::npos ? "" : args.substr(0, sp);
+    const double secs = sp == std::string::npos ? 0 : atof(args.c_str() + sp + 1);
+    if (conds.empty() || secs <= 0 || secs > 600) { Log("RecipeSteps: waitstate: usage `waitstate <cond> [<cond>...] <seconds 1-600>`; not run: " + args); return; }
+    std::string failed;
+    if (m_waiting) Log("RecipeSteps: waitstate: replaces the wait for " + m_waitConds);
+    m_waiting = true;
+    m_waitConds = conds;
+    m_waitStartMs = EngineBridge::NowMs();
+    m_waitUntilMs = m_waitStartMs + secs * 1000.0;
+    Log("RecipeSteps: waitstate " + conds + " (" + std::to_string(static_cast<int>(secs)) + " s)");
+    TickWait(m_waitStartMs);
+}
+
+void RecipeSteps::TickWait(double now) {
+    if (!m_waiting) return;
+    std::string failed;
+    if (CheckConds(m_waitConds, failed)) {
+        m_waiting = false;
+        Log("STATE OK " + m_waitConds + " after " + Secs(now - m_waitStartMs) + " s");
+    } else if (now >= m_waitUntilMs) {
+        m_waiting = false;
+        Log("STATE TIMEOUT " + m_waitConds + " after " + Secs(now - m_waitStartMs) + " s: " + failed);
+    }
+}
+
+// ---- goto --------------------------------------------------------------------------------------------------------------
+void RecipeSteps::ReleaseInput() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || !eb.IsLiveObject(pc)) return;
+    UObject* input = Field<UObject*>(pc, PC_PlayerInput);
+    if (input && eb.IsLiveObject(input)) Field<float>(input, PlayerInput_aBaseY) = 0.0f;
+}
+
+void RecipeSteps::StartLeg(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const GoLeg& leg = m_goLegs[m_goLeg];
+    m_goTarget = leg.target;
+    m_goPoint = leg.point;
+    m_goLabel = leg.label;
+    m_goNextPathMs = 0;
+    m_goProgressMs = now;
+    m_goProgressAt = eb.PlayerPawn() ? eb.Location(eb.PlayerPawn()) : FVector();
+    m_goWaypoint = m_goTarget ? eb.Location(static_cast<AActor*>(m_goTarget)) : m_goPoint;
+    m_goHasPath = false;
+    m_goVia = nullptr;
+    m_goRoute.clear();
+    m_goNoPath = 0;
+    m_goViaTried = false;
+    const FVector goal = m_goWaypoint;
+    char line[240];
+    snprintf(line, sizeof(line), "RecipeSteps: goto %s%s %s: %.0f units away, radius %.0f", m_goLabel.c_str(),
+             m_goLegs.size() > 1 ? (" (leg " + std::to_string(m_goLeg + 1) + " of " + std::to_string(m_goLegs.size()) + ")").c_str() : "",
+             Vec(goal).c_str(), (goal - m_goProgressAt).Size(), m_goRadius);
+    Log(line);
+}
+
+void RecipeSteps::Goto(const std::vector<GoLeg>& legs, float radius, double seconds) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_going) StopGoto("replaced by a new goto");
+    std::string all;
+    for (const GoLeg& l : legs) all += (all.empty() ? "" : ";") + l.label;
+    if (legs.empty()) { Log("GOTO FAILED: no target"); return; }
+    if (!eb.PlayerPawn() || !eb.PC()) { Log("GOTO FAILED " + all + ": no pawn or controller"); return; }
+    m_going = true;
+    m_goLegs = legs;
+    m_goLeg = 0;
+    m_goAll = all;
+    m_goRadius = radius > 10.0f ? radius : 150.0f;
+    m_goStartMs = EngineBridge::NowMs();
+    m_goUntilMs = m_goStartMs + (seconds > 0 ? seconds : 120.0) * 1000.0;
+    m_goEpoch = eb.WorldEpoch();
+    StartLeg(m_goStartMs);
+}
+
+void RecipeSteps::StopGoto(const char* why) {
+    if (!m_going) return;
+    m_going = false;
+    ReleaseInput();
+    Log("GOTO STOPPED " + m_goAll + " after " + Secs(EngineBridge::NowMs() - m_goStartMs) + " s (" + why + ")");
+}
+
+// v0.21.25 (me3-qa 001886: no path from the KroGru landing to the camp's factory, its level loaded but not visible, so the walk went
+// straight and hit a wall): the navigation point nearest the goal, closer to it than we are, that the path network reaches from here.
+// v0.21.26 (001902: trying FindPathToward on the 12 nodes nearest the goal found none, all of them past the gap): a breadth-first walk of
+// the path network itself (NavigationPoint.PathList reach specs, End) from the nodes around us; the reached node nearest the goal.
+UObject* RecipeSteps::NearestReachableNode(const FVector& goal, const FVector& from) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi) return nullptr;
+    const float ourDist = (goal - from).Size();
+    // v0.21.30 (me3-qa 001930: from the KroGru landing the walk reached 47 of 51 nodes; the camp's level was loaded but not visible,
+    // so its nodes weren't in WorldInfo's list, and PathNode_75's cross-level spec to the camp had no End actor yet): every loaded
+    // NavigationPoint from GObjects, and a spec's End found by its GUID (NavigationPoint.NavGuid) when the pointer is empty.
+    std::vector<UObject*> all;
+    struct GuidKey { uint32_t a, b, c, d; bool operator==(const GuidKey& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; } };
+    struct GuidHash { size_t operator()(const GuidKey& g) const { return g.a ^ (g.b * 31u) ^ (g.c * 131u) ^ (g.d * 1031u); } };
+    std::unordered_map<GuidKey, UObject*, GuidHash> byGuid;
+    if (UClass* navCls = eb.FindClass("NavigationPoint")) {
+        TArray<UObject*>* objs = eb.GObjects();
+        for (int32_t i = 0; objs && i < objs->Count && all.size() < 30000; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, navCls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            all.push_back(o);
+            const GuidKey g = Field<GuidKey>(o, NavPoint_NavGuid);
+            if (g.a | g.b | g.c | g.d) byGuid.emplace(g, o);
+        }
+    }
+    if (all.empty())
+        for (UObject* n = Field<UObject*>(wi, WorldInfo_NavigationPointList); n && all.size() < 30000; n = Field<UObject*>(n, NavPoint_nextNavigationPoint)) {
+            if (!eb.IsLiveObject(n)) break;
+            all.push_back(n);
+        }
+    // seeds: the nodes within 500 units of us, else the 3 nearest
+    std::vector<std::pair<float, UObject*>> byUs;
+    for (UObject* n : all) byUs.emplace_back((eb.Location(static_cast<AActor*>(n)) - from).Size(), n);
+    std::sort(byUs.begin(), byUs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::unordered_set<UObject*> seen;
+    std::vector<UObject*> queue;
+    std::unordered_map<UObject*, UObject*> parent;   // v0.21.28: the route the walk found
+    for (size_t i = 0; i < byUs.size() && (byUs[i].first < 500.0f || i < 3); ++i) { seen.insert(byUs[i].second); queue.push_back(byUs[i].second); }
+    UObject* best = nullptr;
+    float bestD = ourDist - 200.0f;
+    for (size_t q = 0; q < queue.size() && q < 30000; ++q) {
+        UObject* n = queue[q];
+        const float d = (eb.Location(static_cast<AActor*>(n)) - goal).Size();
+        if (d < bestD) { bestD = d; best = n; }
+        auto& specs = Field<TArray<UObject*>>(n, NavPoint_PathList);
+        for (int i = 0; specs.Data && i < specs.Count && i < 64; ++i) {
+            UObject* spec = specs.Data[i];
+            if (!spec || !eb.IsLiveObject(spec)) continue;
+            UObject* end = Field<UObject*>(spec, ReachSpec_EndActor);
+            if (!end) {   // v0.21.30: a cross-level End not fixed up yet
+                const GuidKey g = Field<GuidKey>(spec, ReachSpec_EndGuid);
+                auto it = (g.a | g.b | g.c | g.d) ? byGuid.find(g) : byGuid.end();
+                if (it != byGuid.end()) end = it->second;
+            }
+            if (!end || !eb.IsLiveObject(end) || !seen.insert(end).second) continue;
+            parent[end] = n;
+            queue.push_back(end);
+        }
+    }
+    char line[220];
+    snprintf(line, sizeof(line), "RecipeSteps: goto: the path network reaches %zu of %zu nodes from here; nearest to the goal %.0f units from it%s",
+             queue.size(), all.size(), best ? bestD : -1.0f, best ? "" : " (none nearer than we are)");
+    Log(line);
+    // v0.21.28 (me3-qa 001922: "heading for the nearest reachable node PathNode_12", then BLOCKED against a container: the walk went
+    // straight at it): we follow the route this walk found, node by node, not the engine's path search
+    m_goRoute.clear();
+    for (UObject* n = best; n && m_goRoute.size() < 512; ) {
+        m_goRoute.push_back(n);
+        auto it = parent.find(n);
+        n = it == parent.end() ? nullptr : it->second;
+    }
+    std::reverse(m_goRoute.begin(), m_goRoute.end());
+    return best;
+}
+
+void RecipeSteps::TickGoto(double now) {
+    if (!m_going) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    UObject* pc = eb.PC();
+    if (eb.WorldEpoch() != m_goEpoch) { m_going = false; Log("GOTO STOPPED " + m_goAll + " (a new world)"); return; }
+    if (!me || !pc) { m_going = false; Log("GOTO STOPPED " + m_goAll + " (no pawn or controller)"); return; }
+    if (m_goTarget && !eb.IsLiveObject(m_goTarget)) { m_going = false; ReleaseInput(); Log("GOTO STOPPED " + m_goAll + " (the target " + m_goLabel + " is gone)"); return; }
+    if (m_goVia && !eb.IsLiveObject(m_goVia)) m_goVia = nullptr;
+    const FVector at = eb.Location(me);
+    const FVector goal = m_goTarget ? eb.Location(static_cast<AActor*>(m_goTarget)) : m_goPoint;
+    const float left = (goal - at).Size2D();
+    if (left <= m_goRadius && std::fabs(goal.Z - at.Z) < 300.0f) {
+        if (m_goLeg + 1 < m_goLegs.size()) {
+            Log("GOTO LEG " + m_goLabel + " reached after " + Secs(now - m_goStartMs) + " s");
+            ++m_goLeg;
+            StartLeg(now);
+            return;
+        }
+        m_going = false;
+        ReleaseInput();
+        char line[240];
+        snprintf(line, sizeof(line), "GOTO ARRIVED %s after %s s: %.0f units from it at %s", m_goAll.c_str(), Secs(now - m_goStartMs).c_str(), left, Vec(at).c_str());
+        Log(line);
+        return;
+    }
+    if (now >= m_goUntilMs) {
+        m_going = false;
+        ReleaseInput();
+        char line[260];
+        snprintf(line, sizeof(line), "GOTO TIMEOUT %s after %s s: %.0f units left to %s at %s", m_goAll.c_str(), Secs(now - m_goStartMs).c_str(), left,
+                 m_goLabel.c_str(), Vec(at).c_str());
+        Log(line);
+        return;
+    }
+    if ((at - m_goProgressAt).Size() >= kBlockedUnits) { m_goProgressAt = at; m_goProgressMs = now; }
+    else if (now - m_goProgressMs > kBlockedMs) {
+        m_going = false;
+        ReleaseInput();
+        char line[300];
+        snprintf(line, sizeof(line), "GOTO BLOCKED %s after %s s: no progress for %.0f s at %s, %.0f units left to %s (heading for %s, %s)",
+                 m_goAll.c_str(), Secs(now - m_goStartMs).c_str(), kBlockedMs / 1000.0, Vec(at).c_str(), left, m_goLabel.c_str(), Vec(m_goWaypoint).c_str(),
+                 m_goVia ? "a reachable node near it" : m_goHasPath ? "a path node" : "straight, no path");
+        Log(line);
+        return;
+    }
+    // the next waypoint along the path network (toward the goal, or toward the reachable node near it)
+    if (m_goVia && (eb.Location(static_cast<AActor*>(m_goVia)) - at).Size2D() < kWaypointReached * 2) {
+        Log("RecipeSteps: goto " + m_goLabel + ": reached the node near it; asking for a path to it again");
+        m_goVia = nullptr;
+        m_goRoute.clear();
+        m_goViaTried = false;
+        m_goNoPath = 0;
+        m_goNextPathMs = 0;
+    }
+    bool onRoute = false;   // v0.21.28: the node phase follows its own route
+    if (m_goVia) {
+        while (!m_goRoute.empty() && (!eb.IsLiveObject(m_goRoute.front()) ||
+               ((eb.Location(static_cast<AActor*>(m_goRoute.front())) - at).Size2D() < kWaypointReached * 1.5f &&
+                std::fabs(eb.Location(static_cast<AActor*>(m_goRoute.front())).Z - at.Z) < 250.0f)))
+            m_goRoute.erase(m_goRoute.begin());
+        if (!m_goRoute.empty()) {
+            m_goWaypoint = eb.Location(static_cast<AActor*>(m_goRoute.front()));
+            m_goHasPath = true;
+            onRoute = true;
+        }
+    }
+    if (!onRoute && (now >= m_goNextPathMs || (m_goWaypoint - at).Size2D() < kWaypointReached)) {
+        m_goNextPathMs = now + kPathEveryMs;
+        void* next = nullptr;
+        if (m_goVia || m_goTarget) {
+            Parms::ControllerFindPathToward p{};
+            p.anActor = m_goVia ? m_goVia : m_goTarget;
+            p.bReturnPartial = 1;
+            if (eb.Call(pc, "FindPathToward", "Controller", &p)) next = p.ReturnValue;
+        } else {
+            Parms::ControllerFindPathTo p{};
+            p.aPoint = { m_goPoint.X, m_goPoint.Y, m_goPoint.Z };
+            p.bReturnPartial = 1;
+            if (eb.Call(pc, "FindPathTo", "Controller", &p)) next = p.ReturnValue;
+        }
+        const bool wasPath = m_goHasPath;
+        if (next && eb.IsLiveObject(static_cast<UObject*>(next)) && next != m_goTarget) {
+            m_goWaypoint = eb.Location(static_cast<AActor*>(next));
+            m_goHasPath = true;
+            m_goNoPath = 0;
+        } else {
+            m_goWaypoint = m_goVia ? eb.Location(static_cast<AActor*>(m_goVia)) : goal;
+            m_goHasPath = false;
+            if (!m_goVia && ++m_goNoPath >= 2 && !m_goViaTried) {
+                m_goViaTried = true;
+                m_goVia = NearestReachableNode(goal, at);
+                if (m_goVia) {
+                    char line[240];
+                    snprintf(line, sizeof(line), "RecipeSteps: goto %s: no path to it; heading for the nearest reachable node %s, %.0f units from it, along %zu nodes",
+                             m_goLabel.c_str(), eb.NameWithNumber(m_goVia).c_str(), (eb.Location(static_cast<AActor*>(m_goVia)) - goal).Size(), m_goRoute.size());
+                    Log(line);
+                    m_goNextPathMs = 0;
+                } else Log("RecipeSteps: goto " + m_goLabel + ": no path to it and no reachable node nearer to it; straight on");
+            }
+        }
+        if (wasPath != m_goHasPath && !m_goVia) Log(std::string("RecipeSteps: goto ") + m_goLabel + (m_goHasPath ? ": following the path network" : ": no path node ahead; straight on"));
+    }
+    // steer: our pawn and the view face the waypoint; the forward axis held as by the W key
+    const int32_t yaw = YawTo(at, m_goWaypoint);
+    Field<FRotator>(me, Actor_Rotation) = FRotator(0, yaw, 0);
+    FRotator view = Field<FRotator>(pc, Actor_Rotation);
+    view.Yaw = yaw;
+    Field<FRotator>(pc, Actor_Rotation) = view;
+    UObject* input = Field<UObject*>(pc, PC_PlayerInput);
+    if (input && eb.IsLiveObject(input)) Field<float>(input, PlayerInput_aBaseY) = 1.0f;
+}
+
+// ---- shoot -------------------------------------------------------------------------------------------------------------
+void RecipeSteps::Shoot(UObject* target, const std::string& label, double ms) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!target || !pc || !eb.PlayerPawn()) { Log("SHOOT FAILED " + label + ": no target, pawn or controller"); return; }
+    if (WorldSync::Get().LocalCinematic()) { Log("SHOOT FAILED " + label + ": in cinematic mode (the game ignores StartFire)"); return; }
+    if (m_shooting) { Parms::PCFire f{0}; eb.Call(pc, "StopFire", "PlayerController", &f); }
+    m_shooting = true;
+    m_shootTarget = target;
+    m_shootLabel = label;
+    m_shootStartMs = EngineBridge::NowMs();
+    m_shootUntilMs = m_shootStartMs + (ms >= 100 && ms <= 30000 ? ms : 1500.0);
+    TickShoot(m_shootStartMs);   // aim first
+    Parms::PCFire f{0};
+    const bool ok = eb.Call(pc, "StartFire", "PlayerController", &f);
+    Log("RecipeSteps: shoot " + label + ": StartFire " + (ok ? "called" : "FAILED") + ", until it dies or " + Secs(m_shootUntilMs - m_shootStartMs) + " s");
+    if (!ok) m_shooting = false;
+}
+
+void RecipeSteps::TickShoot(double now) {
+    if (!m_shooting) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    UObject* pc = eb.PC();
+    const bool live = m_shootTarget && eb.IsLiveObject(m_shootTarget) && !eb.IsPendingKill(m_shootTarget);
+    const bool dead = !live || (eb.IsA(m_shootTarget, "Pawn") && eb.IsDownOrDead(static_cast<APawn*>(m_shootTarget)));
+    if (dead || now >= m_shootUntilMs || !me || !pc) {
+        m_shooting = false;
+        if (pc) { Parms::PCFire f{0}; eb.Call(pc, "StopFire", "PlayerController", &f); }
+        Log("SHOOT DONE " + m_shootLabel + " after " + Secs(now - m_shootStartMs) + " s (" + (dead ? (live ? "dead" : "gone") : "time") + ")");
+        return;
+    }
+    // aim: the view at the target's middle (a pawn) or its origin
+    const FVector at = eb.Location(me), to = eb.Location(static_cast<AActor*>(m_shootTarget));
+    const FVector d = to - at;
+    const int32_t yaw = YawTo(at, to);
+    const float up = d.Z - 60.0f + (eb.IsA(m_shootTarget, "Pawn") ? 0.0f : 30.0f);
+    const int32_t pitch = static_cast<int32_t>(std::atan2(up, d.Size2D()) * (32768.0 / 3.141592653589793)) & 0xFFFF;
+    Field<FRotator>(me, Actor_Rotation) = FRotator(0, yaw, 0);
+    Field<FRotator>(pc, Actor_Rotation) = FRotator(pitch, yaw, 0);
+}
+
+// ---- expect ------------------------------------------------------------------------------------------------------------
+void RecipeSteps::Expect(const std::string& args) {
+    std::istringstream in(args);
+    std::string row, name, fieldName;
+    in >> row;
+    bool peer = false;
+    in >> name;
+    if (name == "peer") { peer = true; in >> name; }
+    in >> fieldName;
+    std::vector<long> want;
+    long v;
+    while (in >> v) want.push_back(v);
+    StateNet::Field f;
+    if (row.empty() || name.empty() || !FieldByName(fieldName, f) || want.empty() || want.size() > 3) {
+        Log("RecipeSteps: expect: usage `expect <row> [peer] <name> <field> <a> [<b> [<c>]]`; not run: " + args);
+        return;
+    }
+    int32_t have[3] = {0, 0, 0};
+    const int peerIdx = NetManager::Get().IsHost() ? 1 : static_cast<int>(kSlotHost);
+    const bool got = peer ? StateNet::PeerValue(peerIdx, name, f, have) : StateNet::OwnValue(name, f, have);
+    std::string what = (peer ? "peer " : "") + name + " " + fieldName;
+    std::string haveText = got ? std::string() : std::string("missing");   // v0.21.25 (me3-qa 001886): as many values as asked for
+    for (size_t i = 0; got && i < want.size(); ++i) haveText += (i ? "," : "") + std::to_string(have[i]);
+    std::string wantText;
+    for (size_t i = 0; i < want.size(); ++i) wantText += (i ? "," : "") + std::to_string(want[i]);
+    bool ok = got;
+    if (got) {
+        if (f == StateNet::Field::Location && want.size() == 3) {
+            const double dx = double(have[0]) - want[0], dy = double(have[1]) - want[1], dz = double(have[2]) - want[2];
+            ok = dx * dx + dy * dy + dz * dz <= double(StateNet::kLocationTolerance) * StateNet::kLocationTolerance;
+        } else if (f == StateNet::Field::Health) {
+            ok = std::labs(have[0] - want[0]) <= StateNet::kHealthTolerance;
+        } else {
+            for (size_t i = 0; i < want.size(); ++i) if (have[i] != want[i]) ok = false;
+        }
+    } else if (f == StateNet::Field::Present && want[0] == 0) ok = true;   // "not present" is what we wanted
+    Log(std::string(ok ? "EXPECT OK " : "EXPECT FAIL ") + row + " " + what + " want=" + wantText + " have=" + haveText);
+}
+
+// ---- wheel (v0.21.25) --------------------------------------------------------------------------------------------------
+namespace {
+constexpr uint8_t kModeCommand = 5;   // EGameModes 5 Command: the PC power wheel (SFXGame.txt SFXGameModeBase.EnterCommandMenu)
+UObject* GameMode(EngineBridge& eb, int index) {
+    UObject* pc = eb.PC();
+    if (!pc || !eb.IsA(pc, "BioPlayerController")) return nullptr;
+    UObject* mgr = Field<UObject*>(pc, BioPC_GameModeManager2);
+    if (!mgr || !eb.IsLiveObject(mgr)) return nullptr;
+    auto& modes = Field<TArray<UObject*>>(mgr, GameModeManager_GameModes);
+    if (index < 0 || !modes.Data || index >= modes.Count) return nullptr;
+    UObject* m = modes.Data[index];
+    return m && eb.IsLiveObject(m) ? m : nullptr;
+}
+} // namespace
+
+void RecipeSteps::Wheel(const std::string& power) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (power.empty()) { Log("RecipeSteps: wheel: usage `wheel <power name part|slot 1-8>`"); return; }
+    if (m_wheelStep) { Log("WHEEL FAILED " + power + ": the wheel step for " + m_wheelPower + " is still running"); return; }
+    const int mode = eb.CurrentGameMode();
+    UObject* current = GameMode(eb, mode);
+    if (!eb.PlayerPawn() || !current) { Log("WHEEL FAILED " + power + ": no pawn or game mode (mode " + std::to_string(mode) + ")"); return; }
+    m_wheelPower = power;
+    m_wheelPicked.clear();
+    m_wheelStartMs = m_wheelStepMs = EngineBridge::NowMs();
+    m_wheelStep = 1;
+    const bool ok = eb.Call(current, "EnterCommandMenu", "SFXGameModeBase", nullptr);   // the wheel key's exec (PC_EnterCommandMenu)
+    Log("RecipeSteps: wheel " + power + ": EnterCommandMenu on " + eb.Name(eb.ClassOf(current)) + (ok ? " called" : " FAILED") + " (game mode " + std::to_string(mode) + ")");
+    if (!ok) { m_wheelStep = 0; Log("WHEEL FAILED " + power + ": EnterCommandMenu didn't run"); }
+}
+
+void RecipeSteps::TickWheel(double now) {
+    if (!m_wheelStep) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.CurrentGameMode();
+    auto fail = [&](const std::string& why) {
+        if (mode == kModeCommand) if (UObject* cmd = GameMode(eb, kModeCommand)) eb.Call(cmd, "ExitCommandMenu", "SFXGameModeCommand", nullptr);
+        m_wheelStep = 0;
+        Log("WHEEL FAILED " + m_wheelPower + ": " + why);
+    };
+    if (m_wheelStep == 1) {   // opening: the game mode turns to Command, the wheel's icons come up
+        if (mode != kModeCommand) {
+            if (now - m_wheelStepMs > 2000.0) fail("the wheel didn't open (game mode " + std::to_string(mode) + "; combat off, a transition or no wheel here)");
+            return;
+        }
+        if (now - m_wheelStepMs < 400.0) return;   // let the wheel set up its icons
+        UObject* wheel = HotbarSync::Get().FindPowerWheel();
+        APawn* me = eb.PlayerPawn();
+        if (!wheel || !me) { fail("no PC power wheel"); return; }
+        auto& icons = Field<TArray<UObject*>>(wheel, PowerWheel_PowerIcons);
+        const int slot = atoi(m_wheelPower.c_str());
+        const std::string want = Lower(m_wheelPower);
+        int pick = -1, ours = 0;
+        std::string listed;
+        for (int i = 0; icons.Data && i < std::min(icons.Count, 64); ++i) {
+            UObject* icon = icons.Data[i];
+            if (!icon || !eb.IsLiveObject(icon) || Field<UObject*>(icon, PowerIcon_Pawn) != me) continue;
+            const std::string name = eb.FNameToString(Field<FNameRaw>(icon, PowerIcon_PowerName));
+            if (name.empty() || name == "None") continue;
+            ++ours;
+            listed += (listed.empty() ? "" : ", ") + name;
+            if (pick < 0 && ((slot > 0 && ours == slot) || (slot <= 0 && Lower(name).find(want) != std::string::npos))) { pick = i; m_wheelPicked = name; }
+        }
+        if (pick < 0) { fail("no power '" + m_wheelPower + "' on our pawn's wheel (" + (listed.empty() ? std::string("none") : listed) + ")"); return; }
+        Parms::PowerWheelHover h{};
+        h.nIconIndex = pick;
+        h.bSkipTransition = 1;
+        const bool hovered = eb.Call(wheel, "HoverPowerIcon", "SFXSFHandler_PowerWheel", &h);
+        const bool selected = eb.Call(wheel, "SelectCurrentPower", "SFXSFHandler_PowerWheel", nullptr);
+        Log("RecipeSteps: wheel " + m_wheelPower + ": icon " + std::to_string(pick) + " (" + m_wheelPicked + ") hover " + (hovered ? "ok" : "FAILED") +
+            ", SelectCurrentPower " + (selected ? "called" : "FAILED"));
+        if (!hovered || !selected) { fail("the wheel refused the selection"); return; }
+        m_wheelStep = 2;
+        m_wheelStepMs = now;
+        return;
+    }
+    if (m_wheelStep == 2 && now - m_wheelStepMs >= 300.0) {   // the key comes up: the wheel closes, the order goes
+        UObject* cmd = GameMode(eb, kModeCommand);
+        const bool ok = mode == kModeCommand && cmd && eb.Call(cmd, "ExitCommandMenu", "SFXGameModeCommand", nullptr);
+        m_wheelStep = 0;
+        if (!ok) { Log("WHEEL FAILED " + m_wheelPower + ": the wheel closed before the selection was released (game mode " + std::to_string(mode) + ")"); return; }
+        Log("WHEEL DONE " + m_wheelPicked + " after " + Secs(now - m_wheelStartMs) + " s (ExitCommandMenu; the cast follows if the game allows it)");
+    }
+}
+
+// ---- cover (v0.21.38) --------------------------------------------------------------------------------------------------
+// The action key's path (E:\ME LE 3 DUMP\SFXGame.txt): SFXGameModeDefault.TapAction/HoldAction -> TryAcquireCover (#28429:
+// FindCover around the pawn, then PlayerController.AcquireCover); leaving: TryExitCover (#28433: BioPawn.LeaveCover once
+// bNoLeaveCover is set by the CanLeaveCover timer, 0.65 s after taking cover). BioPawn.IsInCover (native) says where we are.
+namespace {
+constexpr double kCoverSettleMs = 300.0;     // after the walk: PlayerInput's MoveStickMag must drop (TryAcquireCover refuses > 0.1)
+constexpr double kCoverWaitMs = 3000.0;
+constexpr float kCoverSearch = 3000.0f;
+constexpr float kCoverArrive = 120.0f;
+UObject* CurrentDefaultMode(EngineBridge& eb, std::string& why) {
+    const int mode = eb.CurrentGameMode();
+    UObject* m = GameMode(eb, mode);
+    if (!m) { why = "no game mode (mode " + std::to_string(mode) + ")"; return nullptr; }
+    if (!eb.IsA(m, "SFXGameModeDefault")) { why = std::string("the current game mode is ") + eb.Name(eb.ClassOf(m)) + ", not SFXGameModeDefault"; return nullptr; }
+    return m;
+}
+} // namespace
+
+bool RecipeSteps::InCover() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (!me || !eb.IsA(me, "BioPawn")) return false;
+    Parms::BioPawnIsInCover p{};
+    return eb.Call(me, "IsInCover", "BioPawn", &p) && p.ReturnValue != 0;
+}
+
+bool RecipeSteps::TryAcquire(std::string& why) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* mode = CurrentDefaultMode(eb, why);
+    if (!mode) return false;
+    Parms::GameModeTryAcquireCover p{};
+    p.bWideCheck = 1;
+    if (!eb.Call(mode, "TryAcquireCover", "SFXGameModeDefault", &p)) { why = "TryAcquireCover didn't run"; return false; }
+    if (!p.ReturnValue) { why = "TryAcquireCover found no cover within reach (or a transition, the move stick, or CanPerformEnterCover refused)"; return false; }
+    return true;
+}
+
+void RecipeSteps::Cover(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string how;
+    double secs = 60;
+    in >> how >> secs;
+    how = Lower(how);
+    if (how != "here" && how != "nearest" && how != "exit") { Log("RecipeSteps: cover: usage `cover here|nearest|exit [seconds 60]`; not run: " + args); return; }
+    if (m_coverStep) Log("RecipeSteps: cover: replaces the cover step " + m_coverHow);
+    m_coverStep = 0;
+    m_coverHow = how;
+    m_coverStartMs = m_coverStepMs = EngineBridge::NowMs();
+    m_coverUntilMs = m_coverStartMs + (secs > 0 && secs <= 600 ? secs : 60.0) * 1000.0;
+    APawn* me = eb.PlayerPawn();
+    if (!me || !eb.PC()) { Log("COVER FAILED " + how + ": no pawn or controller"); return; }
+    const bool in0 = InCover();
+    if (how == "exit") {
+        if (!in0) { Log("COVER OUT after 0.0 s (not in cover)"); return; }
+        m_coverStep = 4;
+        m_coverRetryMs = 0;
+        Log("RecipeSteps: cover exit: TryExitCover until we're out (up to " + Secs(kCoverWaitMs) + " s)");
+        TickCover(m_coverStartMs);
+        return;
+    }
+    if (in0) { Log("COVER IN " + how + " after 0.0 s: already in cover at " + Vec(eb.Location(me))); return; }
+    if (how == "here") {
+        std::string why;
+        if (!TryAcquire(why)) { Log("COVER FAILED here: " + why + " at " + Vec(eb.Location(me))); return; }
+        m_coverStep = 3;
+        Log("RecipeSteps: cover here: TryAcquireCover took it; waiting for IsInCover");
+        return;
+    }
+    // nearest: the nearest CoverLink slot within reach, then walk there
+    const FVector at = eb.Location(me);
+    UClass* linkCls = eb.FindClass("CoverLink");
+    TArray<UObject*>* objs = eb.GObjects();
+    float best = kCoverSearch;
+    bool found = false;
+    std::string bestName;
+    int links = 0, slotsSeen = 0, callsFailed = 0, emptyLinks = 0, slotsTaken = 0;
+    // v0.21.40 (me3-qa 002011: the client picked the slot the host's Shepard stood in, and TryAcquireCover took it without
+    // putting the pawn in cover): skip a slot another live pawn stands at. Puppets don't claim slots on the other screen, so
+    // this goes by position, not by the slot's owner.
+    std::vector<FVector> others;
+    for (APawn* p : eb.CollectPawns())
+        if (p && p != me && eb.IsLiveObject(p) && !eb.IsDownOrDead(p)) others.push_back(eb.Location(p));
+    constexpr float kSlotHeld = 90.0f;
+    float anyBest = 1e30f, anyDz = 0.0f;   // v0.21.39 (me3-qa 002004): the nearest slot at any height, for the failure line
+    std::string anyName;
+    for (int32_t i = 0; linkCls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, linkCls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        const FVector l = eb.Location(static_cast<AActor*>(o));
+        if ((l - at).Size() > kCoverSearch + 1000.0f) continue;   // slots sit near their link
+        ++links;
+        auto& slots = Field<TArray<uint8_t>>(o, CoverLink_Slots);
+        if (slots.Count <= 0) ++emptyLinks;
+        for (int s = 0; s < std::min(slots.Count, 32); ++s) {
+            Parms::CoverLinkGetSlotLocation g{};
+            g.SlotIdx = s;
+            if (!eb.Call(o, "GetSlotLocation", "CoverLink", &g)) { ++callsFailed; break; }
+            ++slotsSeen;
+            const FVector v(g.ReturnValue.X, g.ReturnValue.Y, g.ReturnValue.Z);
+            const float d = (v - at).Size();
+            if (d < anyBest) { anyBest = d; anyDz = v.Z - at.Z; anyName = eb.NameWithNumber(o) + " slot " + std::to_string(s) + " at " + Vec(v); }
+            bool held = false;
+            for (const FVector& q : others)
+                if ((q - v).Size2D() < kSlotHeld && std::fabs(q.Z - v.Z) < 150.0f) { held = true; break; }
+            if (held) { ++slotsTaken; continue; }
+            if (d < best && std::fabs(v.Z - at.Z) < 300.0f) { best = d; m_coverPoint = v; found = true; bestName = eb.NameWithNumber(o) + " slot " + std::to_string(s); }
+        }
+    }
+    if (!found) {   // v0.21.39 (me3-qa 002004): say why: too far, too high/low, no slots, or the call failed
+        char why[512];
+        snprintf(why, sizeof(why), "COVER FAILED nearest: no cover slot within %d units and 300 in height at %s (%d cover links near, %d with no slots, "
+                 "%d slots read, %d taken by another pawn, %d GetSlotLocation calls failed; nearest slot at any height: %s)", static_cast<int>(kCoverSearch), Vec(at).c_str(),
+                 links, emptyLinks, slotsSeen, slotsTaken, callsFailed,
+                 anyName.empty() ? "none" : (anyName + ", " + std::to_string(static_cast<int>(anyBest)) + " units, height " + std::to_string(static_cast<int>(anyDz))).c_str());
+        Log(why);
+        return;
+    }
+    char line[320];
+    snprintf(line, sizeof(line), "RecipeSteps: cover nearest: %s at %s, %.0f units away (%d slot(s) skipped: another pawn there); walking there",
+             bestName.c_str(), Vec(m_coverPoint).c_str(), best, slotsTaken);
+    Log(line);
+    if (best <= kCoverArrive) { m_coverStep = 2; return; }
+    GoLeg leg;
+    leg.point = m_coverPoint;
+    leg.label = bestName;
+    Goto({leg}, kCoverArrive * 0.5f, (m_coverUntilMs - m_coverStartMs) / 1000.0);
+    m_coverStep = m_going ? 1 : 0;
+    if (!m_going) Log("COVER FAILED nearest: the walk didn't start");
+}
+
+void RecipeSteps::TickCover(double now) {
+    if (!m_coverStep) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    auto fail = [&](const std::string& why) { m_coverStep = 0; Log("COVER FAILED " + m_coverHow + ": " + why); };
+    if (!me) { if (m_going) StopGoto("cover: no pawn"); fail("no pawn"); return; }
+    if (now >= m_coverUntilMs && m_coverStep != 1) { fail("out of time at " + Vec(eb.Location(me))); return; }
+    if (m_coverStep == 1) {   // walking: the goto ends by itself (ARRIVED, BLOCKED, TIMEOUT, STOPPED)
+        if (m_going) return;
+        const float left = (m_coverPoint - eb.Location(me)).Size2D();
+        if (left > kCoverArrive) { char b[120]; snprintf(b, sizeof(b), "the walk ended %.0f units from the slot", left); fail(b); return; }
+        m_coverStep = 2;
+        m_coverStepMs = now;
+        return;
+    }
+    if (m_coverStep == 2) {   // settle (the move stick drops), then take cover as the action key would
+        if (now - m_coverStepMs < kCoverSettleMs) return;
+        std::string why;
+        if (!TryAcquire(why)) { fail(why + " at " + Vec(eb.Location(me))); return; }
+        m_coverStep = 3;
+        m_coverStepMs = now;
+        return;
+    }
+    if (m_coverStep == 3) {   // taken: wait for the pawn to be in it
+        if (InCover()) {
+            m_coverStep = 0;
+            Log("COVER IN " + m_coverHow + " after " + Secs(now - m_coverStartMs) + " s at " + Vec(eb.Location(me)));
+            // v0.21.46 (automation item 5, me3-qa: the v0.21.40 fix holds): 'cover nearest' never seats us where another live
+            // pawn stands (the slot the host holds: puppets don't claim slots on the other screen)
+            if (m_coverHow == "nearest") {
+                std::string held;
+                const FVector at = eb.Location(me);
+                for (APawn* p : eb.CollectPawns())
+                    if (p && p != me && eb.IsLiveObject(p) && !eb.IsDownOrDead(p) && (eb.Location(p) - at).Size2D() < 90.0f && std::fabs(eb.Location(p).Z - at.Z) < 150.0f)
+                        held += " " + eb.NameWithNumber(p) + " at " + Vec(eb.Location(p));
+                COOP_EXPECT_MSG(held.empty(), "V2138-3", "in cover at " + Vec(at) + " with another pawn within 90 units:" + held);
+            }
+        } else if (now - m_coverStepMs > kCoverWaitMs) fail("TryAcquireCover took it but the pawn isn't in cover after " + Secs(kCoverWaitMs) + " s");
+        return;
+    }
+    if (m_coverStep == 4) {   // leaving: TryExitCover until out
+        if (!InCover()) { m_coverStep = 0; Log("COVER OUT after " + Secs(now - m_coverStartMs) + " s at " + Vec(eb.Location(me))); return; }
+        if (now - m_coverStartMs > kCoverWaitMs) { fail("still in cover after " + Secs(kCoverWaitMs) + " s of TryExitCover"); return; }
+        if (now < m_coverRetryMs) return;
+        m_coverRetryMs = now + 500.0;
+        std::string why;
+        UObject* mode = CurrentDefaultMode(eb, why);
+        if (!mode) { fail(why); return; }
+        Parms::GameModeTryExitCover p{};
+        if (!eb.Call(mode, "TryExitCover", "SFXGameModeDefault", &p)) { fail("TryExitCover didn't run"); return; }
+    }
+}
+
+void RecipeSteps::Tick() {
+    if (!m_waiting && !m_going && !m_shooting && !m_wheelStep && !m_coverStep) return;
+    const double now = EngineBridge::NowMs();
+    TickWait(now);
+    TickGoto(now);
+    TickShoot(now);
+    TickWheel(now);
+    TickCover(now);
+}
+
+} // namespace ME3Coop

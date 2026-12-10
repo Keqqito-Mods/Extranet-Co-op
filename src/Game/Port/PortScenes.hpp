@@ -1,0 +1,186 @@
+#pragma once
+// v0.19.1 PortScenes (ME1/ME2; WORKLIST_2026-10-20 R1.1, R1.2, R1.5): ME3's CutsceneWatch scene ops on the port interface.
+//   Host:   watches the Kismet ops that change the world (SeqAct_Interp, SeqAct_Toggle, SeqAct_ToggleHidden,
+//           SeqAct_ActorFactory and their subclasses) and the StartConversation ops. When one runs (the SequenceOp.Activated
+//           hook, with the input that fired; else its ActivateCount rising) it goes out as KismetOpStart: a director
+//           cutscene and a conversation op as Matinee/Conversation, a toggle or a matinee that moves or shows a world actor
+//           as Op. A playing matinee's group actors go out as KismetOpBind.
+//   Client: a host op its own Kismet didn't run within 1.5 s is started here on the same input (ForceActivateInput),
+//           after filling the matinee's empty group variables with the host's actors (same path, else the nearest of the
+//           class). A looping matinee of ours that takes the squadmate we control is stopped, and an attach of it to a
+//           non-pawn is undone (director cutscenes and one-shots play: PortBorrow lends for the host's scenes).
+// Missions: everything above. Hubs (v0.19.9, WORKLIST_2026-10-26d D1; the user's 19 Oct rule, ME3's v0.18.15 L12.1): each
+// game keeps its own world, except a host conversation with a squadmate a player plays: its StartConversation op goes to
+// that player only (the squadmate is one of the op's object variables, or the owner, speaker or listener of the
+// conversation the op starts), however far it is; that player's game plays the same talk (the host's picks drive its
+// wheel, PortTalk) while its squadmate is lent (PortBorrow), and an ME1 body player is put back where it stood after.
+// v0.20.5 (ME1 WORKLIST_2026-10-29 item 1, the same rule's other half: "nearby players watch the host's hub conversations"):
+// the op also goes to the player whose hub use the host accepted for it (PortKismet) and to every player whose latest
+// transform is within kHubNearUnits (15 m) of the host's Shepard; the log names who got it and why, and who didn't. A
+// client that controls its squadmate (ME2's hubs) lets it go for the talk (PortSquad) and takes it back after; Shepard is
+// the talk's player. Other hub talks stay the host's. Game thread only.
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "Network/PacketDefs.hpp"
+#include "EngineBridge.hpp"
+
+namespace ME3Coop {
+
+class PortScenes {
+public:
+    static PortScenes& Get();
+    // v0.20.29 (ME1 QA's 000636): a conversation op this game has seen play as ambient (kept local) since the world loaded
+    bool KnownAmbientOp(UObject* op) const { return m_ambientLogged.count(op) != 0; }
+    // v0.20.31 (ME1 WORKLIST_2026-11-03 F4), v0.20.32 (000646: a far talk is decided only after 8 s, the wheel came at 0.14 s):
+    // host, in a hub: the newest hub talk (last 5 minutes) is 1 sent to a player, 0 decided for nobody (its 8 s are over), -1 not
+    // decided yet, -2 none known
+    int HostHubTalkState(double now) const;
+    void Initialize();
+    void Tick();
+    void OnSessionEnded();
+    void OnOpActivated(UObject* op);          // from the detour (PortHooks), before the op runs
+    void ProbeInfo();
+    std::vector<UObject*> FactoryOps() const;   // live SeqAct_ActorFactory ops of this world (R1.4 spawner ids)
+    void SetForced(bool on) { m_forced = on; }
+    // v0.19.11: a client watching the host's hub scene; v0.20.5: or about to (we let our squadmate go first)
+    bool HubWatching() const { return m_hubWatch.active || m_hubHoldMs > 0; }
+    // One-PC tests: list watched ops matching `filter`; host: run one on `input` (ForceActivateInput: the Activated hook
+    // sends it); sim client: inject the host's start of one of ours (as KismetOpStart from the host).
+    void ProbeList(const std::string& filter);
+    void ProbeFire(const std::string& filter, int input);
+    void ProbeChain(const std::string& filter);   // v0.19.128 (O1): an op's sequence chain and the root's nested sequences (ME2)
+    void ProbeLoops(const std::string& args);   // v0.19.80: "[release <pawn name>]": playing looping matinees and their actors
+    // v0.19.83 (000785): a director cutscene of our own Kismet playing here (our copy of the host's scene runs on our chain)
+    bool OurCinematicPlaying(std::string* name);
+    // v0.19.137 (ME2): a matinee of ours still playing here whose output leads to `op`'s input (the host's op waits for it)
+    bool OurPlayingMatineeFeeds(UObject* op, uint8_t input, std::string& name);
+    void ProbeInjectStart(const std::string& filter, int input);
+
+private:
+    PortScenes() = default;
+    struct Op {
+        UObject* op = nullptr;
+        int32_t gobjIndex = -1;
+        int32_t lastCount = 0;
+        bool interp = false, conv = false, attach = false, toggle = false;
+        bool factory = false;          // SeqAct_ActorFactory (and subclasses)
+        bool movie = false;            // v0.19.84: BioSeqAct_MovieBink (ME2's arrival cutscenes alternate Bink movies and matinees)
+        bool prefab = false;           // in a prefab sequence: weapon/grenade VFX, crates (run 000107: sent several times a second)
+        int8_t cinematic = -1;
+        double lastRunMs = 0;
+    };
+    struct PendingStart { std::string path; uint32_t hash = 0; uint8_t kind = 0; uint8_t input = 0xFF; double arrivedMs = 0;
+                          UObject* op = nullptr; int32_t countAtArrival = -1; bool ranJustBefore = false;
+                          bool waitLogged = false; bool feederLogged = false; };   // waitLogged: v0.19.91 (a host movie waiting for our chain)
+    struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; };   // hostShown: v0.19.82
+
+    bool Alive(const Op& o) const;
+    void ScanSlice();
+    Op* FindOp(UObject* op);
+    static UObject* InterpDataOf(UObject* interp);
+    bool IsCinematic(Op& o);
+    bool MovesWorldActors(UObject* interp) const;
+    static int InputByName(UObject* op, const char* name);
+    void Report(Op& o);
+    void HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now);
+    // v0.19.9 (D1) hubs. Host: conversation ops started here, waiting up to 8 s to see whose squadmate they use.
+    // v0.20.5: askedBy = the player whose accepted hub use started it (0 none)
+    struct HubTalk { UObject* op = nullptr; uint8_t input = 0xFF; double atMs = 0; uint8_t sentMask = 0; uint8_t askedBy = 0; };
+    std::vector<HubTalk> m_hubTalks;
+    double m_lastHubTalkMs = 0; uint8_t m_lastHubTalkSent = 0;   // v0.20.31: the newest host hub talk and who got it
+    void HostHubTalkTick(double now);
+    uint8_t HubTalkSlots(UObject* op, std::string* why) const;                    // why: per slot (kMaxPlayers)
+    uint8_t HubNearSlots(const HubTalk& t, std::string* why, std::string* notWhy) const;   // v0.20.5
+    void HostSendHubOp(UObject* op, uint8_t input, uint8_t slot);
+    // Client: the host's talk with our squadmate plays here; where our (ME1 body mode) Shepard stood goes back after it.
+    struct HubWatch { bool active = false; double startMs = 0, quietSinceMs = 0; APawn* shepard = nullptr; FVector pos; int32_t yaw = 0; uint64_t epoch = 0; };
+    HubWatch m_hubWatch;
+    double m_hubHoldMs = 0;   // v0.20.5: client: since when we hold our squadmate back for the host's hub talk (0 none)
+    double m_oursSceneMs = 0;          // v0.19.93 (ME2 client): when our own chain last had a movie or a cutscene playing
+    std::string m_oursSceneName;
+    void ClientHubWatchTick(double now);
+    void HostSendBindings(UObject* interp);
+    void HandleOpStart(const KismetOpStartPacket& p);
+    void HandleOpBind(const KismetOpBindPacket& p);
+    void ClientApplyOpStarts(double now);
+    UObject* ResolveActor(const Bind& b, const std::vector<UObject*>& used, float* dist = nullptr) const;
+    int ApplyBindings(UObject* op, std::vector<Bind>& binds);
+    void GuardPossessed(Op& o);
+public:
+    bool GuardPlayerOp(UObject* object, const void* parms);   // v0.19.118 (census N2), PortHooks
+    void OnSkippedOp(UObject* op);                            // v0.19.118 (census N4), PortHooks
+private:
+    void PlayerGuardTick();
+    bool m_guardNamesResolved = false;
+    int m_playerGuardLogs = 0;
+    int m_skippedOpLogs = 0;
+    int ReleaseFromLoops(APawn* pawn, std::string* names);   // v0.19.80 (ME2): unbind a played pawn from looping matinees
+    void LoopHoldTick(double now);
+    double m_loopNextMs = 0;
+    int m_loopLogs = 0;
+    // v0.19.82 (ME2; ME3 v0.18.22 S6, v0.18.24 O1, v0.18.25 e16): the host re-sends a playing matinee's group actors 1 s and
+    // 3 s in; a client shows the ones the host shows for 8 s after it starts the host's matinee; starts de-duplicated per input
+    struct Rebind { UObject* op = nullptr; double atMs = 0; int left = 0; };
+    struct ShowWatch { UObject* op = nullptr; uint32_t hash = 0; double untilMs = 0; };
+    void RebindTick(double now);
+    int ShowHostShownGroups(UObject* interp, const std::vector<Bind>& binds, std::string& names);
+    std::vector<Rebind> m_rebinds;                              // host
+    std::vector<ShowWatch> m_showWatch;                         // client
+    // v0.19.86 (000793: the host's second movie started here 'OK' but never turned on game mode 8): each host movie we start
+    // is checked at 1 s (retried once if it neither ran nor runs) and at 3 s
+    struct MovieWatch { UObject* op = nullptr; int32_t countBefore = 0; bool activeBefore = false; double startMs = 0; int stage = 0; std::string path; };
+    std::vector<MovieWatch> m_movieWatch;                       // client
+    // v0.19.129 (O1, 000970: the arrival level's Main_Sequence left the root's nested list on both copies before the client's
+    // late start of the host's movie): a sequence that holds a host op we started but that nothing ticks any more is ticked by us
+    struct Driven { UObject* op = nullptr; UObject* seq = nullptr; int32_t countBefore = 0; double startMs = 0, lastMs = 0; uint64_t epoch = 0;
+                    bool ran = false; std::string path; };
+    std::vector<Driven> m_driven;                               // client (ME2)
+    void DriveTick(double now);
+    void DriveIfOrphaned(UObject* op, const std::string& path, double now);
+    // v0.19.130 (000971-000973: the arrival's part4 cutscene was due here, waiting for our own movie, when the host's streaming took
+    // its level BioD_ShpCr2_110Opening out from under us): a level that holds a host scene still due here, or a host scene we started
+    // that still plays, is asked back while that lasts (PortSquad::ShowLevel); started ones up to 120 s
+    struct KeptScene { UObject* op = nullptr; std::string pkg, path; double untilMs = 0; uint64_t epoch = 0; };
+    std::vector<KeptScene> m_keptScenes;                        // client: host scenes we started, still playing
+    void SceneLevelKeepTick(double now);
+    // v0.19.131 (000975/000976: part4's start reached us after our 110Opening had begun to go, so a keep from the pending start
+    // came too late): the level of a cutscene or movie of our own that plays here is kept too (up to 120 s each)
+    std::unordered_map<UObject*, double> m_ownScenesSince;      // client: our own playing scene op -> when first seen playing
+    std::vector<std::pair<std::string, std::string>> m_ownSceneLevels;   // package, the op's path (rebuilt every 250 ms)
+    double m_ownScenesScanMs = 0;
+    // v0.19.132 (000980: our movie in 110Opening ended ~1 s before the host's part4 start came, and the level went in that gap): a
+    // level kept for a scene stays kept 10 s after its last reason ends
+    struct LevelLinger { double untilMs = 0; std::string why; };
+    std::unordered_map<std::string, LevelLinger> m_levelLinger;
+    std::string m_keptSetLogged;   // v0.19.135: the kept levels and their reasons, logged on change
+public:
+    bool KeepingSceneLevels() const { return !m_levelLinger.empty(); }   // v0.19.133: client, a level kept for a scene
+private:
+    int m_sceneKeepLogs = 0;
+    void MovieWatchTick(double now);
+    // v0.19.87 (000796/000799): every live object of this op's class and path, with its GObjects slot, parent sequence and count
+    std::vector<UObject*> SamePathOps(UObject* op, std::string* report);
+    std::unordered_map<UObject*, uint8_t> m_lastSentInput;      // host: the input of m_lastSentMs' start
+    int m_showLogs = 0;
+
+    std::vector<Op> m_ops;
+    std::unordered_map<UObject*, size_t> m_byPtr;
+    std::vector<std::pair<UObject*, uint8_t>> m_activated;   // host: ops activated since the last poll, and the input
+    std::unordered_map<UObject*, double> m_lastSentMs;
+    std::unordered_set<UObject*> m_ambientLogged;            // host: ambient conversation ops kept local (logged once)
+    std::vector<PendingStart> m_starts;                       // client
+    std::unordered_map<uint32_t, std::vector<Bind>> m_binds;  // client: op path hash -> the host's group actors
+    uint64_t m_epoch = 0;
+    int32_t m_scanCursor = 0;
+    double m_nextPollMs = 0;
+    int m_logs = 0, m_guardLogs = 0;
+    int m_sent = 0, m_started = 0;
+    bool m_sawActivated = false, m_forced = false;
+};
+
+} // namespace ME3Coop

@@ -1,0 +1,673 @@
+#include "GalaxyLE2.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "Core/Log.hpp"
+#include "EngineBridge.hpp"
+#include "GameState.hpp"
+#include "Network/NetManager.hpp"
+#include "Util/Validation.hpp"
+#include "PortGame.hpp"
+#include "PortHelm.hpp"
+#include "PortHooks.hpp"
+#include "PortKismet.hpp"
+#include "SdkLayout.hpp"
+
+namespace ME3Coop {
+namespace PortGame { std::string GalaxyObjectName(UObject* obj); }   // PortGameLE2.cpp
+namespace GalaxyLE2 {
+
+using namespace Sdk;
+
+namespace {
+struct Emptied { UObject* planet; int32_t gobj; void* data; int32_t count; };
+struct LandEvt { UObject* evt; int32_t gobj; std::vector<uint32_t> flags; int32_t count; };
+bool s_registered = false;
+bool s_blocked = false;
+std::vector<Emptied> s_names;
+std::vector<LandEvt> s_events;
+std::string s_lastPlanet;          // the planet we last orbited or scanned (GalaxySupport)
+int32_t s_lastPlanetRef = 0;
+uint8_t s_requestId = 0;
+double s_rescanMs = 0;
+double s_lastAskMs = -1e12;        // v0.19.157: one request per 3 s (the Land press and the event may both come)
+bool s_inOrbit = false;            // v0.19.157: for the hint on entering an orbit
+int s_inputLogs = 0;
+
+// v0.19.159 (the user 11 Nov ~18:45: a client's scans, probes and purchases count for the party via the host; QA 001216: a launch
+// spends resource 8 at once, the impact ~3.6 s later adds that mineral, AdjustResource on the local pawn's SFXInventoryManager).
+// A client pilot's own counts are watched while its map is open; each change goes to the host, which applies it to its own counts
+// (the party's) and answers with its new count, which the client then takes. Resources (EInventoryResourceTypes, SDK LE2):
+// 0 credits, 4-7 eezo/iridium/palladium/platinum, 8 probes, 9 fuel.
+constexpr int kRes[] = { 0, 4, 5, 6, 7, 8, 9 };
+constexpr int kResCount = 7;
+const char* ResName(int r) {
+    switch (r) { case 0: return "credits"; case 4: return "eezo"; case 5: return "iridium"; case 6: return "palladium";
+                 case 7: return "platinum"; case 8: return "probes"; case 9: return "fuel"; default: return "?"; }
+}
+int ResIndex(int r) { for (int i = 0; i < kResCount; ++i) if (kRes[i] == r) return i; return -1; }
+bool s_resKnown = false;
+int32_t s_res[kResCount] = {};
+double s_resNextMs = 0;
+struct ResAsk { uint8_t id; int res; };   // our open requests (the answer doesn't name the kind)
+std::vector<ResAsk> s_resAsks;
+
+UObject* Inventory() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UObject* pawn = pc ? Field<UObject*>(pc, Controller_Pawn) : nullptr;
+    UObject* inv = pawn && eb.IsLiveObject(pawn) ? Field<UObject*>(pawn, Pawn_InvManager) : nullptr;
+    return inv && eb.IsLiveObject(inv) && eb.IsA(inv, "SFXInventoryManager") ? inv : nullptr;
+}
+bool GetRes(UObject* inv, int r, int32_t& out) {
+    Parms::GetResource p{};
+    p.eInvResType = static_cast<uint8_t>(r);
+    if (!EngineBridge::Get().Call(inv, "GetResource", "SFXInventoryManager", &p)) return false;
+    out = p.ReturnValue;
+    return true;
+}
+bool AdjustRes(UObject* inv, int r, int32_t amount, bool notify) {
+    Parms::AdjustResource p{};
+    p.eInvResType = static_cast<uint8_t>(r);
+    p.Amount = amount;
+    p.bShowNotification = notify ? 1 : 0;
+    return EngineBridge::Get().Call(inv, "AdjustResource", "SFXInventoryManager", &p);
+}
+bool ReadAll(int32_t (&v)[kResCount]) {
+    UObject* inv = Inventory();
+    if (!inv) return false;
+    for (int i = 0; i < kResCount; ++i) if (!GetRes(inv, kRes[i], v[i])) return false;
+    return true;
+}
+void SendRes(GalaxyActionOp op, int r, int32_t amount, int32_t credits) {
+    GalaxyActionPacket p{};
+    p.op = op;
+    p.requestId = ++s_requestId;
+    p.a = r;
+    p.b = amount;
+    p.c = op == GalaxyActionOp::Buy ? credits : s_lastPlanetRef;
+    CopyToField(p.path, s_lastPlanet);
+    NetManager::Get().SendToHost(CH_WORLD, p, true);
+    if (s_resAsks.size() > 32) s_resAsks.erase(s_resAsks.begin());
+    s_resAsks.push_back({ p.requestId, r });
+    Log(std::string("GalaxyLE2: sent the host our ") + (op == GalaxyActionOp::Buy ? "purchase: " : "") + std::to_string(amount) + " " +
+        ResName(r) + (op == GalaxyActionOp::Buy ? " for " + std::to_string(credits) + " credits" : std::string(" (") + (s_lastPlanet.empty() ? "?" : s_lastPlanet) + ")"));
+}
+
+// client pilot, map open: our counts against the last ones; changes go to the host
+void WatchResources(double now) {
+    if (now < s_resNextMs) return;
+    s_resNextMs = now + 500.0;
+    int32_t v[kResCount];
+    if (!ReadAll(v)) return;
+    if (!s_resKnown) {
+        memcpy(s_res, v, sizeof(s_res));
+        s_resKnown = true;
+        std::string line;
+        for (int i = 0; i < kResCount; ++i) line += std::string(i ? ", " : "") + ResName(kRes[i]) + " " + std::to_string(v[i]);
+        Log("GalaxyLE2: our counts at the helm: " + line);
+        return;
+    }
+    int32_t d[kResCount];
+    bool any = false;
+    for (int i = 0; i < kResCount; ++i) { d[i] = v[i] - s_res[i]; any = any || d[i]; }
+    if (!any) return;
+    memcpy(s_res, v, sizeof(s_res));
+    const int iC = ResIndex(0), iP = ResIndex(8), iF = ResIndex(9);
+    int32_t spent = d[iC] < 0 ? -d[iC] : 0;   // a depot purchase: credits down, fuel or probes up
+    for (int i : { iP, iF }) {
+        if (d[i] > 0 && spent > 0) {
+            const int32_t share = (i == iP && d[iF] > 0) ? 0 : spent;   // both bought at once: the credits go with the fuel
+            SendRes(GalaxyActionOp::Buy, kRes[i], d[i], share);
+            if (share) spent = 0;
+            d[i] = 0;
+        }
+    }
+    if (d[iC] && spent) Log("GalaxyLE2: our credits changed by " + std::to_string(d[iC]) + " with nothing bought; not sent");
+    else if (d[iC] > 0) Log("GalaxyLE2: our credits rose by " + std::to_string(d[iC]) + "; not sent");
+    if (d[iF] < 0) Log("GalaxyLE2: our flight used " + std::to_string(-d[iF]) + " fuel (our own map); not sent");
+    for (int i = 1; i < kResCount; ++i) {   // minerals found, probes launched
+        if (kRes[i] == 9 || !d[i]) continue;
+        if (kRes[i] == 8 && d[i] > 0) { Log("GalaxyLE2: our probes rose by " + std::to_string(d[i]) + " with no credits spent; not sent"); continue; }
+        if (kRes[i] != 8 && d[i] < 0) { Log("GalaxyLE2: our " + std::string(ResName(kRes[i])) + " fell by " + std::to_string(-d[i]) + "; not sent"); continue; }
+        SendRes(GalaxyActionOp::Resource, kRes[i], d[i], 0);
+    }
+}
+
+// v0.19.176 (the planet a client probed stayed full on the host's map): our scanner's hits on the host's planet too. On a probe's
+// impact SFXGameModeOrbital.EndImpact (dump SFXGame.txt) takes each feature's ScaledAmount down and saves the impact through
+// BioPlanet.SaveProbeImpact(SphereToPlanePos(pos, 100)), pos = (ProbeTargetLocation - Planet.Location) / 5.5 << Planet.Rotation.
+// The client pilot watches its scanner: each feature's lower amount goes as GalaxyAction Deplete, each impact's pos (ImpactActive
+// 1 -> 0, EndImpact's own frame) as ProbeHit. The host saves the impact on its BioPlanet (same path) and, if its planet is already
+// set up this session (bInitialized; else LoadPlanetData replays the saved impacts), takes the features down too.
+UObject* s_scanPlanet = nullptr;
+std::string s_scanPath;
+std::vector<int32_t> s_scanAmounts;
+bool s_impactWas = false;
+uint64_t s_scanEpoch = 0;
+
+UObject* ScannerGameData(UObject*& om) {
+    EngineBridge& eb = EngineBridge::Get();
+    om = PortGame::GameModeObject(10);
+    if (!om || !eb.IsLiveObject(om) || !eb.IsA(om, "SFXGameModeOrbital")) return nullptr;
+    Parms::OrbitalGetGameData g{};
+    if (!eb.Call(om, "GetGameData", "SFXGameModeOrbital", &g)) return nullptr;
+    UObject* gd = static_cast<UObject*>(g.ReturnValue);
+    return gd && eb.IsLiveObject(gd) && eb.IsA(gd, "BioSeqAct_OrbitalGame") ? gd : nullptr;
+}
+bool FeatureAmounts(UObject* planet, std::vector<int32_t>& out) {
+    EngineBridge& eb = EngineBridge::Get();
+    out.clear();
+    const TArrayRaw& fa = Field<TArrayRaw>(planet, BioPlanet_Features);
+    if (fa.Count < 0 || fa.Count > 1024 || (fa.Count && !fa.Data)) return false;   // v0.19.178: 64 refused a real planet (QA 001286)
+    UObject** f = static_cast<UObject**>(fa.Data);
+    for (int32_t i = 0; i < fa.Count; ++i) {
+        if (!f[i] || !eb.IsLiveObject(f[i])) { out.push_back(-1); continue; }
+        out.push_back(Field<int32_t>(f[i], PlanetFeature_ScaledAmount));
+    }
+    return true;
+}
+// v << R (UE3's unrotate: the vector in R's frame), FRotationMatrix's axes
+FVector Unrotate(const FVector& v, const FRotator& r) {
+    const double k = 6.283185307179586 / 65536.0;
+    const double sp = std::sin(r.Pitch * k), cp = std::cos(r.Pitch * k), sy = std::sin(r.Yaw * k), cy = std::cos(r.Yaw * k),
+                 sr = std::sin(r.Roll * k), cr = std::cos(r.Roll * k);
+    const double x[3] = { cp * cy, cp * sy, sp };
+    const double y[3] = { sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp };
+    const double z[3] = { -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp };
+    return FVector(static_cast<float>(v.X * x[0] + v.Y * x[1] + v.Z * x[2]), static_cast<float>(v.X * y[0] + v.Y * y[1] + v.Z * y[2]),
+                   static_cast<float>(v.X * z[0] + v.Y * z[1] + v.Z * z[2]));
+}
+int32_t FloatBits(float f) { int32_t i; std::memcpy(&i, &f, 4); return i; }
+float BitsFloat(int32_t i) { float f; std::memcpy(&f, &i, 4); return f; }
+
+void SendPlanetOp(GalaxyActionOp op, int32_t a, int32_t b, int32_t c) {
+    GalaxyActionPacket p{};
+    p.op = op;
+    p.requestId = ++s_requestId;
+    p.a = a; p.b = b; p.c = c;
+    CopyToField(p.path, s_scanPath);
+    NetManager::Get().SendToHost(CH_WORLD, p, true);
+}
+
+// client pilot, the scanner (game mode 10), every tick
+void WatchScanner() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* om = nullptr;
+    UObject* gd = ScannerGameData(om);
+    // v0.19.177 (QA 001279: BioSeqAct_OrbitalGame.CurrentPlanet had 0 features while the galaxy camera's planet had 15): the
+    // camera's planet (as the probe `galaxy watch` reads it), the game data's only as a fallback
+    UObject* planet = nullptr;
+    if (UObject* gm = PortGame::GameModeObject(9); gm && eb.IsLiveObject(gm) && eb.IsA(gm, "SFXGameModeGalaxy"))
+        if (UObject* cam = Field<UObject*>(gm, GameModeGalaxy_GalaxyCam); cam && eb.IsLiveObject(cam) && eb.IsA(cam, "BioCameraBehaviorGalaxy"))
+            planet = Field<UObject*>(cam, GalaxyCam_CurrentPlanet);
+    if (!planet || !eb.IsLiveObject(planet) || !eb.IsA(planet, "BioPlanet")) planet = gd ? Field<UObject*>(gd, OrbitalGame_CurrentPlanet) : nullptr;
+    if (!gd || !planet || !eb.IsLiveObject(planet) || !eb.IsA(planet, "BioPlanet")) { s_scanPlanet = nullptr; s_impactWas = false; return; }
+    if (planet != s_scanPlanet || s_scanEpoch != eb.WorldEpoch()) {
+        s_scanPlanet = planet;
+        s_scanEpoch = eb.WorldEpoch();
+        s_scanPath = eb.FullPath(planet, 12);
+        FeatureAmounts(planet, s_scanAmounts);
+        s_impactWas = (Field<uint32_t>(om, Orbital_Flags2E0) & Orbital_bImpactActive) != 0;
+        Log("GalaxyLE2: scanning " + s_scanPath + " (" + std::to_string(s_scanAmounts.size()) + " features)");
+        return;
+    }
+    const bool impact = (Field<uint32_t>(om, Orbital_Flags2E0) & Orbital_bImpactActive) != 0;
+    if (s_impactWas && !impact) {   // EndImpact ran: its pos, as it computed it
+        UObject* pact = Field<UObject*>(gd, OrbitalGame_Planet);
+        if (pact && eb.IsLiveObject(pact)) {
+            const FVector t = Field<FVector>(om, Orbital_ProbeTargetLocation);
+            const FVector l = eb.Location(pact);
+            const FVector pos = Unrotate((t - l) * (1.0f / 5.5f), eb.Rotation(pact));
+            SendPlanetOp(GalaxyActionOp::ProbeHit, FloatBits(pos.X), FloatBits(pos.Y), FloatBits(pos.Z));
+            char buf[96];
+            std::snprintf(buf, sizeof buf, " (%.1f %.1f %.1f)", pos.X, pos.Y, pos.Z);
+            Log("GalaxyLE2: our probe hit " + s_scanPath + buf + ": sent to the host");
+        }
+    }
+    s_impactWas = impact;
+    std::vector<int32_t> now;
+    const bool read = FeatureAmounts(planet, now);
+    if (!read || now.size() != s_scanAmounts.size()) {
+        static size_t s_loggedCount = SIZE_MAX;
+        if (now.size() != s_loggedCount) { s_loggedCount = now.size(); Log("GalaxyLE2: " + s_scanPath + " now has " + std::to_string(now.size()) + " features" + (read ? "" : " (unreadable)")); }
+        s_scanAmounts = now;
+        return;
+    }
+    for (size_t i = 0; i < now.size(); ++i) {
+        if (now[i] >= 0 && s_scanAmounts[i] >= 0 && now[i] < s_scanAmounts[i]) {
+            SendPlanetOp(GalaxyActionOp::Deplete, static_cast<int32_t>(i), now[i], static_cast<int32_t>(now.size()));
+            Log("GalaxyLE2: feature " + std::to_string(i) + " of " + s_scanPath + " " + std::to_string(s_scanAmounts[i]) + " -> " + std::to_string(now[i]) + ": sent to the host");
+        }
+    }
+    s_scanAmounts = now;
+}
+
+// v0.19.177 (QA 001279: the host's planet, set up after the client's hits, stayed full): a client's lower amounts for a planet not
+// set up here wait, and are applied once our map sets it up (HostPendingTick)
+std::map<std::string, std::vector<int32_t>> s_pendingFeat;
+double s_pendingNextMs = 0;
+// v0.19.178 (QA 001286: the host's later scan of the probed planet showed it full and no marker though the hits were saved on the
+// object found by the pilot's path): the planet the host's own camera shows, once per planet: path, features, set up, saved hits
+UObject* s_hostScanLogged = nullptr;
+// v0.19.180 (QA 001292: the amounts arrived, but the host's map showed "saved hits 0" and no marker; SaveProbeImpact's store was
+// gone by the time the map set the planet up): a pilot's hits wait too, and once our map shows that planet (its game data and
+// planet actor there) each goes through SFXGameModeOrbital.ShowProbeImpactVFX, the game's own marker and save (SFXGame.txt #25168)
+std::map<std::string, std::vector<FVector>> s_pendingHits;
+void HostReplayHits() {
+    if (s_pendingHits.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.CurrentGameMode();
+    if (mode != 9 && mode != 10) return;
+    UObject* gm = PortGame::GameModeObject(9);
+    UObject* cam = (gm && eb.IsLiveObject(gm) && eb.IsA(gm, "SFXGameModeGalaxy")) ? Field<UObject*>(gm, GameModeGalaxy_GalaxyCam) : nullptr;
+    UObject* planet = (cam && eb.IsLiveObject(cam) && eb.IsA(cam, "BioCameraBehaviorGalaxy")) ? Field<UObject*>(cam, GalaxyCam_CurrentPlanet) : nullptr;
+    if (!planet || !eb.IsLiveObject(planet) || !eb.IsA(planet, "BioPlanet") || !(Field<uint32_t>(planet, BioPlanet_Flags1A8) & BioPlanet_bInitialized)) return;
+    auto it = s_pendingHits.find(eb.FullPath(planet, 12));
+    if (it == s_pendingHits.end()) return;
+    UObject* om = nullptr;
+    UObject* gd = ScannerGameData(om);
+    UObject* pact = gd ? Field<UObject*>(gd, OrbitalGame_Planet) : nullptr;
+    if (!om || !pact || !eb.IsLiveObject(pact)) return;   // not yet: the next tick
+    Parms::LoadProbeImpacts before{}, after{};
+    eb.Call(planet, "LoadProbeImpacts", "BioPlanet", &before);
+    int shown = 0;
+    for (const FVector& v : it->second) {
+        uint8_t parms[0x40] = {};   // USFXGameModeOrbital_execShowProbeImpactVFX_Parms: PlanetData 0x00, pos 0x08, Planet 0x14 (packed)
+        std::memcpy(parms + 0x00, &planet, sizeof(planet));
+        const float pos[3] = { v.X, v.Y, v.Z };
+        std::memcpy(parms + 0x08, pos, sizeof(pos));
+        std::memcpy(parms + 0x14, &pact, sizeof(pact));
+        if (eb.Call(om, "ShowProbeImpactVFX", "SFXGameModeOrbital", parms)) ++shown;
+    }
+    eb.Call(planet, "LoadProbeImpacts", "BioPlanet", &after);
+    Log("GalaxyLE2: the pilot's " + std::to_string(it->second.size()) + " probe hit(s) on " + eb.NameWithNumber(planet) + " shown on our map: " +
+        std::to_string(shown) + " (saved hits " + std::to_string(before.vImpacts.Count) + " -> " + std::to_string(after.vImpacts.Count) + ")");
+    s_pendingHits.erase(it);
+}
+void HostScanLog() {
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.CurrentGameMode();
+    if (mode != 9 && mode != 10) { s_hostScanLogged = nullptr; return; }
+    UObject* gm = PortGame::GameModeObject(9);
+    UObject* cam = (gm && eb.IsLiveObject(gm) && eb.IsA(gm, "SFXGameModeGalaxy")) ? Field<UObject*>(gm, GameModeGalaxy_GalaxyCam) : nullptr;
+    UObject* planet = (cam && eb.IsLiveObject(cam) && eb.IsA(cam, "BioCameraBehaviorGalaxy")) ? Field<UObject*>(cam, GalaxyCam_CurrentPlanet) : nullptr;
+    if (!planet || !eb.IsLiveObject(planet) || !eb.IsA(planet, "BioPlanet") || planet == s_hostScanLogged) return;
+    if (mode != 10 && !(Field<uint32_t>(planet, BioPlanet_Flags1A8) & BioPlanet_bInitialized)) return;   // log once it is set up, or in the scanner
+    s_hostScanLogged = planet;
+    std::vector<int32_t> amounts;
+    FeatureAmounts(planet, amounts);
+    Parms::LoadProbeImpacts hits{};
+    eb.Call(planet, "LoadProbeImpacts", "BioPlanet", &hits);
+    const std::string path = eb.FullPath(planet, 12);
+    Log("GalaxyLE2: our map shows " + path + " (" + std::to_string(amounts.size()) + " features, set up " +
+        ((Field<uint32_t>(planet, BioPlanet_Flags1A8) & BioPlanet_bInitialized) ? "yes" : "no") + ", saved hits " + std::to_string(hits.vImpacts.Count) +
+        (s_pendingFeat.count(path) ? ", a pilot's amounts waiting for it" : "") + ")");
+}
+void HostPendingTick(double now) {
+    HostScanLog();
+    HostReplayHits();   // v0.19.180
+    if (s_pendingFeat.empty() || now < s_pendingNextMs) return;   // (HostScanLog above runs every tick)
+    s_pendingNextMs = now + 1000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto it = s_pendingFeat.begin(); it != s_pendingFeat.end();) {
+        UObject* planet = eb.FindObjectByPath(it->first, "BioPlanet");
+        if (!planet || !eb.IsLiveObject(planet) || !(Field<uint32_t>(planet, BioPlanet_Flags1A8) & BioPlanet_bInitialized)) { ++it; continue; }
+        std::vector<int32_t> amounts;
+        const TArrayRaw& fa = Field<TArrayRaw>(planet, BioPlanet_Features);
+        if (!FeatureAmounts(planet, amounts) || amounts.size() != it->second.size()) {
+            Log("GalaxyLE2: the probed " + eb.NameWithNumber(planet) + " is set up here with " + std::to_string(amounts.size()) + " features, the pilot's had " +
+                std::to_string(it->second.size()) + "; not applied");
+            it = s_pendingFeat.erase(it);
+            continue;
+        }
+        int applied = 0;
+        for (size_t i = 0; i < amounts.size(); ++i) {
+            UObject* f = static_cast<UObject**>(fa.Data)[i];
+            if (it->second[i] < 0 || !f || !eb.IsLiveObject(f)) continue;
+            int32_t& amt = Field<int32_t>(f, PlanetFeature_ScaledAmount);
+            if (it->second[i] < amt) { amt = it->second[i]; ++applied; }
+        }
+        Log("GalaxyLE2: the probed " + eb.NameWithNumber(planet) + " is set up here: " + std::to_string(applied) + " feature(s) taken down as the pilot's");
+        it = s_pendingFeat.erase(it);
+    }
+}
+
+// host: a client pilot's probe hit or a feature it took down, on our copy of that planet
+void HostPlanet(uint8_t slot, const GalaxyActionPacket& p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string who = "Player " + std::to_string(slot + 1);
+    const std::string path = SafeString(p.path);
+    const char* what = p.op == GalaxyActionOp::ProbeHit ? "probe hit" : "feature change";
+    if (PortHelm::Get().Pilot() != slot) { Log("GalaxyLE2: " + who + "'s " + what + " at " + path + ": refused (no helm)"); return; }
+    UObject* planet = path.empty() ? nullptr : eb.FindObjectByPath(path, "BioPlanet");
+    if (!planet || !eb.IsLiveObject(planet)) { Log("GalaxyLE2: " + who + "'s " + what + ": no planet " + path + " here"); return; }
+    const bool setUp = (Field<uint32_t>(planet, BioPlanet_Flags1A8) & BioPlanet_bInitialized) != 0;
+    if (p.op == GalaxyActionOp::ProbeHit) {
+        const FVector v(BitsFloat(p.a), BitsFloat(p.b), BitsFloat(p.c));
+        if (!std::isfinite(v.X) || !std::isfinite(v.Y) || !std::isfinite(v.Z) || v.Size() > 1000.0f) { Log("GalaxyLE2: " + who + "'s probe hit: bad position; refused"); return; }
+        Parms::SphereToPlanePos s{};
+        s.vSphere = { v.X, v.Y, v.Z };
+        s.SphereRadius = 100.0f;
+        const bool conv = eb.Call(planet, "SphereToPlanePos", "BioPlanet", &s);
+        Parms::SaveProbeImpact si{};
+        si.vImpact = s.ReturnValue;
+        if (!setUp) { std::vector<FVector>& ph = s_pendingHits[path]; if (ph.size() < 64) ph.push_back(v); }   // v0.19.180: shown once set up
+        Parms::LoadProbeImpacts before{}, after{};
+        eb.Call(planet, "LoadProbeImpacts", "BioPlanet", &before);   // a few bytes per hit stay with the engine's allocator
+        const bool saved = conv && eb.Call(planet, "SaveProbeImpact", "BioPlanet", &si);
+        eb.Call(planet, "LoadProbeImpacts", "BioPlanet", &after);
+        char buf[128];
+        std::snprintf(buf, sizeof buf, " (%.1f %.1f %.1f -> plane %.3f %.3f)", v.X, v.Y, v.Z, s.ReturnValue.X, s.ReturnValue.Y);
+        Log("GalaxyLE2: " + who + "'s probe hit on " + eb.NameWithNumber(planet) + buf + ": " + (saved ? "saved here" : "NOT saved") +
+            " (its saved hits " + std::to_string(before.vImpacts.Count) + " -> " + std::to_string(after.vImpacts.Count) + ")" +
+            (setUp ? "" : " (not set up here yet: its features follow the saved hits when the map loads it)"));
+        return;
+    }
+    if (!setUp) {
+        if (p.c <= 0 || p.c > 1024 || p.a < 0 || p.a >= p.c || p.b < 0) return;
+        std::vector<int32_t>& pend = s_pendingFeat[path];
+        if (static_cast<int32_t>(pend.size()) != p.c) pend.assign(static_cast<size_t>(p.c), -1);
+        if (pend[p.a] < 0 || p.b < pend[p.a]) pend[p.a] = p.b;
+        Log("GalaxyLE2: " + who + "'s probe took feature " + std::to_string(p.a) + " of " + eb.NameWithNumber(planet) + " to " + std::to_string(p.b) +
+            ": not set up here yet; applied once it is");
+        return;
+    }
+    std::vector<int32_t> amounts;
+    if (!FeatureAmounts(planet, amounts) || static_cast<int32_t>(amounts.size()) != p.c || p.a < 0 || p.a >= p.c || p.b < 0) {
+        Log("GalaxyLE2: " + who + "'s feature change on " + eb.NameWithNumber(planet) + ": features don't match (" + std::to_string(amounts.size()) + " here, " + std::to_string(p.c) + " there)");
+        return;
+    }
+    UObject* f = static_cast<UObject**>(Field<TArrayRaw>(planet, BioPlanet_Features).Data)[p.a];
+    if (!f || !eb.IsLiveObject(f)) return;
+    int32_t& amt = Field<int32_t>(f, PlanetFeature_ScaledAmount);
+    const int32_t before = amt;
+    if (p.b < amt) amt = p.b;
+    Log("GalaxyLE2: " + who + "'s probe took feature " + std::to_string(p.a) + " of " + eb.NameWithNumber(planet) + " " + std::to_string(before) + " -> " + std::to_string(amt));
+}
+
+void AskHostToLand(const char* how) {
+    const double now = EngineBridge::NowMs();
+    if (now - s_lastAskMs < 3000.0) return;
+    s_lastAskMs = now;
+    GalaxyActionPacket p{};
+    p.op = GalaxyActionOp::Land;
+    p.requestId = ++s_requestId;
+    p.c = s_lastPlanetRef;
+    CopyToField(p.path, s_lastPlanet);
+    NetManager::Get().SendToHost(CH_WORLD, p, true);
+    const std::string where = s_lastPlanet.empty() ? std::string("this planet") : s_lastPlanet;
+    GameState::Get().SetStatus("Asked the host to land at " + where + "...");
+    Log("GalaxyLE2: our landing at " + where + " stopped here (" + how + "); asked the host");
+}
+
+void Status(const std::string& s) { GameState::Get().SetStatus(s); }
+
+// every planet's map name emptied / back (QA 001187: an empty MapName loads nothing on a Land)
+void BlockNames(bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!on) {
+        int back = 0;
+        for (const auto& e : s_names) {
+            if (!eb.IsLiveAt(e.planet, e.gobj)) continue;
+            FStringRaw& s = Field<FStringRaw>(e.planet, BioPlanet_MapName);
+            if (s.Data == e.data && s.Count == 0) { s.Count = e.count; ++back; }
+        }
+        if (!s_names.empty()) Log("GalaxyLE2: " + std::to_string(back) + " planet map name(s) back");
+        s_names.clear();
+        return;
+    }
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioPlanet");
+    int added = 0;
+    for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        FStringRaw& s = Field<FStringRaw>(o, BioPlanet_MapName);
+        if (s.Count <= 1 || !s.Data || s.Count > 128) continue;
+        bool known = false;
+        for (const auto& e : s_names) if (e.planet == o) { known = true; break; }
+        if (known) continue;
+        s_names.push_back({ o, i, s.Data, s.Count });
+        s.Count = 0;
+        ++added;
+    }
+    if (added) Log("GalaxyLE2: " + std::to_string(added) + " planet map name(s) emptied while we hold the helm (" + std::to_string(s_names.size()) + " in all)");
+}
+
+// the PlanetLanding events' outputs off / back (QA 001190: the event still fires, its chain doesn't run)
+void BlockEvents(bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!on) {
+        for (const auto& le : s_events) {
+            if (!eb.IsLiveAt(le.evt, le.gobj)) continue;
+            auto& outs = Field<TArrayRaw>(le.evt, SeqOp_OutputLinks);
+            uint8_t* d = static_cast<uint8_t*>(outs.Data);
+            for (int i = 0; d && i < outs.Count && i < static_cast<int>(le.flags.size()); ++i)
+                *reinterpret_cast<uint32_t*>(d + static_cast<size_t>(i) * SeqOutputLink_Stride + SeqOutputLink_Flags) = le.flags[i];
+        }
+        if (!s_events.empty()) Log("GalaxyLE2: " + std::to_string(s_events.size()) + " PlanetLanding event(s) back on");
+        s_events.clear();
+        return;
+    }
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioSeqEvt_GalaxyMap");
+    for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (EngineBridge::FStringToUtf8(Field<FStringRaw>(o, GalaxyMapEvt_sEvent)) != "PlanetLanding") continue;
+        bool known = false;
+        for (const auto& le : s_events) if (le.evt == o) { known = true; break; }
+        if (known) continue;
+        LandEvt le{ o, i, {}, Field<int32_t>(o, SeqEvent_TriggerCount) };
+        auto& outs = Field<TArrayRaw>(o, SeqOp_OutputLinks);
+        uint8_t* d = static_cast<uint8_t*>(outs.Data);
+        for (int k = 0; d && k < outs.Count && k < 8; ++k) {
+            uint32_t& f = *reinterpret_cast<uint32_t*>(d + static_cast<size_t>(k) * SeqOutputLink_Stride + SeqOutputLink_Flags);
+            le.flags.push_back(f);
+            f |= SeqOutputLink_bDisabled;
+        }
+        Log("GalaxyLE2: " + eb.FullPath(o, 12) + " (PlanetLanding) off while we hold the helm");
+        s_events.push_back(std::move(le));
+    }
+}
+
+const char* CodeText(GalaxyActionCode c) {
+    switch (c) {
+        case GalaxyActionCode::Ok: return "ok";
+        case GalaxyActionCode::Declined: return "declined";
+        case GalaxyActionCode::Busy: return "busy";
+        default: return "failed";
+    }
+}
+
+// v0.19.159: host: a client pilot's probe launch (probes -1), mineral find or depot purchase, applied to our own counts (the party's).
+// Only from the player at the helm, only the game's own kinds and sizes (a probe find was +24..+1290 in QA 001216).
+void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
+    const std::string who = "Player " + std::to_string(slot + 1);
+    GalaxyActionResultPacket r{};
+    r.op = p.op;
+    r.requestId = p.requestId;
+    r.result = GalaxyActionCode::Declined;
+    auto send = [&]() { NetManager::Get().SendToSlot(slot, CH_WORLD, r, true); };
+    const int res = p.a;
+    const bool buy = p.op == GalaxyActionOp::Buy;
+    const bool okKind = buy ? (res == 8 || res == 9) && p.b > 0 && p.b <= 1000 && p.c >= 0 && p.c <= 1000000
+                            : (res >= 4 && res <= 7 && p.b > 0 && p.b <= 100000) || (res == 8 && p.b < 0 && p.b >= -10);
+    if (PortHelm::Get().Pilot() != slot || !okKind) {
+        Log("GalaxyLE2: " + who + "'s " + (buy ? "purchase" : "resource change") + " (" + std::to_string(p.b) + " " + ResName(res) + "): refused (" +
+            (PortHelm::Get().Pilot() != slot ? "no helm" : "not a probe, find or purchase") + ")");
+        send();
+        return;
+    }
+    UObject* inv = Inventory();
+    int32_t have = 0, credits = 0;
+    if (!inv || !GetRes(inv, res, have) || !GetRes(inv, 0, credits)) { r.result = GalaxyActionCode::Failed; send(); Log("GalaxyLE2: " + who + "'s resource change: no inventory here"); return; }
+    if (buy && credits < p.c) {
+        Log("GalaxyLE2: " + who + "'s purchase of " + std::to_string(p.b) + " " + ResName(res) + " for " + std::to_string(p.c) + ": the party has " + std::to_string(credits) + " credits; declined");
+        r.a = have;
+        send();
+        return;
+    }
+    if (res == 8 && p.b < 0 && have + p.b < 0) { r.a = have; send(); Log("GalaxyLE2: " + who + "'s probe launch: the party has no probes; declined"); return; }
+    bool ok = AdjustRes(inv, res, p.b, false);
+    if (ok && buy && p.c > 0) ok = AdjustRes(inv, 0, -p.c, false);
+    GetRes(inv, res, r.a);
+    r.result = ok ? GalaxyActionCode::Ok : GalaxyActionCode::Failed;
+    send();
+    const std::string planet = SafeString(p.path);
+    Log("GalaxyLE2: " + who + "'s " + (buy ? "purchase: " : "") + std::to_string(p.b) + " " + ResName(res) + (buy ? " for " + std::to_string(p.c) + " credits" : " at " + planet) +
+        ": " + (ok ? "applied" : "FAILED") + "; the party has " + std::to_string(r.a));
+    if (ok && res >= 4 && res <= 7) Status(who + "'s probe found " + std::to_string(p.b) + " " + ResName(res) + (planet.empty() ? std::string() : " on " + planet) + ".");
+    else if (ok && buy) Status(who + " bought " + std::to_string(p.b) + " " + ResName(res) + " for " + std::to_string(p.c) + " credits.");
+}
+
+void HostAction(uint8_t slot, const GalaxyActionPacket& p) {
+    NetManager& net = NetManager::Get();
+    auto answer = [slot, &p](GalaxyActionCode code) {
+        GalaxyActionResultPacket r{};
+        r.op = p.op;
+        r.requestId = p.requestId;
+        r.result = code;
+        NetManager::Get().SendToSlot(slot, CH_WORLD, r, true);
+    };
+    if (p.op == GalaxyActionOp::Resource || p.op == GalaxyActionOp::Buy) { HostResource(slot, p); return; }   // v0.19.159
+    if (p.op == GalaxyActionOp::ProbeHit || p.op == GalaxyActionOp::Deplete) { HostPlanet(slot, p); return; }   // v0.19.176
+    if (p.op != GalaxyActionOp::Land) { answer(GalaxyActionCode::Failed); return; }
+    const std::string planet = SafeString(p.path);
+    if (PortHelm::Get().Pilot() != slot) {
+        Log("GalaxyLE2: Player " + std::to_string(slot + 1) + " asked to land at " + planet + " without the helm: refused");
+        answer(GalaxyActionCode::Declined);
+        return;
+    }
+    const uint8_t id = p.requestId;
+    const GalaxyActionOp op = p.op;
+    const bool asked = PortKismet::Get().AskHostPlayer(slot, "land at " + (planet.empty() ? std::string("a planet") : planet),
+        [slot, id, op, planet](bool accepted, const char* how) {
+            GalaxyActionResultPacket r{};
+            r.op = op;
+            r.requestId = id;
+            r.result = accepted ? GalaxyActionCode::Ok : GalaxyActionCode::Declined;
+            NetManager::Get().SendToSlot(slot, CH_WORLD, r, true);
+            Log("GalaxyLE2: Player " + std::to_string(slot + 1) + "'s landing at " + planet + ": " + (accepted ? "accepted" : "declined") + " (" + how + ")");
+            if (accepted) Status("Player " + std::to_string(slot + 1) + " wants to land at " + planet + ": open the galaxy map when they close theirs, and land there.");
+        });
+    if (!asked) { Log("GalaxyLE2: Player " + std::to_string(slot + 1) + "'s landing at " + planet + ": the host is busy"); answer(GalaxyActionCode::Busy); }
+    (void)net;
+}
+
+// v0.19.159: the host's answer to our resource change: its new count of that kind is the party's, so ours is set to it (and the
+// watch's last count, so the change isn't sent back). A Resource/Buy answer doesn't name the kind: the request's is remembered.
+void ClientResourceResult(const GalaxyActionResultPacket& r) {
+    int res = -1;
+    for (size_t i = 0; i < s_resAsks.size(); ++i)
+        if (s_resAsks[i].id == r.requestId) { res = s_resAsks[i].res; s_resAsks.erase(s_resAsks.begin() + static_cast<long>(i)); break; }
+    if (res < 0) return;
+    Log(std::string("GalaxyLE2: the host's answer to our ") + ResName(res) + " change: " + CodeText(r.result) + ", the party has " + std::to_string(r.a));
+    if (r.result == GalaxyActionCode::Failed) return;
+    UObject* inv = Inventory();
+    int32_t have = 0;
+    const int idx = ResIndex(res);
+    if (!inv || idx < 0 || !GetRes(inv, res, have)) return;
+    if (have != r.a && AdjustRes(inv, res, r.a - have, false))
+        Log("GalaxyLE2: our " + std::string(ResName(res)) + " set to the party's " + std::to_string(r.a) + " (was " + std::to_string(have) + ")");
+    if (s_resKnown) s_res[idx] = r.a;
+    if (r.result == GalaxyActionCode::Declined) Status(std::string("The host declined that ") + (r.op == GalaxyActionOp::Buy ? "purchase" : "change") + ": the party's " + ResName(res) + " stay " + std::to_string(r.a) + ".");
+}
+
+void ClientResult(const GalaxyActionResultPacket& r) {
+    if (r.op == GalaxyActionOp::Resource || r.op == GalaxyActionOp::Buy) { ClientResourceResult(r); return; }
+    if (r.op != GalaxyActionOp::Land) return;
+    const std::string where = s_lastPlanet.empty() ? std::string("that planet") : s_lastPlanet;
+    Log(std::string("GalaxyLE2: the host's answer to our landing: ") + CodeText(r.result));
+    switch (r.result) {
+        case GalaxyActionCode::Ok: Status("The host lands at " + where + ": close your galaxy map; you follow when the host lands."); break;
+        case GalaxyActionCode::Declined: Status("The host declined the landing at " + where + "."); break;
+        case GalaxyActionCode::Busy: Status("The host is busy; try the landing again in a moment."); break;
+        default: Status("The host couldn't take the landing request."); break;
+    }
+}
+
+void Register() {
+    if (s_registered) return;
+    s_registered = true;
+    NetManager& net = NetManager::Get();
+    net.RegisterHandler(PacketType::GalaxyAction, [](uint8_t slot, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsHost()) return;
+        GalaxyActionPacket p; memcpy(&p, d, sizeof(p));
+        HostAction(slot, p);
+    });
+    net.RegisterHandler(PacketType::GalaxyActionResult, [](uint8_t, const uint8_t* d, size_t) {
+        if (!NetManager::Get().IsClient()) return;
+        GalaxyActionResultPacket r; memcpy(&r, d, sizeof(r));
+        ClientResult(r);
+    });
+}
+} // namespace
+
+// v0.19.157: in orbit (camera state 4 = kGalaxyOrbiting), the map's confirm (BIOGUI_EVENT_BUTTON_A = 12, SDK LE2 Engine_classes.h; Return
+// lands in orbit, QA 001184) asks the host; every other event is logged (the first 30) so a run shows what Return and a click send
+void OnInput(uint8_t nEvent) {
+    if (s_inputLogs < 30) { ++s_inputLogs; Log("GalaxyLE2: galaxy map input " + std::to_string(nEvent) + (s_inOrbit ? " (in orbit)" : "")); }
+    if (nEvent == 12 && s_inOrbit) AskHostToLand("our confirm key in orbit");
+    // v0.19.158 (QA 001196: a click on Land, input 48 then 50, gets no answer): a left click in orbit shows the hint again
+    static double s_clickHintMs = -1e12;
+    if (nEvent == 48 && s_inOrbit && EngineBridge::NowMs() - s_clickHintMs > 5000.0) {
+        s_clickHintMs = EngineBridge::NowMs();
+        GameState::Get().SetStatus("To land here, press the map's confirm key (Return, or A on a pad): the host is asked. A click on Land does nothing.");
+    }
+}
+
+void Tick() {
+    Register();
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (net.IsHost()) HostPendingTick(EngineBridge::NowMs());   // v0.19.177
+    const bool pilot = net.IsClient() && PortHelm::Get().WeArePilot();
+    PortHooks::g_galaxyInputArmed.store(pilot);   // v0.19.157
+    if (!pilot) {
+        s_inOrbit = false;
+        s_resKnown = false;   // v0.19.159: a new helm starts from our counts then
+        s_resAsks.clear();
+        if (s_blocked) { BlockNames(false); BlockEvents(false); s_blocked = false; Log("GalaxyLE2: our landings are ours again (no helm)"); }
+        return;
+    }
+    const double now = EngineBridge::NowMs();
+    if (!s_blocked || now - s_rescanMs > 2000.0) {   // a level streamed in later may bring more planets or events
+        s_rescanMs = now;
+        BlockNames(true);
+        BlockEvents(true);
+        s_blocked = true;
+    }
+    // the planet we orbit or scan, for the request (the landing event's parameter is None)
+    if (const PortGame::GalaxySupport* gs = PortGame::GetGalaxySupport(); gs && gs->where) {
+        PortGame::GalaxyWhere w;
+        const bool on = gs->where(w);
+        if (on && (w.state == kGalaxyOrbiting || w.state == kGalaxyScanning) && !w.planet.empty()) s_lastPlanet = w.planet;
+        const bool orbit = on && w.state == kGalaxyOrbiting;
+        if (orbit && !s_inOrbit)   // v0.19.157: a Land click does nothing here (the map names are empty); the key asks the host
+            Status("Landing at " + (w.planet.empty() ? std::string("this planet") : w.planet) + " asks the host: press the map's confirm key (Return, or A on a pad).");
+        s_inOrbit = orbit;
+    }
+    {   // v0.19.159: our probes, finds and purchases while our map is open (galaxy 9 or the scanner 10)
+        const int mode = eb.CurrentGameMode();
+        if (mode == 9 || mode == 10) WatchResources(now);
+        if (mode == 10) WatchScanner();   // v0.19.176
+    }
+    for (auto& le : s_events) {
+        if (!eb.IsLiveAt(le.evt, le.gobj)) continue;
+        const int32_t c = Field<int32_t>(le.evt, SeqEvent_TriggerCount);
+        if (c == le.count) continue;
+        le.count = c;
+        AskHostToLand((eb.NameWithNumber(le.evt) + " fired, its chain off").c_str());
+    }
+}
+
+} // namespace GalaxyLE2
+} // namespace ME3Coop

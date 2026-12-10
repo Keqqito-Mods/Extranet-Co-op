@@ -1,0 +1,25 @@
+# Text and Markdown stay out of this repo (internal notes), except the files below.
+*.txt
+*.md
+!/README.md
+!/BUILDING.txt
+!/THIRD_PARTY_NOTICES.txt
+!/CMakeLists.txt
+!/tools/TextureCache/THIRD_PARTY_NOTICES.txt
+
+# Steamworks SDK: download it yourself (Valve's licence; see BUILDING.txt)
+/extern/steamworks_sdk/
+
+# Build output
+/build/
+/out/
+/ME*LE_Coop_Mod/
+/tools/*/bin/
+/tools/*/obj/
+*.asi
+*.dll
+*.exe
+*.o
+*.zip
+*.log
+*.dmp

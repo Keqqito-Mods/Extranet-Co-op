@@ -1,0 +1,63 @@
+Extranet Co-op: building from source
+====================================
+
+One code base builds three ASI plugins:
+
+  Command                                   Output                              Game
+  scripts\build_asi.ps1 -Game LE1           build\LE1\ExtranetCoop_ME1.asi      Mass Effect 1 LE
+  scripts\build_asi.ps1 -Game LE2           build\LE2\ExtranetCoop_ME2.asi      Mass Effect 2 LE
+  scripts\build_asi.ps1 -Game LE3           build\ExtranetCoop_ME3.asi          Mass Effect 3 LE
+
+Each game's version string is in src\Network\PacketDefs.hpp. Players can only join a host running the exact same
+version, so build the same commit for every player.
+
+What you need (Windows 10/11, 64-bit)
+-------------------------------------
+1. git, to clone with the submodules:
+     git clone --recurse-submodules https://github.com/Keqqito-Mods/Extranet-Co-op.git
+   (in an existing clone: git submodule update --init)
+2. w64devkit (MinGW-w64 GCC for Windows, x64): https://github.com/skeeto/w64devkit/releases
+   Unpack it anywhere, e.g. C:\w64devkit. The releases are built with GCC from w64devkit.
+3. PowerShell 5.1 or later (part of Windows).
+4. The Steamworks SDK, version 1.65 (free with a Steam partner account): https://partner.steamgames.com/downloads/list
+   It is NOT included (Valve's licence does not allow redistributing it). The mod needs its headers to compile and
+   ships Valve's redistributable steam_api64.dll next to the ASI.
+5. For the installer and the picture tool only: the .NET 10 SDK, https://dotnet.microsoft.com/download
+
+Build an ASI
+------------
+1. Put the Steamworks SDK into the clone, so that these exist:
+     extern\steamworks_sdk\sdk\public\steam\steam_api.h
+     extern\steamworks_sdk\sdk\redistributable_bin\win64\steam_api64.dll
+   (unzip the SDK and copy its "sdk" folder to extern\steamworks_sdk\sdk; git ignores that folder)
+2. Open PowerShell in the clone and run, for ME3:
+     powershell -ExecutionPolicy Bypass -File scripts\build_asi.ps1 -Game LE3 -Toolchain C:\w64devkit\bin
+   Instead of -Toolchain you can set the W64DEVKIT environment variable to w64devkit's bin folder, or put it on PATH.
+3. The ASI and steam_api64.dll land in the build folder above; the script also copies both into
+   ME<n>LE_Coop_Mod\ASI\. Adding -Test also builds and runs the protocol tests (protocoltests.exe: packet rules,
+   sanitizer, interpolation, a local ENet loopback; Windows may ask to let it through the firewall).
+   Building another game recompiles the shared code for it; never use -Clean with -Game LE3 (it empties build\).
+
+(CMakeLists.txt is a development aid for IDEs; the releases are built with scripts\build_asi.ps1 as above.)
+
+Install a self-built ASI
+------------------------
+You need an ASI loader for the Legendary Edition (for example the one ME3Tweaks Mod Manager installs). Copy the ASI and
+steam_api64.dll into Game\ME<n>\Binaries\Win64\ASI\ of your Mass Effect Legendary Edition install. The mod checks for
+the game build 2.0.0.48602 and stays off on any other.
+
+Build the installer and the picture tool
+----------------------------------------
+(the .NET 10 SDK restores the NuGet packages on first build)
+     dotnet build   tools\TextureCache\TextureCache.csproj -c WinRelease -o out\TextureCache
+     dotnet publish tools\Installer\Installer.csproj     -c WinRelease -o out\Installer
+The installer is a self-contained single file ("Install Extranet Co-op.exe") that carries the picture tool's code.
+The picture tool reads the player's own game packages at run time and loads the game's own Oodle DLL from the game
+folder; it never ships game files or pictures.
+
+Notes
+-----
+* src\Game\<game>\SdkLayout.hpp holds each game's engine offsets; src\Game\<game>\LevelDataBlob.cpp is generated
+  data (built into the ASI) and needs no extra step.
+* Comments in the source refer to the project's internal notes (docs\..., worklist and test names); those notes are
+  not part of this repo and are not needed to build.

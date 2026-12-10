@@ -1,0 +1,9 @@
+[submodule "extern/enet"]
+	path = extern/enet
+	url = https://github.com/lsalzman/enet.git
+[submodule "extern/imgui"]
+	path = extern/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "extern/minhook"]
+	path = extern/minhook
+	url = https://github.com/TsudaKageyu/minhook.git

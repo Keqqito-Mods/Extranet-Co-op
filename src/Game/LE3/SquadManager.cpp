@@ -1,0 +1,3135 @@
+#include "SquadManager.hpp"
+#include "LootSync.hpp"
+#include "Gamepad.hpp"
+#include "PadCombos.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstdio>
+
+#include <algorithm>
+#include <cstring>
+#include <sstream>
+
+#include "Core/Log.hpp"
+#include "Network/NetManager.hpp"
+#include "Util/Validation.hpp"
+#include "CombatSync.hpp"
+#include "GameState.hpp"
+#include "SyncActions.hpp"
+#include "SquadUpgrade.hpp"
+#include "SquadLoadout.hpp"
+#include "StoreSync.hpp"
+#include "MissionIntro.hpp"
+#include "KismetSync.hpp"
+#include "CutsceneWatch.hpp"
+#include "CoopHud.hpp"
+#include "GalaxyView.hpp"
+#include "WalkBodies.hpp"
+#include "WorldSync.hpp"
+#include "PuppetFx.hpp"
+#include "PowerPets.hpp"
+
+namespace ME3Coop {
+
+using namespace Sdk;
+
+// Actor tags for ME3 henchmen as stored in SFXSaveGame.HenchmanRecords and on the pawns.
+// Alternates are accepted defensively; use "Dump pawns to log" in the overlay to confirm
+// on a real mission and trim this table.
+static const SquadmateInfo kSquad[] = {
+    { SquadmateID::Garrus, "Garrus Vakarian", "Turian sniper / tech",   { "hench_garrus", nullptr, nullptr },          "bioh_garrus" },
+    { SquadmateID::Liara,  "Liara T'Soni",    "Asari adept",            { "hench_liara", nullptr, nullptr },           "bioh_liara" },
+    { SquadmateID::James,  "James Vega",      "Human soldier",          { "hench_marine", "hench_vega", "hench_james" }, "bioh_marine" },
+    { SquadmateID::EDI,    "EDI",             "AI infiltrator",         { "hench_edi", nullptr, nullptr },             "bioh_edi" },
+    { SquadmateID::Javik,  "Javik",           "Prothean vanguard",      { "hench_prothean", "hench_javik", nullptr },  "bioh_prothean" },
+    { SquadmateID::Ashley, "Ashley Williams", "Human soldier",          { "hench_ashley", nullptr, nullptr },          "bioh_ashley" },
+    { SquadmateID::Kaidan, "Kaidan Alenko",   "Human sentinel",         { "hench_kaidan", nullptr, nullptr },          "bioh_kaidan" },
+    { SquadmateID::Tali,   "Tali'Zorah",      "Quarian engineer",       { "hench_tali", nullptr, nullptr },            "bioh_tali" },
+    // v0.10.3 (user decision 2026-10-15, option 2): Anderson in the Earth prologue (Cowork: tag global_anderson,
+    // SFXPawn_Anderson : SFXPawn_Henchman; a second one tagged npc_anderson takes over in the 400 section).
+    // v0.13.0 (stage 9 §2, D2 data run): only global_anderson (the combat Anderson, ~3 min in the Cannibal fight)
+    // is a player body. npc_anderson (cutscenes) and proear_anderson (intro walk) are the story's: while they
+    // play, global_anderson is hidden, and a hidden claim is lent to the story (SquadStoryBorrow.cpp).
+    { SquadmateID::Anderson, "David Anderson", "Temporary squadmate (prologue)", { "global_anderson", "hench_anderson", nullptr }, "bioh_anderson", true },
+};
+
+const SquadmateInfo* GetSquadmateInfo(SquadmateID id) {
+    for (const auto& s : kSquad) if (s.id == id) return &s;
+    return nullptr;
+}
+
+static bool EqualsNoCase(const std::string& a, const char* b) {
+    if (!b) return false;
+    size_t n = strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) return false;
+    return true;
+}
+
+static std::string Lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static SquadmateID SquadmateFromTag(const std::string& tag) {
+    for (const auto& s : kSquad)
+        for (const char* t : s.tags) if (EqualsNoCase(tag, t)) return s.id;
+    return SquadmateID::None;
+}
+
+SquadmateID SquadmateFromActorTag(const std::string& tag) { return SquadmateFromTag(tag); }
+
+SquadManager& SquadManager::Get() {
+    static SquadManager instance;
+    return instance;
+}
+
+void SquadManager::Initialize() {
+    auto& net = NetManager::Get();
+    net.RegisterHandler(PacketType::PawnTransformSync, [this](uint8_t slot, const uint8_t* d, size_t) {
+        PawnTransformPacket p; memcpy(&p, d, sizeof(p)); HandleTransform(slot, p);
+    });
+    net.RegisterHandler(PacketType::StoryTakeBack, [this](uint8_t slot, const uint8_t*, size_t) { HandleTakeBack(slot); });   // v0.15.0
+    net.RegisterHandler(PacketType::HitFlash, [this](uint8_t, const uint8_t* d, size_t) {   // v0.18.10 (B6)
+        HitFlashPacket p; memcpy(&p, d, sizeof(p));
+        if (NetManager::Get().IsClient()) HandleHitFlash(p);
+    });
+    net.RegisterHandler(PacketType::SelectSquadmateRequest, [this](uint8_t slot, const uint8_t* d, size_t) {
+        SelectSquadmateRequestPacket p; memcpy(&p, d, sizeof(p)); HandleClaimRequest(slot, p);
+    });
+    net.RegisterHandler(PacketType::SelectSquadmateResponse, [this](uint8_t, const uint8_t* d, size_t) {
+        SelectSquadmateResponsePacket p; memcpy(&p, d, sizeof(p)); HandleClaimResponse(p);
+    });
+    net.RegisterHandler(PacketType::SquadRosterResponse, [this](uint8_t, const uint8_t* d, size_t) {
+        SquadRosterResponsePacket p; memcpy(&p, d, sizeof(p)); HandleRoster(p);
+    });
+    net.RegisterHandler(PacketType::SquadRosterQuery, [this](uint8_t, const uint8_t*, size_t) {
+        if (NetManager::Get().IsHost()) m_rosterDirty = true;
+    });
+    net.RegisterHandler(PacketType::PlayerVitalsSync, [this](uint8_t, const uint8_t* d, size_t) {
+        PlayerVitalsPacket p; memcpy(&p, d, sizeof(p)); ApplyVitals(p);
+    });
+    net.RegisterHandler(PacketType::ReviveRequest, [this](uint8_t slot, const uint8_t* d, size_t) {
+        ReviveRequestPacket p; memcpy(&p, d, sizeof(p)); HandleReviveRequest(slot, p);
+    });
+    // v0.4.4: the weapon a client's companion holds (stage 3 run 2: wrong weapon on the host).
+    net.RegisterHandler(PacketType::CompanionWeapon, [this](uint8_t slot, const uint8_t* d, size_t) {
+        CompanionWeaponPacket p; memcpy(&p, d, sizeof(p));
+        NetManager& n = NetManager::Get();
+        if (n.IsClient()) {   // v0.18.9 (WORKLIST_2026-10-22c N2): the host's Shepard's weapon, or another player's
+            const uint8_t whose = p.playerIndex;
+            if (whose >= kMaxPlayers || whose == n.MySlot()) return;
+            const std::string w = SafeString(p.weaponClass);
+            if (w == m_remoteWeapon[whose]) return;
+            m_remoteWeapon[whose] = w;
+            m_weaponAppliedMs[whose] = 0;
+            m_warnedWeapon[whose] = false;
+            Log("SquadManager: " + std::string(whose == 0 ? "the host's Shepard" : "Player " + std::to_string(whose + 1) + "'s squadmate") + " holds " + w);
+            return;
+        }
+        if (!n.IsHost() || slot == 0 || slot >= kMaxPlayers) return;
+        m_remoteWeapon[slot] = SafeString(p.weaponClass);
+        m_remoteWeaponFor[slot] = m_claims[slot];
+        m_weaponAppliedMs[slot] = 0;
+        m_warnedWeapon[slot] = false;
+        Log("SquadManager: Player " + std::to_string(slot + 1) + "'s companion holds " + m_remoteWeapon[slot]);
+        p.playerIndex = slot;                        // relayed to the other players
+        n.Broadcast(CH_COMBAT, p, true, slot);
+    });
+    // v0.13.0 (stage 9 §1): the host's story borrows / gives back a player's squadmate.
+    net.RegisterHandler(PacketType::StoryBorrow, [this](uint8_t, const uint8_t* d, size_t) {
+        StoryBorrowPacket p; memcpy(&p, d, sizeof(p)); HandleStoryBorrow(p);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------
+void SquadManager::OnSessionStarted() {
+    for (auto& b : m_remote) b.Reset();
+    for (double& t : m_remoteRecvMs) t = 0;
+    m_rosterDirty = true;
+}
+
+void SquadManager::OnSessionEnded() {
+    BleedFxStop("session ended");                // v0.18.8 (R1)
+    EndReviveSession();                          // SquadRevive.cpp: stand Shepard up, drop medi-gel
+    if (m_possessed) ReleasePossession("session ended");
+    for (APawn* p : std::vector<APawn*>(m_puppetsWithAIDisabled.begin(), m_puppetsWithAIDisabled.end())) SetPuppetAI(p, false);
+    m_puppetsWithAIDisabled.clear();
+    for (auto& w : m_remoteWeapon) w.clear();
+    m_sentWeapon.clear();
+    for (auto& c : m_claims) c = SquadmateID::None;
+    for (auto& b : m_remote) b.Reset();
+    for (double& t : m_remoteRecvMs) t = 0;
+    m_available.clear();
+    if (m_spectating) { EngineBridge::Get().SetInputLocked(false); m_spectating = false; }
+    SetHostShepardPuppet(nullptr);
+    m_hostInMission = false;
+    m_hostSpecialMode = 0;
+    m_squadLostNotice.clear();                   // v0.9.0
+    ResetLends(false);                           // v0.13.0
+    EndLendPuppet("session ended");             // v0.17.0
+    m_clientLent = false;
+    m_reserved.clear();                          // v0.18.4 (S2.6)
+    m_haveLentPos = m_snapOnReturn = false;
+    m_lastHostMode = -1;
+    m_possessionStatus.clear();
+    for (uint8_t s = 0; s < kMaxPlayers; ++s) {
+        m_haveVitals[s] = false;
+        m_slotOnline[s] = false;
+        m_playerNames[s].clear();
+    }
+    m_hostMedigel = -1;
+    m_bleedOutTenths = 0;
+}
+
+void SquadManager::OnPlayerJoined(uint8_t slot) {
+    if (slot < kMaxPlayers) { m_remote[slot].Reset(); m_remoteRecvMs[slot] = 0; m_haveVitals[slot] = false; }
+    m_rosterDirty = true;
+    // v0.18.4 (WORKLIST_2026-10-20d S2.6, Atlas dropped at 20:43:16 with Liara, another player claimed her 2 s later, and
+    // after the rejoin the overlay offered nothing sensible): the squadmate it had comes back with the same player.
+    NetManager& net = NetManager::Get();
+    if (!net.IsHost() || slot == 0 || slot >= kMaxPlayers) return;
+    const std::string name = net.SlotName(slot);
+    const double now = EngineBridge::NowMs();
+    for (size_t i = 0; i < m_reserved.size(); ++i) {
+        Reservation r = m_reserved[i];
+        if (r.name != name) continue;
+        m_reserved.erase(m_reserved.begin() + static_cast<long>(i));
+        bool taken = false;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) if (s != slot && m_claims[s] == r.squad) taken = true;
+        if (now > r.untilMs || taken || m_claims[slot] != SquadmateID::None) break;
+        m_claims[slot] = r.squad;
+        SelectSquadmateResponsePacket resp{};
+        resp.playerIndex = slot;
+        resp.assignedSquadmate = r.squad;
+        resp.success = 1;
+        net.SendToSlot(slot, CH_LOBBY, resp, true);
+        LendIfInUse(slot);
+        const SquadmateInfo* info = GetSquadmateInfo(r.squad);
+        Log("SquadManager: Player " + std::to_string(slot + 1) + " (" + name + ") rejoined: its " + (info ? info->name : "squadmate") + " is its again");
+        break;
+    }
+}
+
+void SquadManager::OnPlayerLeft(uint8_t slot) {
+    if (slot == 0 || slot >= kMaxPlayers) return;
+    if (NetManager::Get().IsHost() && m_claims[slot] != SquadmateID::None) {   // v0.18.4 (S2.6): kept a minute for a rejoin
+        Reservation r;
+        r.name = NetManager::Get().SlotName(slot);
+        r.squad = m_claims[slot];
+        r.untilMs = EngineBridge::NowMs() + 60000.0;
+        m_reserved.erase(std::remove_if(m_reserved.begin(), m_reserved.end(), [&](const Reservation& x) { return x.name == r.name; }), m_reserved.end());
+        m_reserved.push_back(r);
+        Log("SquadManager: keeping " + std::string(GetSquadmateInfo(r.squad) ? GetSquadmateInfo(r.squad)->name : "its squadmate") + " for " + r.name +
+            " for a minute (in case it rejoins)");
+    }
+    if (APawn* p = FindCompanion(m_claims[slot])) SetPuppetAI(p, false);   // hand the companion back to its AI
+    m_claims[slot] = SquadmateID::None;
+    m_lend[slot] = Lend{};                       // v0.13.0
+    m_remote[slot].Reset();
+    m_remoteRecvMs[slot] = 0;
+    m_haveVitals[slot] = false;
+    m_rosterDirty = true;
+}
+
+// v0.6.0 (roadmap stage 1 item 8). Game thread: everything the render thread needs for the name tags
+// and health rows. Head = pawn location (capsule centre) + kHeadOffset.
+bool SquadManager::RemoteSample(uint8_t slot, TransformSample& out) const {
+    if (slot >= kMaxPlayers || m_remote[slot].Empty()) return false;
+    return m_remote[slot].Sample(EngineBridge::NowMs(), out);
+}
+
+std::string SquadManager::PlayerName(uint8_t slot) const {
+    NetManager& net = NetManager::Get();
+    if (slot >= kMaxPlayers) return {};
+    std::string n = net.IsHost() ? net.SlotName(slot) : (slot == net.MySlot() ? net.LocalName() : m_playerNames[slot]);
+    return n.empty() ? "Player " + std::to_string(slot + 1) : n;
+}
+
+void SquadManager::FillHud(GameSnapshot& s) {
+    static constexpr float kHeadOffset = 95.0f;
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    s.hudPlayers.clear();
+    s.hostSpecialSection = net.IsClient() ? HostSpecialSection() : std::string();
+    s.grabbedBy = net.IsClient() ? SyncActions::Get().LocalGrabBanner() : std::string();
+    // v0.18.126 (galaxy design step 2): the host shows a client pilot's line too; the title names the pilot
+    s.hostGalaxy = GalaxyView::Get().ClientLine();
+    s.galaxyTitle = GalaxyView::Get().Title();
+    s.squadLost = net.IsClient() && m_claims[net.MySlot()] == SquadmateID::None ? m_squadLostNotice : std::string();
+    s.storyBorrow = StoryBorrowBanner();         // v0.13.0 (stage 9 §1)
+    s.storyHostInScene = net.IsClient() && (WorldSync::Get().HostInCinematic() || WorldSync::Get().RemoteDialogue().active);   // v0.15.0
+    s.storePurchase = net.IsClient() ? StoreSync::Get().Banner() : std::string();   // v0.14.0
+    s.introLine = MissionIntro::Get().IntroLine();   // v0.14.0 (F3)
+    s.introCover = MissionIntro::Get().CoverScreen();             // v0.18.2 (P8)
+    s.introStartWithout = MissionIntro::Get().CanStartWithout();
+    s.hubPrompt = KismetSync::Get().HostPromptLine();             // v0.18.2 (P6)
+    s.hubWaitLine = KismetSync::Get().ClientRequestLine();        // v0.18.15 (the user, 25 Oct)
+    s.hubWaiting = KismetSync::Get().ClientRequestOpen();         // v0.18.16
+    s.hubPromptWhat = KismetSync::Get().HostPromptWhat(s.hubPromptFrac, s.hubPromptAccept, s.hubPromptDecline);
+    s.sceneLoadLine = CutsceneWatch::Get().SceneLoadLine();       // v0.18.15 (L6.2)
+    s.hubSceneLine = CutsceneWatch::Get().HubSceneBanner();
+    WorldSync::Get().FillVote(s);                // v0.10.0
+    s.downedPlayers.clear();                     // v0.9.0 (5.1)
+    for (uint8_t d = 1; d < kMaxPlayers; ++d)
+        if (d != net.MySlot() && m_haveVitals[d] && m_allVitals[d].downed) s.downedPlayers += (s.downedPlayers.empty() ? "" : ", ") + PlayerName(d);
+    if (net.IsClient()) SquadUpgrade::Get().Fill(s.mySquadPowers, s.myTalentPoints, s.squadUpgradeStatus);
+    else { s.mySquadPowers.clear(); s.myTalentPoints = -1; }
+    if (net.IsClient()) SquadLoadout::Get().Fill(s.loadoutGroups, s.loadoutSquad, s.loadoutStatus);   // v0.13.0
+    else { s.loadoutGroups.clear(); s.loadoutSquad.clear(); s.loadoutStatus.clear(); }
+    // v0.18.17 (WORKLIST_2026-10-25b M6): a client knows the other players from the host's roster, not from its connections
+    if (net.IsClient())
+        for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) s.slotConnected[slot] = slot == 0 || slot == net.MySlot() || m_slotOnline[slot];
+    s.camValid = false;
+    if (!net.IsActive() || !eb.InGame()) return;
+    const uint8_t me = net.MySlot();
+    for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {
+        const bool present = net.IsHost() ? net.IsSlotReady(slot) : (slot == me || m_slotOnline[slot]);
+        if (!present) continue;
+        HudPlayer h;
+        h.slot = slot;
+        h.me = slot == me;
+        h.name = PlayerName(slot);
+        const SquadmateInfo* info = slot == 0 ? nullptr : GetSquadmateInfo(m_claims[slot]);
+        h.squad = slot == 0 ? "Shepard" : (info ? info->name : "no squadmate");
+        // v0.7.1 (Cowork): on the Normandy everyone walks their own Shepard; others look like their body.
+        if (WalkBodies::Get().Active()) {
+            // v0.18.1 (P5.3): a client walking as its squadmate is that squadmate in its own list too
+            const bool selfAsSquad = h.me && NetManager::Get().IsClient() && GameState::Get().Settings().walkAsSquadmate.load();
+            h.squad = (slot == 0 || (h.me && !selfAsSquad) || !info) ? "Shepard" : info->name;
+        }
+        if (m_haveVitals[slot]) {
+            const PlayerVitalsEntry& v = m_allVitals[slot];
+            h.hasVitals = true;
+            h.health = v.health; h.healthMax = v.healthMax;
+            h.shields = v.shields; h.shieldsMax = v.shieldsMax;
+            h.downed = v.downed != 0;
+        }
+        if (!h.me) {
+            AActor* pawn = nullptr;
+            if (WalkBodies::Get().Active()) pawn = WalkBodies::Get().VisibleBodyFor(slot);   // v0.7.0 Normandy bodies
+            else if (slot == 0 || m_claims[slot] != SquadmateID::None) pawn = PawnForSlot(slot);
+            if (pawn && !eb.IsPendingKill(pawn)) {
+                const FVector l = eb.Location(pawn);
+                h.hasHead = true;
+                h.headX = l.X; h.headY = l.Y; h.headZ = l.Z + kHeadOffset;
+            }
+        }
+        s.hudPlayers.push_back(h);
+    }
+    FVector loc; FRotator rot; float fov = 70.0f;
+    if (eb.GetCameraPOV(loc, rot, fov)) {
+        s.camValid = true;
+        s.camX = loc.X; s.camY = loc.Y; s.camZ = loc.Z;
+        s.camPitch = rot.Pitch; s.camYaw = rot.Yaw; s.camRoll = rot.Roll;
+        s.camFov = (fov > 10.0f && fov < 170.0f) ? fov : 70.0f;
+    }
+}
+
+void SquadManager::ResetWorldPointers() {
+    m_lentPuppet = nullptr;                      // v0.17.0: the old world's pawns are gone
+    m_noFirePawn = nullptr;
+    m_traversalLogs = 0;                         // v0.17.0
+    m_lastAction = -1;
+    m_wasFalling = false;                        // v0.18.114 (S6)
+    m_dropLogs = 0;
+    m_heavyGiven.clear();                        // v0.18.116: the old world's pawns (a new one could sit at the same address)
+    m_heavyPrev.clear();
+    // A new world: every pawn pointer from the old one is garbage. Nothing to restore.
+    m_possessed = nullptr;
+    m_originalShepard = nullptr;
+    m_companionAI = nullptr;
+    m_puppetsWithAIDisabled.clear();
+    m_identCache.clear();
+    m_pawns.clear();
+    m_spectating = false;
+    m_hostShepardPuppet = nullptr;
+    m_nextPossessAttemptMs = 0;
+    for (auto& b : m_remote) b.Reset();
+    for (double& t : m_remoteRecvMs) t = 0;
+    for (bool& w : m_warnedFar) w = false;
+    for (bool& w : m_warnedWeapon) w = false;
+    for (double& t : m_weaponAppliedMs) t = 0;
+    m_sentWeaponPawn = nullptr;                  // resend our weapon in the new world
+    ResetReviveWorldPointers();                  // SquadRevive.cpp
+}
+
+// ---------------------------------------------------------------------------
+// Identification
+// ---------------------------------------------------------------------------
+void SquadManager::RefreshPawnCache() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_epoch) {
+        m_epoch = eb.WorldEpoch();
+        ResetWorldPointers();
+    }
+    m_pawns = eb.CollectPawns();
+    std::unordered_map<APawn*, SquadmateID> kept;
+    for (APawn* p : m_pawns) {
+        auto it = m_identCache.find(p);
+        if (it != m_identCache.end()) kept.emplace(p, it->second);
+    }
+    m_identCache.swap(kept);   // a pawn that left PawnList can never be confused with a new one at its address
+    ForgetVanishedPawns();     // v0.17.0: before Pump() hands packets to handlers that use these pointers
+}
+
+void SquadManager::ForgetVanishedPawns() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_possessed && !IsLivePawn(m_possessed)) {
+        Log("SquadManager: the squadmate we controlled left the world (its level unloaded or it was destroyed); "
+            "control goes back to our Shepard until it is here again");
+        m_possessed = nullptr;
+        m_companionAI = nullptr;                 // went with it, or belongs to it
+        if (m_originalShepard && IsLivePawn(m_originalShepard) && !eb.IsPendingKill(m_originalShepard)) {
+            eb.PossessWithPlayerController(m_originalShepard);
+            eb.SetViewTarget(m_originalShepard);
+        }
+        m_originalShepard = nullptr;
+        m_possessionStatus = "Your squadmate left the area here; you get it back when it is here again.";
+        GameState::Get().SetStatus(m_possessionStatus);
+        m_nextPossessAttemptMs = EngineBridge::NowMs() + 2000.0;
+    }
+    // Pointers that are only remembered (restored later): drop them if their pawn is gone.
+    for (APawn** pp : { &m_originalShepard, &m_lentPuppet, &m_noFirePawn, &m_hostShepardPuppet, &m_ragdollPuppet, &m_hurtShepardCopy,
+                        &m_sentWeaponPawn, &m_min1Pawn, &m_killedPawn, &m_ragdollShepard, &m_squadWatchPick }) {
+        if (*pp && !IsLivePawn(*pp)) *pp = nullptr;
+    }
+    if (m_unityPawn && !IsLivePawn(m_unityPawn)) { m_unityPawn = nullptr; m_unityPower = nullptr; }
+}
+
+SquadmateID SquadManager::IdentifySquadmate(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn) return SquadmateID::None;
+    auto cached = m_identCache.find(pawn);
+    if (cached != m_identCache.end()) return cached->second;
+    SquadmateID id = IdentifyUncached(pawn);
+    if (pawn != eb.PlayerPawn()) m_identCache.emplace(pawn, id);   // the player's pawn changes role on possession
+    return id;
+}
+
+SquadmateID SquadManager::IdentifyUncached(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (pawn == eb.PlayerPawn() && !m_possessed) return SquadmateID::None;   // that's Shepard
+    UClass* hench = eb.FindClass("SFXPawn_Henchman");
+    if (hench ? !eb.IsA(pawn, hench) : !eb.IsA(pawn, "SFXPawn_PlayerParty")) return SquadmateID::None;
+
+    SquadmateID byTag = SquadmateFromTag(eb.FNameToString(eb.TagOf(pawn)));
+    if (byTag != SquadmateID::None) return byTag;
+
+    // Fallback: the archetype's outermost package, e.g. "BioH_Garrus_00.hench_garrus".
+    UObject* arch = Field<UObject*>(pawn, Object_ObjectArchetype);
+    if (arch) {
+        std::string path = Lower(eb.FullPath(arch, 6));
+        for (const auto& s : kSquad)
+            if (path.rfind(s.package, 0) == 0) return s.id;
+    }
+    return SquadmateID::None;
+}
+
+bool SquadManager::IsPartyPawn(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* party = eb.FindClass("SFXPawn_PlayerParty");
+    return party ? eb.IsA(pawn, party) : (pawn == eb.PlayerPawn() || IdentifySquadmate(pawn) != SquadmateID::None);
+}
+
+bool SquadManager::IsClaimed(SquadmateID id) const {
+    if (id == SquadmateID::None) return false;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) if (m_claims[s] == id) return true;
+    return false;
+}
+
+APawn* SquadManager::FindCompanion(SquadmateID id) {
+    if (id == SquadmateID::None) return nullptr;
+    // v0.10.3: more than one pawn can match (the prologue has global_anderson and a parked npc_anderson
+    // that takes over later): take the one nearest the local player's pawn, so a parked copy isn't used.
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_originalShepard ? m_originalShepard : eb.PlayerPawn();
+    const FVector at = me ? eb.Location(me) : FVector();
+    APawn* best = nullptr;
+    float bestD = 0;
+    for (APawn* p : m_pawns) {
+        if (p == m_originalShepard) continue;
+        if (IdentifySquadmate(p) != id) continue;
+        if (p == m_possessed) return p;                  // never switch away from the pawn we control
+        const float d = me ? (eb.Location(p) - at).Size() : 0.0f;
+        if (!best || d < bestD) { best = p; bestD = d; }
+    }
+    return best;
+}
+
+void SquadManager::OnPawnSwap(const std::string& op) {
+    m_nextPossessAttemptMs = EngineBridge::NowMs() + 6000.0;
+    m_pawnSectionMs = 0;                              // asked again after the swap
+    if (!m_possessed) { Log("SquadManager: " + op + " swaps the squad's pawns"); return; }
+    Log("SquadManager: " + op + " swaps the squad's pawns; handing our squadmate back first (taken again in 6 s)");
+    ReleasePossession("the game swaps the squad's pawns");
+}
+
+bool SquadManager::PawnSection() {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (m_pawnSectionEpoch == eb.WorldEpoch() && now - m_pawnSectionMs < 500.0) return m_pawnSection;
+    m_pawnSectionEpoch = eb.WorldEpoch();
+    m_pawnSectionMs = now;
+    bool on = eb.InMission();
+    if (!on && eb.InGame() && eb.WorldSettled() && !WalkBodies::IsBodyMap(eb.MapName()) && Lower(eb.MapName()) != "entrymenu")
+        for (int i = 1; i <= kSquadmateCount && !on; ++i) on = FindCompanion(static_cast<SquadmateID>(i)) != nullptr;
+    if (on != m_pawnSection && !eb.InMission())
+        Log(std::string("SquadManager: ") + (on ? "squadmates are pawns on " + eb.MapName() + " (a non-combat section): co-op players control theirs here"
+                                                : "no squadmate pawns here now"));
+    m_pawnSection = on;
+    return on;
+}
+
+APawn* SquadManager::PawnForSlot(uint8_t slot) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (slot == 0) {
+        if (NetManager::Get().IsHost() || !NetManager::Get().IsActive()) return eb.PlayerPawn();
+        return m_possessed ? m_originalShepard : eb.PlayerPawn();   // client: puppet of the host's Shepard
+    }
+    if (slot == NetManager::Get().MySlot() && NetManager::Get().IsClient()) return m_possessed;
+    return FindCompanion(m_claims[slot]);
+}
+
+void SquadManager::RefreshAvailable() {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<SquadmateID> out;
+    const bool pawns = PawnSection();             // v0.18.15 (L6.4): a non-combat section's squadmate pawns too
+    if (pawns) {
+        for (APawn* p : m_pawns) {
+            SquadmateID id = IdentifySquadmate(p);
+            // v0.13.0 (stage 9 §2): a temporary squadmate (Anderson) is offered only while it is visible.
+            const SquadmateInfo* info = GetSquadmateInfo(id);
+            if (info && info->temporary && (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden)) continue;
+            if (id != SquadmateID::None && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+        }
+    } else if (UObject* save = eb.CurrentSaveGame()) {
+        auto& recs = Field<TArray<uint8_t>>(save, SaveGame_HenchmanRecords);
+        if (recs.Data && recs.Count > 0 && recs.Count <= 16) {
+            for (int i = 0; i < recs.Count; ++i) {
+                FNameRaw tag = Field<FNameRaw>(recs.Data + i * HenchmanRecord_Stride, HenchmanRecord_Tag);
+                SquadmateID id = SquadmateFromTag(eb.FNameToString(tag));
+                const SquadmateInfo* info = GetSquadmateInfo(id);
+                if (info && info->temporary) continue;   // v0.10.3: Anderson's record outlives the prologue
+                if (id != SquadmateID::None && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    if (out != m_available) { m_available = out; m_rosterDirty = true; }
+    if (pawns != m_hostInMission) { m_hostInMission = pawns; m_rosterDirty = true; }
+}
+
+// ---------------------------------------------------------------------------
+// AI control for puppets
+// ---------------------------------------------------------------------------
+bool SquadManager::BlockHostOrder(APawn* ordered, const char* orderEvent) {
+    if (!ordered || !NetManager::Get().IsHost()) return false;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s)) continue;
+        if (FindCompanion(m_claims[s]) != ordered) continue;
+        const SquadmateInfo* info = GetSquadmateInfo(m_claims[s]);
+        Log("SquadManager: blocked a host order for Player " + std::to_string(s + 1) + "'s " +
+            (info ? info->name : "squadmate") + " (" + (orderEvent ? orderEvent : "?") + ")");
+        return true;
+    }
+    return false;
+}
+
+void SquadManager::SetPuppetAI(APawn* pawn, bool puppet) {
+    if (!pawn) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (puppet) {
+        if (m_puppetsWithAIDisabled.insert(pawn).second) {
+            bool ok = eb.SetAIEnabled(pawn, false);
+            LogDebug("SquadManager: AI " + std::string(ok ? "disabled" : "not disableable") + " on " + eb.NameWithNumber(pawn));
+        }
+    } else if (m_puppetsWithAIDisabled.erase(pawn)) {
+        eb.SetAIEnabled(pawn, true);
+    }
+}
+
+// The client's own Shepard mirrors the host's Shepard by teleporting along the host's path.
+// With actor collision on, every teleport touches the client's trigger volumes and runs Kismet
+// the host never ran (stage 2: the client got the squad-selection/mission-launch flow on the
+// Normandy). The host owns triggers, streaming and doors, so the puppet must not touch any.
+void SquadManager::SetHostShepardPuppet(APawn* pawn) {
+    if (pawn == m_hostShepardPuppet) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* old = m_hostShepardPuppet;
+    m_hostShepardPuppet = nullptr;
+    if (old && std::find(m_pawns.begin(), m_pawns.end(), old) != m_pawns.end() && !eb.IsPendingKill(old)) {
+        Parms::SetCollision sc{ m_puppetHadCollide ? 1u : 0u, m_puppetHadBlock ? 1u : 0u, 0u };
+        eb.Call(old, "SetCollision", "Actor", &sc);
+        Log("SquadManager: restored collision on " + eb.NameWithNumber(old));
+    }
+    if (!pawn) return;
+    m_puppetHadCollide = (Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideActors) != 0;
+    m_puppetHadBlock = (Field<uint32_t>(pawn, Actor_Flags264) & Actor_bBlockActors) != 0;
+    Parms::SetCollision sc{ 0u, 0u, 0u };
+    const bool ok = eb.Call(pawn, "SetCollision", "Actor", &sc);
+    m_hostShepardPuppet = pawn;
+    Log("SquadManager: " + eb.NameWithNumber(pawn) + " mirrors the host's Shepard; actor collision " +
+        (ok ? "off (no local trigger touches)" : "could NOT be turned off"));
+}
+
+// ---------------------------------------------------------------------------
+// Tick
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// v0.18.6 (WORKLIST_2026-10-21 T3): animation state after scenes
+// ---------------------------------------------------------------------------
+static UObject* GesturesModuleOf(EngineBridge& eb, APawn* pawn) {
+    auto& mods = Field<TArray<UObject*>>(pawn, Actor_Modules);
+    for (int i = 0; mods.Data && i < std::min(mods.Count, 32); ++i)
+        if (mods.Data[i] && eb.IsLiveObject(mods.Data[i]) && eb.IsA(mods.Data[i], "SFXModule_Gestures")) return mods.Data[i];
+    return nullptr;
+}
+
+std::string SquadManager::AnimState(APawn* pawn, bool* inMatinee) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (inMatinee) *inMatinee = false;
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn)) return "gone";
+    std::string out;
+    UObject* mesh = Field<UObject*>(pawn, Pawn_Mesh);
+    if (mesh && eb.IsLiveObject(mesh)) {
+        UObject* tree = Field<UObject*>(mesh, SkelComp_AnimTreeTemplate);
+        auto& sets = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+        std::string names;
+        for (int i = 0; sets.Data && i < std::min(sets.Count, 4); ++i) names += (names.empty() ? "" : ", ") + (sets.Data[i] ? eb.NameWithNumber(sets.Data[i]) : std::string("None"));
+        out = "tree " + (tree ? eb.NameWithNumber(tree) : std::string("None")) + ", " + std::to_string(sets.Data ? sets.Count : 0) + " anim sets" +
+              (names.empty() ? "" : " (" + names + (sets.Count > 4 ? ", ..." : "") + ")");
+    } else {
+        out = "no mesh";
+    }
+    if (UObject* g = GesturesModuleOf(eb, pawn)) {
+        const bool m = (Field<uint32_t>(g, GesturesModule_Flags174) & GesturesModule_bInMatinee) != 0;
+        if (inMatinee) *inMatinee = m;
+        out += std::string(", matinee anim control ") + (m ? "ON" : "off") + " (" + std::to_string(Field<TArray<UObject*>>(g, GesturesModule_BackupAnimSets).Count) + " sets kept)";
+    } else {
+        out += ", no gestures module";
+    }
+    UObject* holder = CutsceneWatch::Get().PlayingHolding(pawn);
+    char tail[96];
+    snprintf(tail, sizeof(tail), ", custom action %d, physics %u", eb.IsA(pawn, "BioPawn") ? Field<int32_t>(pawn, BioPawn_CurrentCustomAction) : -1,
+             static_cast<unsigned>(Field<uint8_t>(pawn, Actor_Physics)));
+    // v0.18.28 (A2): a loop says so (it is never a lend; it lets go of a player's squadmate)
+    const bool loops = holder && (Field<uint32_t>(holder, Interp_Flags) & Interp_bLooping) != 0;
+    out += tail + std::string(", ") + (holder ? "played by " + eb.FullPath(holder, 6) + (loops ? " (looping)" : "") : std::string("no matinee plays on it"));
+    return out;
+}
+
+bool SquadManager::ResetMatineeAnims(APawn* pawn, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    Parms::FinishAnimControl f{ nullptr };
+    const bool called = eb.IsA(pawn, "BioPawn") && eb.Call(pawn, "FinishAnimControl", "BioPawn", &f);
+    bool still = false;
+    AnimState(pawn, &still);
+    how = !called ? "FinishAnimControl not called" : still ? "FinishAnimControl called, control still ON" : "FinishAnimControl: its own anim sets are back";
+    return called && !still;
+}
+
+// v0.18.15 (WORKLIST_2026-10-25 L4.1, T-poses on other screens: the other player's Liara kept "matinee anim control ON (2 sets
+// kept)" through four release/claim rounds, James "... no matinee plays on it"): every 0.5 s, any squadmate or Shepard pawn
+// under a matinee's anim control with no matinee playing on it for 1.5 s gets its own anim sets back (FinishAnimControl),
+// on every screen and whoever drives it. AnimCheckTick only looked at fixed moments after a claim or a scene.
+void SquadManager::MatineeLeftoverTick(double now) {
+    if (now < m_leftoverNextMs) return;
+    m_leftoverNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    std::unordered_map<APawn*, double> keep;
+    for (APawn* p : m_pawns) {
+        if (!p || eb.IsPendingKill(p) || !(eb.IsA(p, "SFXPawn_Henchman") || eb.IsA(p, "SFXPawn_Player"))) continue;
+        UObject* g = GesturesModuleOf(eb, p);
+        if (!g || !(Field<uint32_t>(g, GesturesModule_Flags174) & GesturesModule_bInMatinee)) continue;
+        if (CutsceneWatch::Get().PlayingHolding(p)) continue;
+        auto it = m_leftoverSince.find(p);
+        const double since = it != m_leftoverSince.end() ? it->second : now;
+        if (now - since < 1500.0) { keep.emplace(p, since); continue; }
+        std::string how;
+        ResetMatineeAnims(p, how);
+        if (m_leftoverLogs++ < 40)
+            Log("SquadManager: " + eb.NameWithNumber(p) + " was under a matinee's anim control with no matinee playing on it for 1.5 s: " + how);
+        keep.emplace(p, now + 3500.0);   // not again for 5 s if the reset didn't take
+    }
+    m_leftoverSince.swap(keep);
+}
+
+// v0.18.28 (WORKLIST_2026-10-27 A2, 000394: Liara claimed in the cover tutorial stayed on the tutorial's Liara_Right_Route loop:
+// "Controlling Liara T'Soni." but speed 0 after a 25 s walk, while the lend check skipped the loop as "not playing this pawn"):
+// a looping matinee with no cinematic camera is never a lend, so on every screen it lets go of a squadmate its player
+// controls (ours on a client, the host's puppets of its players); its anim control ends and the player walks it.
+void SquadManager::LoopHoldTick(double now) {
+    if (now < m_loopNextMs) return;
+    m_loopNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    std::vector<std::pair<APawn*, uint8_t>> played;
+    if (net.IsClient()) {
+        if (m_possessed) played.emplace_back(m_possessed, net.MySlot());
+    } else {
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            if (m_claims[s] == SquadmateID::None || !net.IsSlotReady(s) || m_lend[s].active) continue;
+            APawn* p = FindCompanion(m_claims[s]);
+            if (p && m_puppetsWithAIDisabled.count(p)) played.emplace_back(p, s);
+        }
+    }
+    for (const auto& pp : played) {
+        if (!eb.IsLiveObject(pp.first) || eb.IsPendingKill(pp.first)) continue;
+        std::string names;
+        const int n = CutsceneWatch::Get().ReleaseFromLoops(pp.first, &names);
+        if (n && m_loopLogs++ < 30)
+            Log("SquadManager: " + eb.NameWithNumber(pp.first) + " (Player " + std::to_string(pp.second + 1) + "'s) was on " +
+                std::to_string(n) + " looping matinee(s) (" + names + "); they let go of it (not a lend: a loop never is), its player walks it");
+    }
+}
+
+// v0.18.34 (WORKLIST_2026-10-31 H3, 30 Oct: Player 2's Liara T-posed with no weapon after the Liara intro and after the
+// turret room, "matinee anim control off" with 5 and 2 anim sets, 12 after a reload). BioPawn.BeginAnimControl copies the
+// mesh's AnimSets into SFXModule_Gestures.m_aBackupAnimSets and FinishAnimControl copies them back (SFXGame.txt #11497 and
+// FinishAnimControl); a second BeginAnimControl before the first scene ends backs up the scene's sets, so the end of the
+// scene leaves only those. The weapon's own sets come from SFXPawn_PlayerParty.SetupWeaponAnimations when a weapon is drawn.
+// Every second each squadmate that is a normal combat body (a weapon in hand, no matinee control, no matinee playing on
+// it) has its sets kept; a squadmate missing at least half of them (3 or more) out of any scene gets them back by
+// BioPawn.AddAnimSet, and after a scene a squadmate with no weapon draws its best one (SFXInventoryManager.SwitchToBestWeapon).
+void SquadManager::AnimSnapshotTick(double now) {
+    if (now < m_animSnapNextMs) return;
+    m_animSnapNextMs = now + 1000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    const uint64_t epoch = eb.WorldEpoch();
+    for (auto it = m_animSnapshots.begin(); it != m_animSnapshots.end();)
+        it = (it->second.epoch != epoch || !IsLivePawn(it->first)) ? m_animSnapshots.erase(it) : std::next(it);
+    for (APawn* p : m_pawns) {
+        if (!p || eb.IsPendingKill(p) || !eb.IsA(p, "SFXPawn_Henchman") || eb.IsDownOrDead(p)) continue;
+        bool inMatinee = false;
+        AnimState(p, &inMatinee);
+        if (inMatinee || CutsceneWatch::Get().PlayingHolding(p)) continue;
+        UObject* mesh = Field<UObject*>(p, Pawn_Mesh);
+        if (!mesh || !eb.IsLiveObject(mesh)) continue;
+        auto& sets = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+        if (!sets.Data || sets.Count <= 0) continue;
+        if (Field<UObject*>(p, Pawn_Weapon)) {                         // a normal combat body: keep its sets
+            AnimSnapshot& s = m_animSnapshots[p];
+            s.epoch = epoch;
+            s.sets.assign(sets.Data, sets.Data + std::min(sets.Count, 48));
+            continue;
+        }
+        if (eb.CurrentGameMode() > 0 || m_hostSpecialMode != 0) continue;   // a screen, a turret...: not now
+        std::string how;
+        // v0.21.2 (WORKLIST_2026-11-10 S8, 9 Nov 20:48 "Liara missing animations for just a few seconds after activating lift": P2's
+        // Liara got her 4 base sets back at 20:46:57 out of the lift scene, but her weapon, and with it the weapon's anim sets, only at
+        // the 1 s check after control came back, ~6 s later): the squadmate we play or that is lent to us draws its weapon in the same
+        // step, in a mission
+        const bool ours = p == m_possessed || p == m_lentPuppet;
+        if (RepairCombatBody(p, ours && eb.InMission(), how) && m_animRepairLogs++ < 40)
+            Log("SquadManager: " + eb.NameWithNumber(p) + " had lost its combat anim sets out of any scene: " + how);
+    }
+}
+
+// v0.18.53 (3 Nov session D6: a co-op player's Kaidan cast Sentry Turret 7 times in 39 s, each new turret replacing the last
+// on the host): a power made for Shepard (Sentry Turret, an extra power here) has a CooldownTime but no HenchmanCooldownTime
+// (SFXPower_SentryTurret's defaults: CooldownTime base 5, nothing for henchmen), and SFXPowerCustomAction.GetPowerCooldown
+// (SFXGame.txt 323697) returns HenchmanCooldownTime for an SFXPawn_Henchman, so our squadmate's cast had no cooldown. Once a
+// second the squadmate we play gets Shepard's cooldown data for each power whose henchman cooldown is empty.
+void SquadManager::HenchCooldownTick(double now) {
+    if (now < m_henchCooldownNextMs) return;
+    m_henchCooldownNextMs = now + 1000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* pawn = m_possessed;
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || !eb.IsA(pawn, "SFXPawn_Henchman")) return;
+    UObject* pm = Field<UObject*>(pawn, BioPawn_PowerManager);
+    if (!pm || !eb.IsLiveObject(pm)) return;
+    auto& powers = Field<TArray<UObject*>>(pm, PowerManager_Powers);
+    for (int i = 0; powers.Data && i < powers.Count && i < 64; ++i) {
+        UObject* pw = powers.Data[i];
+        if (!pw || !eb.IsLiveObject(pw) || !eb.IsA(pw, "SFXPowerCustomActionBase")) continue;
+        uint8_t* own = reinterpret_cast<uint8_t*>(pw) + PowerAction_CooldownTime;
+        uint8_t* hen = reinterpret_cast<uint8_t*>(pw) + PowerAction_HenchmanCooldownTime;
+        const float ownCur = *reinterpret_cast<float*>(own + PowerData_CurrentValue);
+        const float ownBase = *reinterpret_cast<float*>(own + PowerData_BaseValue);
+        float& henCur = *reinterpret_cast<float*>(hen + PowerData_CurrentValue);
+        float& henBase = *reinterpret_cast<float*>(hen + PowerData_BaseValue);
+        if (henBase > 0.1f || henCur > 0.1f || (ownCur <= 0.1f && ownBase <= 0.1f)) continue;
+        memcpy(hen + PowerData_RankBonuses, own + PowerData_RankBonuses, 6 * sizeof(float));
+        henBase = ownBase;
+        henCur = ownCur > 0.1f ? ownCur : ownBase;
+        *(hen + PowerData_Formula) = *(own + PowerData_Formula);
+        if (m_henchCooldownLogs++ < 20) {
+            char line[200];
+            snprintf(line, sizeof(line), "%s's %s had no henchman cooldown (Shepard's power); it now cools down %.1f s (Shepard's: base %.1f)",
+                     eb.NameWithNumber(pawn).c_str(), eb.FNameToString(Field<FNameRaw>(pw, PowerAction_PowerName)).c_str(), henCur, ownBase);
+            Log(std::string("SquadManager: ") + line);
+        }
+    }
+}
+
+bool SquadManager::RepairCombatBody(APawn* pawn, bool drawWeapon, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    how.clear();
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || !eb.IsA(pawn, "SFXPawn_Henchman") || eb.IsDownOrDead(pawn)) return false;
+    UObject* mesh = Field<UObject*>(pawn, Pawn_Mesh);
+    if (!mesh || !eb.IsLiveObject(mesh)) return false;
+    bool did = false;
+    auto snap = m_animSnapshots.find(pawn);
+    std::vector<UObject*> kept;
+    const char* source = "it had kept";
+    if (snap != m_animSnapshots.end() && snap->second.epoch == eb.WorldEpoch()) {
+        kept = snap->second.sets;
+    } else {                                                           // never seen as a combat body here: its archetype's sets
+        UObject* arch = Field<UObject*>(pawn, Object_ObjectArchetype);
+        UObject* archMesh = arch && eb.IsLiveObject(arch) && eb.IsA(arch, "Pawn") ? Field<UObject*>(arch, Pawn_Mesh) : nullptr;
+        if (archMesh && eb.IsLiveObject(archMesh) && eb.IsA(archMesh, "SkeletalMeshComponent")) {
+            auto& as = Field<TArray<UObject*>>(archMesh, SkelComp_AnimSets);
+            if (as.Data && as.Count > 0) kept.assign(as.Data, as.Data + std::min(as.Count, 48));
+        }
+        source = "its archetype has";
+    }
+    if (!kept.empty()) {
+        std::vector<UObject*> missing;
+        for (UObject* set : kept) {
+            if (!set || !eb.IsLiveObject(set) || !eb.IsA(set, "AnimSet")) continue;
+            auto& sets = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+            bool found = false;
+            for (int i = 0; sets.Data && i < sets.Count && !found; ++i) found = sets.Data[i] == set;
+            if (!found) missing.push_back(set);
+        }
+        const size_t need = std::max<size_t>(3, kept.size() / 2);
+        if (missing.size() >= need) {
+            int added = 0;
+            for (UObject* set : missing) {
+                Parms::ObjectParm a{ set };
+                if (eb.Call(pawn, "AddAnimSet", "BioPawn", &a)) ++added;
+            }
+            how = std::to_string(added) + " of its " + std::to_string(missing.size()) + " missing anim sets back (" + source + " " +
+                  std::to_string(kept.size()) + ")";
+            did = added > 0;
+        }
+    }
+    if (drawWeapon && !Field<UObject*>(pawn, Pawn_Weapon)) {
+        UObject* inv = Field<UObject*>(pawn, Pawn_InvManager);
+        const bool invOk = inv && eb.IsLiveObject(inv) && eb.IsA(inv, "SFXInventoryManager");
+        // v0.18.53 (3 Nov session D2: Liara claimed right after the Liara intro had no weapon at all, "SwitchToBestWeapon called,
+        // none yet", and T-posed): the intro's Liara carries none on a client. SFXPawn_Henchman.SpawnDefaultWeapons (SFXGame.txt
+        // 278965) makes the henchman record's loadout weapons when the inventory holds no SFXWeapon, as the game's own squad does.
+        int weapons = 0;
+        UClass* weaponBase = eb.FindClass("Weapon");
+        for (UObject* item = invOk ? Field<UObject*>(inv, InvManager_InventoryChain) : nullptr; item && weapons < 32;
+             item = Field<UObject*>(item, Inventory_Next))
+            if (!eb.IsPendingKill(item) && eb.IsA(item, weaponBase)) ++weapons;
+        std::string spawned;
+        if (invOk && weapons == 0) {
+            const bool sp = eb.Call(pawn, "SpawnDefaultWeapons", "SFXPawn_Henchman", nullptr);
+            int now = 0;
+            for (UObject* item = Field<UObject*>(inv, InvManager_InventoryChain); item && now < 32; item = Field<UObject*>(item, Inventory_Next))
+                if (!eb.IsPendingKill(item) && eb.IsA(item, weaponBase)) ++now;
+            spawned = std::string("; it carried no weapon: SpawnDefaultWeapons ") + (sp ? "called" : "FAILED") + ", " + std::to_string(now) + " now";
+        }
+        Parms::BoolParm b{ 0u };
+        const bool ok = invOk && eb.Call(inv, "SwitchToBestWeapon", "SFXInventoryManager", &b);
+        UObject* w = Field<UObject*>(pawn, Pawn_Weapon);
+        // v0.18.84 (6 Nov session, problem 7: after her 62 s story lend at 21:40 Liara had weapons but none in hand, and the 4 s
+        // check's SwitchToBestWeapon left her with "none yet"): with no weapon in hand after it, the inventory's first weapon is
+        // made current the inventory's own way (InventoryManager.SetCurrentWeapon), and the inventory is named in the line
+        std::string carried, direct;
+        if (invOk && !w) {
+            UObject* first = nullptr;
+            int n = 0;
+            for (UObject* item = Field<UObject*>(inv, InvManager_InventoryChain); item && n < 32; item = Field<UObject*>(item, Inventory_Next), ++n) {
+                if (eb.IsPendingKill(item) || !eb.IsA(item, weaponBase)) continue;
+                carried += (carried.empty() ? "" : ", ") + eb.NameWithNumber(item);
+                if (!first) first = item;
+            }
+            if (first) {
+                Parms::ObjectParm sw{ first };
+                const bool set = eb.Call(inv, "SetCurrentWeapon", "InventoryManager", &sw);
+                w = Field<UObject*>(pawn, Pawn_Weapon);
+                direct = std::string("; SetCurrentWeapon(") + eb.NameWithNumber(first) + ") " + (set ? "called" : "FAILED");
+            }
+        }
+        how += std::string(how.empty() ? "" : "; ") + "no weapon in hand" + spawned + ": SwitchToBestWeapon " + (ok ? "called" : "FAILED") + direct +
+               (w ? ", now " + eb.NameWithNumber(w) : std::string(", none yet (the draw may take a moment)")) +
+               (invOk && !carried.empty() ? " [carries " + carried + "]" : std::string());
+        did = did || ok;
+    }
+    return did;
+}
+
+void SquadManager::ScheduleAnimCheck(APawn* pawn, const std::string& why) {
+    if (!pawn || m_animChecks.size() >= 15) return;
+    const double now = EngineBridge::NowMs();
+    m_animChecks.push_back(AnimCheck{ pawn, now + 300.0, why, false });      // v0.21.2 (S8): the weapon drawn sooner
+    m_animChecks.push_back(AnimCheck{ pawn, now + 1000.0, why, false });
+    m_animChecks.push_back(AnimCheck{ pawn, now + 4000.0, why, true });     // our copy of the scene may end later
+}
+
+void SquadManager::AnimCheckTick(double now) {
+    if (m_animChecks.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<AnimCheck> keep;
+    for (const AnimCheck& c : m_animChecks) {
+        if (now < c.atMs) { keep.push_back(c); continue; }
+        if (!c.pawn || !eb.IsLiveObject(c.pawn) || eb.IsPendingKill(c.pawn)) continue;
+        bool inMatinee = false;
+        const std::string state = AnimState(c.pawn, &inMatinee);
+        const bool held = CutsceneWatch::Get().PlayingHolding(c.pawn) != nullptr;
+        std::string fix;
+        if (inMatinee && !held && c.last) {
+            ResetMatineeAnims(c.pawn, fix);
+            fix = "; no matinee plays on it: " + fix;
+        } else if (inMatinee && !held) {
+            fix = "; still under a matinee's anim control (checked again in 3 s)";
+        }
+        // v0.18.34 (H3): out of the scene's control but with the scene's few anim sets, or no weapon in hand
+        if (!held) {
+            AnimState(c.pawn, &inMatinee);
+            std::string how;
+            if (!inMatinee && RepairCombatBody(c.pawn, true, how)) fix += "; " + how;
+        }
+        // v0.18.8b (22c M2): who drives this copy
+        const char* drive = c.pawn == m_possessed ? "we control it" : m_puppetsWithAIDisabled.count(c.pawn) ? "a puppet of its player (AI off)"
+                          : c.pawn == m_lentPuppet ? "follows the host's copy (lent)" : "its own AI";
+        // v0.18.21 (S1): the squadmate we play left interpolating by a scene: walking again at the 1 s check
+        if (c.pawn == m_possessed && !held && !c.last) FixLeftoverPhysics(c.pawn, c.why);
+        if (c.pawn == m_possessed) fix += "; our input: " + InputLocks();
+        if (c.last || inMatinee) Log("SquadManager: animations of " + eb.NameWithNumber(c.pawn) + " " + c.why + ": " + state + "; " + drive + fix);
+    }
+    m_animChecks.swap(keep);
+}
+
+void SquadManager::LevelUpWatch(double now) {
+    if (now - m_levelCheckMs < 1000.0) return;
+    m_levelCheckMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_PlayerParty") || !eb.WorldSettled()) return;
+    const int level = Field<int32_t>(me, PlayerParty_CharacterLevel);
+    if (level <= 0 || level > 100) return;
+    if (m_levelEpoch != eb.WorldEpoch()) { m_levelEpoch = eb.WorldEpoch(); m_seenLevel = level; return; }   // a load sets it, no level up
+    if (level > m_seenLevel && m_seenLevel > 0 && NetManager::Get().ConnectedClientCount() > 0) {
+        Log("SquadManager: the squad reached level " + std::to_string(level) + " (was " + std::to_string(m_seenLevel) + "); told the co-op players");
+        CoopHud::Get().SendChat("[co-op] Level up! The squad is level " + std::to_string(level) + ". Your squadmate's new points are in the squad menu (K).");
+    }
+    m_seenLevel = level;
+}
+
+// v0.18.21 (WORKLIST_2026-10-27 S1, 26 Oct session: after the turret room, the tram and the talk before the Eva chase the
+// clients could aim and shoot but not walk; every such hand-back's 4 s line said "physics 7" (PHYS_Interpolating) with no
+// matinee playing on the pawn). Our copy of a scene's matinee let go of the pawn without putting its physics back, so the
+// engine moved it only along a matinee track that no longer runs. Releasing and re-claiming kept the physics.
+std::string SquadManager::InputLocks() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || !eb.IsLiveObject(pc)) return "no player controller";
+    const uint32_t f = Field<uint32_t>(pc, PC_Flags77C);
+    char b[128];
+    snprintf(b, sizeof(b), "move ignored %u, look ignored %u, cinematic mode %s%s%s", Field<uint8_t>(pc, PC_bIgnoreMoveInput),
+             Field<uint8_t>(pc, PC_bIgnoreLookInput), (f & PC_bCinematicMode) ? "ON" : "off",
+             (f & PC_bCinemaDisableInputMove) ? " (no move)" : "", (f & PC_bCinemaDisableInputLook) ? " (no look)" : "");
+    return b;
+}
+
+bool SquadManager::FixLeftoverPhysics(APawn* pawn, const std::string& when) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn)) return false;
+    const uint8_t phys = Field<uint8_t>(pawn, Actor_Physics);
+    if (phys != PHYS_Interpolating && phys != PHYS_None) return false;
+    if (eb.CurrentGameMode() > 0 || m_hostSpecialMode != 0) return false;                // a screen, a turret, a vehicle...
+    if (CutsceneWatch::Get().PlayingHolding(pawn)) return false;                         // a matinee here still moves it
+    if (eb.IsA(pawn, "BioPawn") && Field<int32_t>(pawn, BioPawn_CurrentCustomAction) != 0) return false;   // a climb, a mantle...
+    bool inMatinee = false;
+    AnimState(pawn, &inMatinee);
+    std::string how;
+    if (inMatinee) ResetMatineeAnims(pawn, how);
+    const uint32_t flags = Field<uint32_t>(pawn, Actor_Flags260);
+    const bool world = (flags & Actor_bCollideWorld) != 0;
+    if (!world) Field<uint32_t>(pawn, Actor_Flags260) = flags | Actor_bCollideWorld;   // a matinee move turns it off
+    Parms::SetPhysics ph{ PHYS_Walking, {} };                                          // physWalking falls by itself with no floor
+    eb.Call(pawn, "SetPhysics", "Actor", &ph);
+    const uint8_t after = Field<uint8_t>(pawn, Actor_Physics);
+    if (m_physLogs++ < 60)
+        Log("SquadManager: physics of our " + eb.NameWithNumber(pawn) + " was " + std::to_string(phys) + " " + when +
+            " with no matinee playing on it; set walking (now " + std::to_string(after) + ")" + (world ? "" : ", world collision back on") +
+            (how.empty() ? "" : "; " + how) + "; actor collision " + ((flags & Actor_bCollideActors) ? "on" : "OFF") + "; our input: " + InputLocks());
+    return after != phys;
+}
+
+// v0.18.106 (WORKLIST_2026-11-10 S2: on 9 Nov from 21:35:21 Player 2's Garrus stayed in PHYS_Falling at speed 0-9 for over a
+// minute, "never touches ground and cannot perform any action"; the release and re-claim at 21:36:25-27, a fresh Possess, made
+// it walk at once, so a floor was there and only the physics state was stuck): a squadmate we play that has been falling for
+// 2 s without moving (speed under 25, under 10 units moved, no custom action, no screen, no matinee on it) is set walking;
+// physWalking falls again by itself where there is no floor. At most once every 5 s.
+void SquadManager::FallStuckWatch(APawn* me, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!me || !eb.IsLiveObject(me) || eb.IsDownOrDead(me) || eb.CurrentGameMode() > 0 || m_hostSpecialMode != 0 ||
+        CutsceneWatch::Get().PlayingHolding(me) || (eb.IsA(me, "BioPawn") && Field<int32_t>(me, BioPawn_CurrentCustomAction) != 0)) {
+        m_fallStuckSinceMs = 0;
+        return;
+    }
+    const FVector v = eb.Velocity(me), l = eb.Location(me);
+    const float speed = std::sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+    const float dx = l.X - m_fallLoc.X, dy = l.Y - m_fallLoc.Y, dz = l.Z - m_fallLoc.Z;
+    const bool still = speed < 25.0f && std::sqrt(dx * dx + dy * dy + dz * dz) < 10.0f;
+    m_fallLoc = l;
+    if (!still) { m_fallStuckSinceMs = 0; return; }
+    if (m_fallStuckSinceMs == 0) { m_fallStuckSinceMs = now; return; }
+    if (now - m_fallStuckSinceMs < 2000.0 || now - m_fallFixMs < 5000.0) return;
+    m_fallFixMs = now;
+    UObject* base = Field<UObject*>(me, Actor_Base);
+    Parms::SetPhysics ph{ PHYS_Walking, {} };
+    eb.Call(me, "SetPhysics", "Actor", &ph);
+    const uint8_t after = Field<uint8_t>(me, Actor_Physics);
+    if (m_fallLogs++ < 20) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), " at (%.0f, %.0f, %.0f), speed %.1f", l.X, l.Y, l.Z, speed);
+        Log("SquadManager: our " + eb.NameWithNumber(me) + " was falling without moving for " +
+            std::to_string(static_cast<int>((now - m_fallStuckSinceMs) / 1000.0)) + " s" + buf + ", base " +
+            (base ? eb.NameWithNumber(base) : std::string("none")) + "; set walking (now " + std::to_string(after) + ")");
+    }
+}
+
+void SquadManager::PuppetFallWatch(uint8_t slot, APawn* pawn, float senderVz, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (slot >= kMaxPlayers) return;
+    double& since = m_puppetFallSinceMs[slot];
+    const bool stuck = Field<uint8_t>(pawn, Actor_Physics) == PHYS_Falling && std::fabs(senderVz) < 60.0f && !eb.IsDownOrDead(pawn) &&
+                       !CutsceneWatch::Get().PlayingHolding(pawn) && !(eb.IsA(pawn, "BioPawn") && Field<int32_t>(pawn, BioPawn_CurrentCustomAction) != 0);
+    if (!stuck) { since = 0; return; }
+    if (since == 0) { since = now; return; }
+    if (now - since < 500.0) return;
+    const double held = now - since;
+    since = 0;
+    Parms::SetPhysics ph{ PHYS_Walking, {} };                                          // physWalking falls by itself with no floor
+    eb.Call(pawn, "SetPhysics", "Actor", &ph);
+    if (m_puppetFallLogs++ < 30) {
+        const FVector l = eb.Location(pawn);
+        char buf[160];
+        snprintf(buf, sizeof(buf), " was falling for %.1f s while its player wasn't (vz %.0f) at (%.0f, %.0f, %.0f); set walking (now %d)",
+                 held / 1000.0, senderVz, l.X, l.Y, l.Z, static_cast<int>(Field<uint8_t>(pawn, Actor_Physics)));
+        Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) + buf);
+    }
+}
+
+bool SquadManager::IsHeavyWeaponClass(UClass* cls) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* heavy = eb.FindClass("SFXHeavyWeapon");
+    for (int guard = 0; cls && heavy && guard < 64; ++guard, cls = Field<UClass*>(cls, Field_SuperField))
+        if (cls == heavy) return true;
+    return false;
+}
+
+bool SquadManager::GiveHeavyWeapon(APawn* pawn, UClass* cls, const std::string& why, bool track) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* inv = pawn && eb.IsLiveObject(pawn) ? Field<UObject*>(pawn, Pawn_InvManager) : nullptr;
+    if (!inv || eb.IsPendingKill(inv) || !cls) {
+        Log("SquadManager: can't give " + std::string(cls ? eb.Name(cls) : "?") + " to " + (pawn ? eb.NameWithNumber(pawn) : std::string("no pawn")) + ": no inventory");
+        return false;
+    }
+    {   // v0.18.116 (QA 001106/001109: after the release the client's Garrus held nothing): the weapon it held before, drawn
+        // again when the heavy weapon is taken back
+        const std::string held = eb.WeaponClassName(pawn);
+        UClass* heldCls = held.empty() ? nullptr : eb.FindClass(held.c_str());
+        auto it = std::find_if(m_heavyPrev.begin(), m_heavyPrev.end(), [&](const auto& e) { return e.first == pawn; });
+        if (!held.empty() && !IsHeavyWeaponClass(heldCls)) {
+            if (it != m_heavyPrev.end()) it->second = held;
+            else m_heavyPrev.emplace_back(pawn, held);
+        }
+    }
+    if (!eb.EquipWeaponByClass(pawn, eb.Name(cls))) {
+        Parms::CreateInventory c{ cls, 0u, {}, {} };
+        const bool called = eb.Call(inv, "CreateInventory", "InventoryManager", &c);
+        UObject* item = nullptr;
+        std::memcpy(&item, c.ReturnValue, sizeof(item));
+        if (!called || !item || !eb.IsLiveObject(item)) {
+            Log("SquadManager: CreateInventory(" + std::string(eb.Name(cls)) + ") on " + eb.NameWithNumber(pawn) + " made nothing");
+            return false;
+        }
+        Parms::SetCurrentWeapon s{ item };
+        eb.Call(inv, "SetCurrentWeapon", "InventoryManager", &s);
+    }
+    if (track && std::find(m_heavyGiven.begin(), m_heavyGiven.end(), pawn) == m_heavyGiven.end()) m_heavyGiven.push_back(pawn);
+    Log("SquadManager: " + eb.NameWithNumber(pawn) + " carries " + eb.Name(cls) + " (" + why + "); now holds " + eb.WeaponClassName(pawn));
+    return true;
+}
+
+void SquadManager::HeavyPutDownTick(double now) {
+    if (m_heavyGiven.empty() || now - m_heavyPutDownMs < 250.0) return;
+    m_heavyPutDownMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto it = m_heavyGiven.begin(); it != m_heavyGiven.end();) {
+        APawn* p = *it;
+        if (!IsLivePawn(p) || !eb.IsLiveObject(p)) { ++it; continue; }   // HeavyCleanupTick drops it
+        UObject* w = Field<UObject*>(p, Pawn_Weapon);
+        UObject* inv = Field<UObject*>(p, Pawn_InvManager);
+        if (!w || !inv || !eb.IsLiveObject(w) || eb.IsPendingKill(w) || eb.IsPendingKill(inv) || !eb.IsA(inv, "SFXInventoryManager") ||
+            !IsHeavyWeaponClass(eb.ClassOf(w))) { ++it; continue; }
+        UObject* pending = Field<UObject*>(inv, InvManager_PendingWeapon);
+        const bool switchAsked = pending && pending != w && eb.IsLiveObject(pending) && !eb.IsPendingKill(pending) && !IsHeavyWeaponClass(eb.ClassOf(pending));
+        bool empty = false;
+        if (p == m_possessed) {                  // only the player's own weapon runs out (the copies replay its shots as effects)
+            Parms::BoolReturn r{ 1u };
+            if (eb.Call(w, "HasAnyAmmo", "Weapon", &r)) empty = r.ReturnValue == 0;
+        }
+        if (!switchAsked && !empty) { ++it; continue; }
+        const std::string heavy = eb.Name(eb.ClassOf(w));
+        Parms::BoolReturn sf{ 0u };
+        eb.Call(p, "StopFiring", "Pawn", &sf);
+        Parms::NoParms np{};
+        const bool removed = eb.Call(inv, "RemoveHeavyWeapons", "SFXInventoryManager", &np);
+        std::string drawn;
+        auto prev = std::find_if(m_heavyPrev.begin(), m_heavyPrev.end(), [&](const auto& e) { return e.first == p; });
+        if (switchAsked) {
+            Parms::SetCurrentWeapon s{ pending };
+            if (eb.Call(inv, "SetCurrentWeapon", "InventoryManager", &s)) drawn = std::string(eb.Name(eb.ClassOf(pending))) + " (the one asked for)";
+        }
+        if (drawn.empty() && prev != m_heavyPrev.end() && eb.EquipWeaponByClass(p, prev->second)) drawn = prev->second + " again";
+        if (drawn.empty()) {
+            Parms::BoolParm b{ 0u };
+            drawn = eb.Call(inv, "SwitchToBestWeapon", "SFXInventoryManager", &b) ? std::string("its best weapon (SwitchToBestWeapon)") : std::string("nothing");
+        }
+        if (prev != m_heavyPrev.end()) m_heavyPrev.erase(prev);
+        Log("SquadManager: " + eb.NameWithNumber(p) + (p == m_possessed ? " (ours)" : "") + " put down " + heavy + " (" +
+            (empty ? "out of ammo" : "a switch to another weapon") + "): " + (removed ? "removed" : "NOT removed") + ", drew " + drawn);
+        it = m_heavyGiven.erase(it);
+    }
+}
+
+void SquadManager::HeavyCleanupTick(double now) {
+    if (m_heavyGiven.empty() || now - m_heavyCheckMs < 1000.0) return;
+    m_heavyCheckMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto it = m_heavyGiven.begin(); it != m_heavyGiven.end();) {
+        APawn* p = *it;
+        if (!IsLivePawn(p) || !eb.IsLiveObject(p)) { it = m_heavyGiven.erase(it); continue; }
+        bool played = p == m_possessed;
+        for (uint8_t s = 1; s < kMaxPlayers && !played; ++s)
+            if (ClaimOf(s) != SquadmateID::None && FindCompanion(ClaimOf(s)) == p) played = true;
+        if (played) { ++it; continue; }
+        UObject* inv = Field<UObject*>(p, Pawn_InvManager);
+        Parms::NoParms np{};
+        const bool ok = inv && !eb.IsPendingKill(inv) && eb.IsA(inv, "SFXInventoryManager") &&
+                        eb.Call(inv, "RemoveHeavyWeapons", "SFXInventoryManager", &np);
+        // v0.18.116: RemoveHeavyWeapons destroys the weapon in hand and draws nothing (SFXGame.txt
+        // SFXInventoryManager.RemoveHeavyWeapons: RemoveFromInventory + Destroy), so the weapon it held before is drawn again,
+        // or the inventory's best one (SFXInventoryManager.SwitchToBestWeapon)
+        std::string drawn;
+        auto prev = std::find_if(m_heavyPrev.begin(), m_heavyPrev.end(), [&](const auto& e) { return e.first == p; });
+        if (ok) {
+            if (prev != m_heavyPrev.end() && eb.EquipWeaponByClass(p, prev->second)) drawn = prev->second + " again";
+            else {
+                Parms::BoolParm b{ 0u };
+                const bool sw = eb.Call(inv, "SwitchToBestWeapon", "SFXInventoryManager", &b);
+                drawn = sw ? std::string("its best weapon (SwitchToBestWeapon)") : std::string("nothing (SwitchToBestWeapon failed)");
+            }
+        }
+        if (prev != m_heavyPrev.end()) m_heavyPrev.erase(prev);
+        Log("SquadManager: " + eb.NameWithNumber(p) + " is no player's squadmate now: its heavy weapon " + (ok ? "removed" : "NOT removed") +
+            (drawn.empty() ? std::string() : ", drew " + drawn) + " (holds " + eb.WeaponClassName(p) + ")");
+        it = m_heavyGiven.erase(it);
+    }
+}
+
+// every second while we play a squadmate: the same, for physics left by a scene after the claim's own checks
+void SquadManager::PhysicsWatch(double now) {
+    if (now - m_physCheckMs < 1000.0) return;
+    m_physCheckMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed;
+    const uint8_t phys = me && eb.IsLiveObject(me) ? Field<uint8_t>(me, Actor_Physics) : PHYS_Walking;
+    FallStuckWatch(phys == PHYS_Falling ? me : nullptr, now);
+    if ((phys != PHYS_Interpolating && phys != PHYS_None) || eb.CurrentGameMode() > 0 || CutsceneWatch::Get().PlayingHolding(me)) {
+        m_physBadSinceMs = 0;
+        return;
+    }
+    if (m_physBadSinceMs == 0) { m_physBadSinceMs = now; return; }   // two checks in a row (a scene's last frame passes)
+    m_physBadSinceMs = 0;
+    FixLeftoverPhysics(me, "while we play it");
+}
+
+void SquadManager::ProbeAnimState(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string tag, act;
+    in >> tag >> act;
+    APawn* pawn = nullptr;
+    if (tag.empty() || tag == "mine") pawn = m_possessed ? m_possessed : eb.PlayerPawn();
+    else for (APawn* p : eb.CollectPawns()) if (eb.FNameToString(eb.TagOf(p)) == tag || eb.NameWithNumber(p) == tag) { pawn = p; break; }
+    if (!pawn) { Log("SquadManager: animstate: no pawn '" + tag + "' (a tag like hench_kaidan, a pawn name, or mine)"); return; }
+    // v0.18.21 (overnight Track 4.4): the player controller's input locks and the game mode too
+    Log("SquadManager: animstate " + eb.NameWithNumber(pawn) + ": " + AnimState(pawn) + "; collision world " +
+        ((Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideWorld) ? "on" : "OFF") + ", actors " +
+        ((Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideActors) ? "on" : "OFF") + "; " +
+        (pawn == m_possessed ? "we control it" : "not ours") + "; our input: " + InputLocks() + "; game mode " + std::to_string(eb.CurrentGameMode()));
+    {   // v0.18.25 (S12.2 data, sliding copies on Sur'Kesh): what a copy's walk blend reads
+        const FVector v = eb.Velocity(pawn), acc = Field<FVector>(pawn, Actor_Acceleration);
+        char b[200];
+        snprintf(b, sizeof(b), "speed %.0f, acceleration %.0f, fMoveMag %.2f, anim speed %.0f, walking flag %d, class %s",
+                 v.Size2D(), acc.Size2D(), eb.IsA(pawn, "BioPawn") ? Field<float>(pawn, BioPawn_fMoveMag) : -1.0f,
+                 eb.IsA(pawn, "BioPawn") ? Field<float>(pawn, BioPawn_AnimMoveSpeedSnapshot) : -1.0f,
+                 eb.IsA(pawn, "BioPawn") ? ((Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsWalking) ? 1 : 0) : -1, eb.Name(eb.ClassOf(pawn)));
+        Log(std::string("SquadManager: animstate ") + eb.NameWithNumber(pawn) + " moves: " + b);
+    }
+    if (act == "interp") {                     // one-PC test of S1: leave the pawn as the scenes did; PhysicsWatch fixes it in ~2 s
+        Parms::SetPhysics ph{ PHYS_Interpolating, {} };
+        eb.Call(pawn, "SetPhysics", "Actor", &ph);
+        Log("SquadManager: animstate interp: physics of " + eb.NameWithNumber(pawn) + " is now " + std::to_string(Field<uint8_t>(pawn, Actor_Physics)));
+        return;
+    }
+    if (act == "walk") {
+        const bool did = FixLeftoverPhysics(pawn, "(probe)");
+        Log(std::string("SquadManager: animstate walk: ") + (did ? "set walking" : "nothing to do (not interpolating/none, a matinee plays on it, or a custom action)"));
+        return;
+    }
+    if (act == "reset") {
+        std::string how;
+        ResetMatineeAnims(pawn, how);
+        Log("SquadManager: animstate reset " + eb.NameWithNumber(pawn) + ": " + how + "; now " + AnimState(pawn));
+    }
+}
+
+// v0.18.6 (T7.4): what SFXPawn_Player.PlayHit gives Shepard's player, for the squadmate we play: the direction indicator
+// toward the attacker (BioPlayerController.QueueDamageIndicator) and Shepard's shield or flesh impact sound. Twice a
+// second at most.
+void SquadManager::HitFeedback(bool shieldHit) {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (now - m_hitFxMs < 500.0 || !m_possessed) return;
+    m_hitFxMs = now;
+    UObject* pc = eb.PC();
+    if (!pc || !eb.IsA(pc, "BioPlayerController")) return;
+    APawn* attacker = PuppetFx::Get().RecentEnemyShooter(1500.0);
+    if (!attacker) {                                     // else the nearest host enemy within 40 m
+        float best = 4000.0f;
+        for (APawn* p : eb.CollectPawns()) {
+            if (p == m_possessed || IsPartyPawn(p) || eb.IsDead(p) || !CombatSync::Get().NetIdOf(p)) continue;
+            const float d = (eb.Location(p) - eb.Location(m_possessed)).Size();
+            if (d < best) { best = d; attacker = p; }
+        }
+    }
+    bool indicator = false, sound = false;
+    if (attacker && eb.IsLiveObject(attacker)) {
+        Parms::QueueDamageIndicator q{ attacker };
+        indicator = eb.Call(pc, "QueueDamageIndicator", "BioPlayerController", &q);
+    }
+    if (APawn* shep = m_originalShepard && eb.IsLiveObject(m_originalShepard) ? m_originalShepard : nullptr) {
+        const int32_t off = eb.PropertyOffset(eb.ClassOf(shep), shieldHit ? "ShieldImpactSound" : "ImpactSound");
+        UObject* cue = off > 0 ? Field<UObject*>(shep, static_cast<size_t>(off)) : nullptr;
+        if (cue && eb.IsLiveObject(cue)) {
+            Parms::PlaySound s{ cue, 1u, 0u, 0u, { 0, 0, 0 }, 0u };
+            sound = eb.Call(pc, "PlaySound", "Actor", &s);
+        }
+    }
+    if (m_hitFxLogs++ < 10)
+        Log(std::string("SquadManager: hit feedback for our ") + eb.NameWithNumber(m_possessed) + " (" + (shieldHit ? "shields" : "health") + "): indicator " +
+            (attacker ? (indicator ? "toward " : "FAILED toward ") + eb.NameWithNumber(attacker) : std::string("(no attacker known)")) + ", sound " + (sound ? "played" : "none"));
+}
+
+// v0.18.8 (WORKLIST_2026-10-22b R1, T7.4 "the redness doesn't appear"): Shepard's SFXModule_DamagePlayer starts CE_BleedOut
+// (the red edges) once the shields break and every 0.05 s sets MIC_Bleedout's fb_Damage from GetBleedoutPct (1 - health
+// ratio, InitialBleedoutPct while within BleedoutStartThreshold of full) through BleedoutVFXCurve; a squadmate's
+// SFXModule_DamageParty has none of it. Both assets are the class default's, so the same runs here from our squadmate's
+// numbers. (The per-hit flash is the damage type's CE_PlayerFrameBufferEffect: only explosions and flames have one.)
+static UObject* BleedDefaults() {
+    EngineBridge& eb = EngineBridge::Get();
+    static UObject* s_cdo = nullptr;
+    if (!s_cdo || !eb.IsLiveObject(s_cdo)) s_cdo = eb.FindDefaultObject(eb.FindClass("SFXModule_DamagePlayer"));
+    return s_cdo;
+}
+
+static UObject* ClientEffectManager() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* cdo = eb.FindDefaultObject(eb.FindClass("RvrClientEffectManager"));
+    Parms::GetClientEffectManager g{};
+    return cdo && eb.Call(cdo, "GetClientEffectManager", "RvrClientEffectManager", &g) ? static_cast<UObject*>(g.ReturnValue) : nullptr;
+}
+
+static float CurveAt(const uint8_t* curve, float x) {   // linear between the points (the game's curve is a few points)
+    const auto& pts = *reinterpret_cast<const TArrayRaw*>(curve);
+    if (!pts.Data || pts.Count <= 0 || pts.Count > 64) return x;
+    auto in = [&](int i) { return *reinterpret_cast<const float*>(static_cast<const uint8_t*>(pts.Data) + i * InterpCurvePointFloat_Stride); };
+    auto out = [&](int i) { return *reinterpret_cast<const float*>(static_cast<const uint8_t*>(pts.Data) + i * InterpCurvePointFloat_Stride + 4); };
+    if (x <= in(0)) return out(0);
+    for (int i = 1; i < pts.Count; ++i) {
+        if (x > in(i)) continue;
+        const float span = in(i) - in(i - 1);
+        return span > 1e-6f ? out(i - 1) + (out(i) - out(i - 1)) * (x - in(i - 1)) / span : out(i);
+    }
+    return out(pts.Count - 1);
+}
+
+static void SetBleedParam(UObject* mic, float v) {
+    static FNameRaw s_name{};
+    static bool s_have = false;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!s_have) s_have = eb.FindName("fb_Damage", s_name);
+    if (!mic || !s_have || !eb.IsLiveObject(mic)) return;
+    Parms::SetScalarParameterValue p{ s_name, v };
+    eb.Call(mic, "SetScalarParameterValue", "MaterialInstance", &p);
+}
+
+void SquadManager::BleedFxStop(const char* why) {
+    if (!m_bleedOn) return;
+    m_bleedOn = false;
+    m_bleedParam = 0.0f;
+    UObject* cdo = BleedDefaults();
+    if (cdo) SetBleedParam(Field<UObject*>(cdo, DamagePlayer_MIC_Bleedout), 0.0f);
+    UObject* mgr = ClientEffectManager();
+    if (cdo && mgr) {
+        Parms::ClientEffectStop s{};
+        s.pEffect = Field<UObject*>(cdo, DamagePlayer_CE_BleedOut);
+        memcpy(s.Id, m_bleedGuid, sizeof(s.Id));
+        s.bAllowCooldown = 1u;
+        EngineBridge::Get().Call(mgr, "Stop", "RvrClientEffectManager", &s);
+    }
+    if (m_bleedLogs++ < 20) Log(std::string("SquadManager: low-health screen off (") + why + ")");
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.18.10 (WORKLIST_2026-10-23 B6, T7.4 part 1): a short red flash per explosion / fire hit on the squadmate we play.
+// SFXPawn_Player.PlayHit plays the damage type's CE_PlayerFrameBufferEffect for a locally controlled Shepard; squadmates
+// never do. The host sees its copy of a player's squadmate hit (BioPawn.TakeDamage when it reaches ProcessEvent, and every
+// SFXGameEffect_DamageOverTime.DoDamage, a timer), and sends the damage type to that player when the type has the effect
+// (explosions and fire; weapon hits have none in the game either). The client plays it, at most every 0.35 s.
+// ---------------------------------------------------------------------------------------------------------------
+static UObject* FrameBufferEffectOf(EngineBridge& eb, UObject* damageType) {
+    if (!damageType || !eb.IsLiveObject(damageType) || !eb.IsA(damageType, "Class")) return nullptr;
+    UObject* cdo = eb.FindDefaultObject(static_cast<UClass*>(damageType));
+    if (!cdo || !eb.IsA(cdo, "SFXDamageType")) return nullptr;
+    UObject* fx = Field<UObject*>(cdo, DamageType_CE_PlayerFrameBufferEffect);
+    return fx && eb.IsLiveObject(fx) ? fx : nullptr;
+}
+
+void SquadManager::OnHostPawnHit(UObject* pawn, UObject* damageType, const char* how) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!net.IsHost() || net.ConnectedClientCount() == 0 || !pawn || !damageType || !eb.IsOnGameThread()) return;
+    if (!eb.IsA(pawn, "SFXPawn_Henchman")) return;
+    const SquadmateID id = IdentifySquadmate(static_cast<APawn*>(pawn));
+    if (id == SquadmateID::None) return;
+    uint8_t slot = kSlotNone;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) if (m_claims[s] == id && net.IsSlotReady(s)) slot = s;
+    if (slot == kSlotNone || !FrameBufferEffectOf(eb, damageType)) return;
+    const double now = EngineBridge::NowMs();
+    if (now - m_hitFlashSentMs[slot] < 350.0) return;
+    m_hitFlashSentMs[slot] = now;
+    HitFlashPacket p{};
+    p.squadmate = id;
+    CopyToField(p.damageType, std::string(eb.Name(damageType)));
+    net.SendToSlot(slot, CH_COMBAT, p, true);
+    if (m_hitFlashLogs++ < 20)
+        Log("SquadManager: " + eb.NameWithNumber(pawn) + " (Player " + std::to_string(slot + 1) + "'s) hit by " + eb.Name(damageType) + " (" + how + "): flash sent");
+}
+
+void SquadManager::HandleHitFlash(const HitFlashPacket& p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string type = SafeString(p.damageType);
+    APawn* me = m_possessed;
+    if (!me || !eb.IsLiveObject(me) || p.squadmate != IdentifySquadmate(me) || eb.IsDownOrDead(me)) return;
+    if (CutsceneWatch::LocalSceneRunning()) return;
+    const double now = EngineBridge::NowMs();
+    if (now - m_hitFlashMs < 350.0) return;
+    m_hitFlashMs = now;
+    UObject* fx = FrameBufferEffectOf(eb, eb.FindClass(type.c_str()));
+    UObject* mgr = ClientEffectManager();
+    bool ok = false;
+    if (fx && mgr) {
+        Parms::ClientEffectPlay pl{ fx, me, { 0.0f, 0.0f, 0.0f } };
+        ok = eb.Call(mgr, "Play", "RvrClientEffectManager", &pl);
+    }
+    if (m_hitFlashLogs++ < 20)
+        Log("SquadManager: the host says our " + eb.NameWithNumber(me) + " was hit by " + type + ": " +
+            (ok ? "flash played (" + std::string(eb.Name(fx)) + ")" : !fx ? std::string("no such damage type or effect loaded here") : std::string("Play FAILED")));
+}
+
+// v0.18.9 (WORKLIST_2026-10-22c C1, "no hit marker on hit"): the HUD's weapon reticle subscribes to the impacts of the
+// weapon of the pawn its SetWeapon was given (SFXGUI_WeaponReticleBase.ProcessWeaponImpact -> OnTargetImpact), which on a
+// client is its hidden Shepard; it is pointed at the weapon of the squadmate we play whenever that differs.
+void SquadManager::ReticleTick(double now) {
+    if (now - m_reticleMs < 500.0) return;
+    m_reticleMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed;
+    if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "BioPawn")) return;
+    UObject* weapon = Field<UObject*>(me, Pawn_Weapon);
+    if (!weapon || !eb.IsLiveObject(weapon)) return;
+    if (now - m_reticleScanMs > 5000.0 || m_reticles.empty()) {
+        m_reticleScanMs = now;
+        m_reticles.clear();
+        UClass* cls = eb.FindClass("SFXGUI_WeaponReticleBase");
+        TArray<UObject*>* objs = eb.GObjects();
+        for (int i = 0; cls && objs && objs->Data && i < objs->Count && m_reticles.size() < 8; ++i) {
+            UObject* o = objs->Data[i];
+            if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) m_reticles.push_back(o);
+        }
+    }
+    for (UObject* r : m_reticles) {
+        if (!eb.IsLiveObject(r) || eb.IsPendingKill(r) || Field<UObject*>(r, WeaponReticle_Weapon) == weapon) continue;
+        UObject* had = Field<UObject*>(r, WeaponReticle_Weapon);
+        void* parm = me;
+        const bool ok = eb.Call(r, "SetWeapon", "SFXGUI_WeaponReticleBase", &parm);
+        if (m_reticleLogs++ < 20)
+            Log("SquadManager: reticle " + eb.NameWithNumber(r) + " watched " + (had && eb.IsLiveObject(had) ? eb.NameWithNumber(had) : std::string("None")) +
+                "; now our " + eb.NameWithNumber(weapon) + "'s hits: " + (ok && Field<UObject*>(r, WeaponReticle_Weapon) == weapon ? "OK" : "FAILED"));
+    }
+}
+
+void SquadManager::BleedFxTick(double now) {
+    if (now - m_bleedTickMs < 50.0) return;
+    m_bleedTickMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed;
+    UObject* cdo = BleedDefaults();
+    if (!me || !cdo || !eb.IsLiveObject(me) || eb.IsDownOrDead(me) || CutsceneWatch::LocalSceneRunning()) {
+        BleedFxStop(!me ? "not controlling a squadmate" : eb.IsLiveObject(me) && eb.IsDownOrDead(me) ? "down" : "a scene");
+        return;
+    }
+    const float h = eb.GetHealth(me), hm = eb.GetMaxHealth(me), sh = eb.GetShields(me);
+    if (h < 0 || hm <= 0 || sh < 0) return;
+    const float ratio = std::max(0.0f, std::min(1.0f, h / hm));
+    // v0.18.8b (WORKLIST_2026-10-22c C3: it came on at 98% health with the shields down and went off 0.24 s later, 10 times
+    // in a minute): on below BleedoutStartThreshold of health (25%), off only after a second back above it
+    float thr = Field<float>(cdo, DamagePlayer_BleedoutStartThreshold);
+    if (!(thr > 0.01f && thr < 1.0f)) thr = 0.25f;
+    const bool low = ratio < thr;
+    if (low) m_bleedAboveSinceMs = 0;
+    else if (m_bleedAboveSinceMs <= 0) m_bleedAboveSinceMs = now;
+    const bool broken = low || (m_bleedOn && now - m_bleedAboveSinceMs < 1000.0);
+    const float pct = !broken ? 0.0f : std::max(Field<float>(cdo, DamagePlayer_InitialBleedoutPct), 1.0f - ratio);
+    const float target = CurveAt(reinterpret_cast<const uint8_t*>(cdo) + DamagePlayer_BleedoutVFXCurve, pct);
+    const float speed = Field<float>(cdo, DamagePlayer_BleedoutVFXInterpSpeed);
+    m_bleedParam += (target - m_bleedParam) * std::max(0.0f, std::min(1.0f, 0.05f * (speed > 0 ? speed : 5.0f)));
+    (void)sh;
+    if (!broken && m_bleedParam < 0.01f) { BleedFxStop("health back"); return; }
+    if (broken && !m_bleedOn) {
+        UObject* mgr = ClientEffectManager();
+        UObject* effect = Field<UObject*>(cdo, DamagePlayer_CE_BleedOut);
+        Parms::ClientEffectStart s{};
+        s.pEffect = effect;
+        s.pInstigator = me;
+        const bool ok = mgr && effect && eb.Call(mgr, "Start", "RvrClientEffectManager", &s);
+        memcpy(m_bleedGuid, s.ReturnValue, sizeof(m_bleedGuid));
+        m_bleedOn = true;
+        if (m_bleedLogs++ < 20)
+            Log("SquadManager: low-health screen on for our " + eb.NameWithNumber(me) + " (health " + std::to_string(static_cast<int>(ratio * 100)) +
+                "%, below " + std::to_string(static_cast<int>(thr * 100)) + "%): " + (ok ? "started " + (effect ? eb.Name(effect) : std::string("?")) : std::string(mgr ? "Start failed" : "no client effect manager")));
+    }
+    if (m_bleedOn) SetBleedParam(Field<UObject*>(cdo, DamagePlayer_MIC_Bleedout), m_bleedParam);
+}
+
+// v0.18.8b (WORKLIST_2026-10-22c M2: Players 2 and 3 saw each other's squadmates T-posed after claims changed, and only
+// the owner's log had an "animations of" line): on every PC, a claim or release by another player checks our copy of
+// that squadmate (and resets a matinee's anim control left on it), as the owner's own check does.
+void SquadManager::ClaimAnimWatch() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_animClaimEpoch) {
+        m_animClaimEpoch = eb.WorldEpoch();
+        for (uint8_t s = 0; s < kMaxPlayers; ++s) m_animClaimSeen[s] = m_claims[s];
+        return;
+    }
+    const uint8_t me = NetManager::Get().MySlot();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (m_claims[s] == m_animClaimSeen[s]) continue;
+        const SquadmateID was = m_animClaimSeen[s], now = m_claims[s];
+        m_animClaimSeen[s] = now;
+        if (s == me) continue;                   // ours: UpdatePossession checks it
+        const std::string who = "after Player " + std::to_string(s + 1);
+        if (was != SquadmateID::None) if (APawn* p = FindCompanion(was)) ScheduleAnimCheck(p, who + " released it");
+        if (now != SquadmateID::None) if (APawn* p = FindCompanion(now)) ScheduleAnimCheck(p, who + " claimed it");
+    }
+}
+
+// v0.18.47 (000578, W46-1: on the client, the host's Shepard copy fired its shotgun for as long as the client held fire on its
+// Garrus; ShotCount rose 1..7 in a 2.5 s hold, no replay, its Controller our PC): BioPawn.Tick (SFXGame.txt 79368) runs
+// HandleWeaponFiring when the pawn's Controller is a local PC and starts the weapon on Controller.bFire. PlayerController.Possess
+// unpossesses only the new pawn's old controller, never the PC's old pawn (Engine.txt), so the copy's field stays our PC (and
+// the hand-back relies on that, see the ME1 v0.20.17 note). The field is left alone; the copy's BioPawn.Tick (its only work:
+// no SFXGame pawn class overrides it) is dropped in the detour while we play our squadmate.
+void SquadManager::FireBlockTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* want = nullptr;
+    if (m_possessed && m_originalShepard && m_originalShepard != m_possessed && NetManager::Get().IsClient() &&
+        eb.IsLiveObject(m_originalShepard) && !eb.IsPendingKill(m_originalShepard) && eb.IsA(m_originalShepard, "BioPawn"))
+        want = m_originalShepard;
+    // v0.18.89 (6 Nov session, problem 11: Player 2's screen flashed red while the host was hit): SFXPawn_Player.PlayHit plays
+    // the damage type's frame-buffer effect, force feedback and hit sounds for its Controller when IsLocallyControlled(), and our
+    // copy of the host's Shepard still names our PC. That copy's health is the host's (field writes), so it takes no damage here
+    // while we play our squadmate (Actor.bCanBeDamaged, as the game's own bIgnoreDamage custom actions do); put back after.
+    if (want != m_noFireShepard && m_noFireShepard && eb.IsLiveObject(m_noFireShepard) && !eb.IsPendingKill(m_noFireShepard)) {
+        if (m_noDamageWasOn) Field<uint32_t>(m_noFireShepard, Actor_Flags260) |= Actor_bCanBeDamaged;
+    }
+    if (want) {
+        uint32_t& f = Field<uint32_t>(want, Actor_Flags260);
+        if (want != m_noFireShepard) m_noDamageWasOn = (f & Actor_bCanBeDamaged) != 0;
+        f &= ~Actor_bCanBeDamaged;
+    }
+    if (want != m_noFireShepard) {
+        if (want) {
+            Parms::PawnStopFire sf{ 0 };
+            eb.Call(want, "StopFire", "Pawn", &sf);                    // a fire held as we took control ends here
+            if (m_noFireLogs < 10) { ++m_noFireLogs; Log("SquadManager: " + eb.NameWithNumber(want) + " (still Controller " + eb.NameWithNumber(Field<UObject*>(want, Pawn_Controller)) + ") won't fire on our fire input (and takes no damage here) while we play " + eb.NameWithNumber(m_possessed)); }
+        } else if (m_noFireShepard && m_noFireLogs < 10) {
+            ++m_noFireLogs;
+            Log("SquadManager: Shepard's copy fires on our input again (we play it or nothing)");
+        }
+        m_noFireShepard = want;
+    }
+    EngineHook::BlockFireInput(want);
+}
+
+void SquadManager::Tick() {
+    FireBlockTick();                             // v0.18.47 (W46-1): every tick, also without a session (then none)
+    AnimCheckTick(EngineBridge::NowMs());        // v0.18.6 (T3): also without a session
+    if (NetManager::Get().IsActive() && EngineBridge::Get().InGame()) ClaimAnimWatch();   // v0.18.8b (22c M2)
+    if (NetManager::Get().IsActive() && EngineBridge::Get().InGame() && EngineBridge::Get().WorldSettled()) {
+        MatineeLeftoverTick(EngineBridge::NowMs());   // v0.18.15 (L4.1)
+        AnimSnapshotTick(EngineBridge::NowMs());      // v0.18.34 (H3)
+        HenchCooldownTick(EngineBridge::NowMs());     // v0.18.53 (D6)
+        LoopHoldTick(EngineBridge::NowMs());          // v0.18.28 (A2)
+    }
+    SquadWatchTick(EngineBridge::NowMs());       // v0.10.3: also without a session
+    StoryWatchTick(EngineBridge::NowMs());       // v0.13.0 probe, also without a session
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.InGame()) WeaponLightsTick(EngineBridge::NowMs());   // v0.18.10 (B3): also drops the copies after a session
+    if (!NetManager::Get().IsActive() || !eb.InGame()) return;
+    const double now = EngineBridge::NowMs();
+    if (NetManager::Get().IsHost()) HostTick(now); else ClientTick(now);
+}
+
+void SquadManager::HostTick(double now) {
+    LevelUpWatch(now);                           // v0.18.22 (S12.1)
+    if (now - m_lastAvailMs > 1000.0) { m_lastAvailMs = now; RefreshAvailable(); }
+    HostSpecialTick();
+    HostClaimWatch(now);                         // v0.9.0 (5.2)
+    HostStoryBorrowTick(now);                    // v0.13.0 (stage 9 §1)
+    HeavyCleanupTick(now);                       // v0.18.116 (QA 001106/001109: only clients ran it, so the host's Garrus kept the flamethrower)
+    HeavyPutDownTick(now);                       // v0.21.4 (A2)
+
+    // Claimed companions present in this world become puppets of their player (v0.7.0: not during a
+    // special section, when clients watch and their squadmates fight under the host's AI; v0.13.0: not
+    // while the story borrows them).
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s)) continue;
+        if (APawn* p = FindCompanion(m_claims[s])) SetPuppetAI(p, m_hostSpecialMode == 0 && !m_lend[s].active);
+    }
+
+    SendLocalTransform(now);
+    SendLentTransforms(now);                     // v0.13.0
+    ApplyRemoteTransforms(now);
+    HostDownedTick(now);
+    if (m_rosterDirty || now - m_lastRosterMs > 2000.0) { m_lastRosterMs = now; m_rosterDirty = false; BroadcastRoster(); }
+    if (now - m_lastVitalsMs > 250.0) { m_lastVitalsMs = now; BroadcastVitals(); }
+}
+
+// v0.7.0 (roadmap item 21): special gameplay sections. The host's game mode says when Shepard drives a
+// turret or vehicle, pilots an Atlas, limps through the Priority: Earth ending or faces the Illusive Man.
+// Clients can't follow those, so they watch the host and their squadmates fight under the host's AI.
+// Every mode change in a mission is logged, which builds the per-mission inventory while playing.
+static const char* SpecialModeName(int mode) {
+    switch (mode) {
+    case 1: return "vehicle or turret";
+    case 2: return "Atlas mech";
+    case 6: return "injured Shepard";
+    case 19: return "Illusive Man";
+    default: return nullptr;
+    }
+}
+
+std::string SquadManager::HostSpecialSection() const {
+    const char* n = SpecialModeName(m_hostSpecialMode);
+    return n ? n : "";
+}
+
+void SquadManager::HostSpecialTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.InMission() ? eb.CurrentGameMode() : -1;
+    if (mode != m_lastHostMode) {
+        if (eb.InMission() && mode >= 0) LogDebug("SquadManager: host game mode " + std::to_string(mode) + " on " + eb.MapName());
+        m_lastHostMode = mode;
+    }
+    const uint8_t special = SpecialModeName(mode) ? static_cast<uint8_t>(mode) : 0;
+    if (special == m_hostSpecialMode) return;
+    Log(special ? "SquadManager: host special section: " + std::string(SpecialModeName(special)) + " (game mode " +
+                      std::to_string(special) + ") on " + eb.MapName() + "; clients watch, their squadmates use AI"
+                : "SquadManager: host special section ended (" + HostSpecialSection() + "); clients take their squadmates back");
+    m_hostSpecialMode = special;
+    m_rosterDirty = true;
+    // Stale client transforms must not freeze the squadmates again (ApplyRemoteTransforms skips them too).
+    if (special) for (uint8_t s = 1; s < kMaxPlayers; ++s) { m_remote[s].Reset(); m_remoteRecvMs[s] = 0; }
+}
+
+// v0.18.1: the custom action BioPawn.SpecialMoveTo would start for this reach spec, or -1 (not a traversal).
+static int TraversalAction(UObject* spec, UObject* start, UObject* end) {
+    EngineBridge& eb = EngineBridge::Get();
+    const char* cls = eb.Name(eb.ClassOf(spec));
+    auto top = [&](UObject* n, size_t off) { return (Field<uint32_t>(n, off) & 1u) != 0; };
+    if (!strcmp(cls, "MantleReachSpec")) {
+        if (eb.IsA(end, "MantleMarker")) return CustomAction_ClimbFromBottom;
+        if (eb.IsA(start, "MantleMarker")) return CustomAction_ClimbFromTop;
+        return CustomAction_LargeMantle;
+    }
+    if (!strcmp(cls, "SFXLargeMantleReachSpec")) return CustomAction_LargeMantle;
+    if (!strcmp(cls, "SFXLargeClimbReachSpec"))
+        return eb.IsA(start, "SFXNav_LargeClimbNode") && top(start, ClimbNode_Flags) ? CustomAction_ClimbFromTop : CustomAction_ClimbFromBottom;
+    if (!strcmp(cls, "SFXJumpDownReachSpec"))
+        return eb.IsA(start, "SFXNav_JumpDownNode") && top(start, JumpDownNode_Flags) ? CustomAction_JumpDown : -1;
+    if (!strcmp(cls, "SFXLadderReachSpec"))
+        return eb.IsA(start, "SFXNav_LadderNode") && top(start, LadderNode_Flags) ? CustomAction_LadderDown : CustomAction_LadderUp;
+    if (!strcmp(cls, "SFXClimbWallReachSpec"))
+        return eb.Location(static_cast<AActor*>(start)).Z < eb.Location(static_cast<AActor*>(end)).Z ? CustomAction_ClimbWallUp : CustomAction_ClimbWallDown;
+    // v0.18.4 (WORKLIST_2026-10-20d S6): gaps, boosts and leaps, as SpecialMoveTo_GapJump / _Boost / _Leap start them
+    if (!strcmp(cls, "SFXJumpReachSpec")) return CustomAction_GapJump;
+    if (!strcmp(cls, "SFXBoostReachSpec"))
+        return eb.IsA(start, "SFXNav_BoostNode") && top(start, BoostNode_Flags) ? CustomAction_BoostDown : CustomAction_BoostUp;
+    if (!strcmp(cls, "SFXLargeBoostReachSpec"))
+        return eb.Location(static_cast<AActor*>(start)).Z > eb.Location(static_cast<AActor*>(end)).Z ? CustomAction_BoostDown : CustomAction_BoostUp;
+    if (!strcmp(cls, "SFXLeapReachSpecHumanoid")) return CustomAction_LeapHumanoid;
+    if (!strcmp(cls, "SFXLeapReachSpecLarge")) return CustomAction_LeapLarge;
+    return -1;
+}
+
+void SquadManager::ProbeTraversal(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed ? m_possessed : eb.PlayerPawn();
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!me || !objs || !objs->Data) { Log("SquadManager: traversal: no pawn"); return; }
+    UClass* mantleCls = eb.FindClass("SFXNav_LargeMantleNode");
+    UClass* climbCls = eb.FindClass("SFXNav_LargeClimbNode");
+    const FVector at = eb.Location(me);
+    struct N { UObject* node; UObject* dest; float d; bool mantle; };
+    std::vector<N> nodes;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.IsPendingKill(o)) continue;
+        const bool mantle = mantleCls && eb.IsA(o, mantleCls);
+        if (!mantle && !(climbCls && eb.IsA(o, climbCls))) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+        UObject* dest = Field<UObject*>(o, mantle ? MantleNode_MantleDest : ClimbNode_ClimbDest);
+        if (!dest || eb.IsPendingKill(dest)) continue;
+        nodes.push_back({ o, dest, (eb.Location(static_cast<AActor*>(o)) - at).Size(), mantle });
+    }
+    std::sort(nodes.begin(), nodes.end(), [](const N& a, const N& b) { return a.d < b.d; });
+    std::string list;
+    for (size_t i = 0; i < nodes.size() && i < 5; ++i)
+        list += "\n    " + eb.NameWithNumber(nodes[i].node) + " " + std::to_string(static_cast<int>(nodes[i].d)) + " units -> " + eb.NameWithNumber(nodes[i].dest);
+    Log("SquadManager: traversal: " + std::to_string(nodes.size()) + " large mantle/climb nodes with a destination; nearest to " + eb.NameWithNumber(me) + ":" + list +
+        " (the action key also takes MantleMarker, jump-down, ladder and wall-climb paths; `traversal try` tries it)");
+    if (args == "try") { TryTraversal(me); return; }
+    // v0.18.52 (000623: W51-2 needs a start at SFXNav_JumpDownNode_8's ledge): "goto <nav point>" puts us at that point's path
+    const std::string want = args.rfind("goto ", 0) == 0 ? args.substr(5) : std::string();
+    if (args != "goto" && want.empty()) return;
+    if (nodes.empty() || !want.empty()) {
+        // v0.18.1: no large nodes (Save_0009): the nearest nav point with a climb/mantle/ladder/jump-down spec.
+        UClass* navCls = eb.FindClass("NavigationPoint");
+        UObject* bestStart = nullptr;
+        UObject* bestEnd = nullptr;
+        UObject* bestSpec = nullptr;
+        float bestD = 6000.0f;
+        for (int i = 0; navCls && i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, navCls) || eb.IsPendingKill(o) || Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+            if (!want.empty() && eb.NameWithNumber(o) != want) continue;
+            const float d = (eb.Location(static_cast<AActor*>(o)) - at).Size();
+            if (want.empty() && d >= bestD) continue;
+            auto& specs = Field<TArray<UObject*>>(o, NavPoint_PathList);
+            for (int k = 0; specs.Data && k < std::min(specs.Count, 64); ++k) {
+                UObject* spec = specs.Data[k];
+                if (!spec || eb.IsPendingKill(spec)) continue;
+                UObject* end = Field<UObject*>(spec, ReachSpec_EndActor);
+                if (!end || eb.IsPendingKill(end) || !eb.IsA(end, "Actor") || TraversalAction(spec, o, end) < 0) continue;
+                bestStart = o; bestEnd = end; bestSpec = spec; bestD = d;
+                break;
+            }
+        }
+        if (!bestStart) {
+            Log(want.empty() ? std::string("SquadManager: traversal goto: no climb/mantle/ladder/jump-down path within 6000 units")
+                             : "SquadManager: traversal goto: no nav point " + want + " in this world with a climb/mantle/ladder/jump path");
+            return;
+        }
+        const FVector n = eb.Location(static_cast<AActor*>(bestStart));
+        FVector dir = eb.Location(static_cast<AActor*>(bestEnd)) - n;
+        dir.Z = 0.0f;
+        const float len = std::max(dir.Size2D(), 1.0f);
+        const FVector spot(n.X - dir.X / len * 30.0f, n.Y - dir.Y / len * 30.0f, n.Z + 20.0f);
+        const int32_t yaw = static_cast<int32_t>(std::atan2(dir.Y, dir.X) * (65536.0 / 6.283185307179586));
+        Parms::SetLocation loc{ { spot.X, spot.Y, spot.Z }, 0, 0 };
+        eb.Call(me, "SetLocation", "Actor", &loc);
+        Parms::SetRotation r{ { 0, yaw, 0 }, 0 };
+        eb.Call(me, "SetRotation", "Actor", &r);
+        if (UObject* pc = eb.PC()) eb.Call(pc, "SetRotation", "Actor", &r);
+        Log("SquadManager: traversal goto: " + eb.NameWithNumber(me) + " put at " + eb.NameWithNumber(bestStart) + " (" + eb.Name(eb.ClassOf(bestSpec)) +
+            " to " + eb.NameWithNumber(bestEnd) + ", " + std::to_string(static_cast<int>(bestD)) + " units away): " + (loc.ReturnValue ? "OK" : "SetLocation refused"));
+        return;
+    }
+    const FVector n = eb.Location(static_cast<AActor*>(nodes[0].node));
+    FVector dir = eb.Location(static_cast<AActor*>(nodes[0].dest)) - n;
+    dir.Z = 0.0f;
+    const float len = std::max(dir.Size2D(), 1.0f);
+    const FVector spot(n.X - dir.X / len * 60.0f, n.Y - dir.Y / len * 60.0f, n.Z + 20.0f);
+    const int32_t yaw = static_cast<int32_t>(std::atan2(dir.Y, dir.X) * (65536.0 / 6.283185307179586));
+    Parms::SetLocation loc{ { spot.X, spot.Y, spot.Z }, 0, 0 };
+    eb.Call(me, "SetLocation", "Actor", &loc);
+    Parms::SetRotation r{ { 0, yaw, 0 }, 0 };
+    eb.Call(me, "SetRotation", "Actor", &r);
+    if (UObject* pc = eb.PC()) eb.Call(pc, "SetRotation", "Actor", &r);
+    Log("SquadManager: traversal goto: " + eb.NameWithNumber(me) + " put 60 units before " + eb.NameWithNumber(nodes[0].node) + " facing " +
+        eb.NameWithNumber(nodes[0].dest) + ": " + (loc.ReturnValue ? "OK" : "SetLocation refused"));
+}
+
+// v0.18.49 (the 2 Nov session, "back against the wall then releases"): in cover the pawn faces out of the wall, so its yaw
+// pointed every search away from the climb; the camera (the PlayerController's rotation) looks where the player means to go.
+static FVector ViewFacing(APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    const FRotator r = pc && eb.IsLiveObject(pc) ? eb.Rotation(static_cast<AActor*>(pc)) : eb.Rotation(me);
+    const double yaw = r.Yaw * (6.283185307179586 / 65536.0);
+    return FVector(static_cast<float>(std::cos(yaw)), static_cast<float>(std::sin(yaw)), 0.0f);
+}
+
+// v0.18.49: whether this pawn has a class for custom action `ca` (a henchman has no ClimbFromTop, 34)
+static bool HasCustomAction(APawn* me, int ca) {
+    auto& classes = Field<TArray<UObject*>>(me, BioPawn_CustomActionClasses);
+    return classes.Data && ca >= 0 && ca < classes.Count && classes.Data[ca];
+}
+
+// v0.18.49: our traversal is over (finished, replaced or refused): the PC keeps no stale path. SFXCustomAction_ReachSpecMove.
+// InternalCanDoCustomAction (SFXGame.txt 163002) takes Controller.CurrentPath as its MovementPath when it has none, so the
+// game's own cover climb on the next press ran our last path (2 Nov 21:49:11: the path back down from MantleMarker_82).
+void SquadManager::ClearOurClimb(APawn* me) {
+    (void)me;
+    if (UObject* pc = EngineBridge::Get().PC()) {
+        if (!m_ourClimbSpec || Field<UObject*>(pc, Controller_CurrentPath) == m_ourClimbSpec) {
+            Field<UObject*>(pc, Controller_CurrentPath) = nullptr;
+            Field<UObject*>(pc, Controller_MoveTarget) = nullptr;
+        }
+    }
+    m_ourClimbSpec = nullptr;
+    m_ourClimbEnd = nullptr;
+    m_ourClimbAtMs = 0;
+    m_ourClimbAction = 0;
+}
+
+// v0.18.1 (X18): any traversal the AI would take from here. BioPawn.SpecialMoveTo picks the move from the class of the
+// reach spec it is on (Controller.CurrentPath) and starts a custom action; the special-move functions themselves need an
+// SFXAI_Core controller, so we do their part for the PlayerController: CurrentPath, MoveTarget, the custom action.
+bool SquadManager::TryTraversal(APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UClass* navCls = eb.FindClass("NavigationPoint");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!pc || !objs || !objs->Data || !navCls) return false;
+    // v0.18.4 (S6) started the game's cover mantle / climb (custom action 31 / 33) here with no path; v0.18.49: removed. The
+    // henchman's classes for those ids are reach-spec moves (SFXCustomAction_ReachSpecMove), which need the path below.
+    ClearOurClimb(me);
+    const FVector at = eb.Location(me);
+    const FVector facing = ViewFacing(me);     // v0.18.49: the camera's direction (in cover the pawn faces out of the wall)
+    struct Cand { UObject* spec; UObject* start; UObject* end; int ca; float d; float len; };
+    std::vector<Cand> cands;                    // v0.18.49: every usable path in front, nearest first (a refused one tries the next)
+    std::string missing;                        // v0.18.49: paths this pawn has no custom action for (left out)
+    std::string passed;                         // v0.18.50: paths whose start is behind us or whose end we're nearer (left out)
+    std::string farDrops;                       // v0.18.51: jump-downs whose ledge is over 100 units away (left out)
+    const float range = 250.0f;                 // v0.18.4 (S6): was 150 units and 45 degrees
+    int starts = 0;
+    std::string unused;                         // v0.18.4 (S6): custom paths here we don't take (logged)
+    std::string behind;                         // v0.18.6 (T6): usable paths here that don't point where we face
+    std::string tooShort;                       // v0.18.22 (S11.2): paths whose ends are under 48 units apart
+    UClass* customSpec = eb.FindClass("SFXCustomReachSpec");
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, navCls) || eb.IsPendingKill(o)) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+        const FVector n = eb.Location(static_cast<AActor*>(o));
+        const FVector d = n - at;
+        if (std::fabs(d.Z) > 150.0f || d.Size2D() >= range) continue;
+        ++starts;
+        auto& specs = Field<TArray<UObject*>>(o, NavPoint_PathList);
+        for (int k = 0; specs.Data && k < std::min(specs.Count, 64); ++k) {
+            UObject* spec = specs.Data[k];
+            if (!spec || eb.IsPendingKill(spec)) continue;
+            UObject* end = Field<UObject*>(spec, ReachSpec_EndActor);
+            if (!end || eb.IsPendingKill(end) || !eb.IsA(end, "Actor")) continue;
+            const int ca = TraversalAction(spec, o, end);
+            if (ca < 0) {
+                const std::string c = eb.Name(eb.ClassOf(spec));
+                if (customSpec && eb.IsA(spec, customSpec) && unused.find(c) == std::string::npos && unused.size() < 200) unused += (unused.empty() ? "" : ", ") + c;
+                continue;
+            }
+            // v0.18.22 (WORKLIST_2026-10-27 S11.2, 21:18 outside the cafeteria: SFXNav_JumpNode_15 -> _14 started custom
+            // action 28 and ended in 1 s with no move): a path whose ends are this close goes nowhere
+            const float specLen = (eb.Location(static_cast<AActor*>(end)) - n).Size();
+            if (specLen < 48.0f) {
+                if (tooShort.size() < 200) tooShort += (tooShort.empty() ? "" : ", ") + eb.NameWithNumber(o) + " -> " + eb.NameWithNumber(end) +
+                                                       " (" + std::to_string(static_cast<int>(specLen)) + " units)";
+                continue;
+            }
+            FVector dir = eb.Location(static_cast<AActor*>(end)) - n;
+            dir.Z = 0.0f;
+            const float len = dir.Size2D();
+            if (len > 1.0f && (dir.X * facing.X + dir.Y * facing.Y) / len < 0.5f) {   // within 60 degrees of facing (straight up/down: any)
+                // v0.18.6 (T6, the cafeteria wall that jumps one way only): the paths here that point elsewhere are named
+                if (behind.size() < 300) {
+                    const double deg = std::acos(std::max(-1.0f, std::min(1.0f, (dir.X * facing.X + dir.Y * facing.Y) / len))) * 57.29578;
+                    behind += (behind.empty() ? "" : ", ") + std::string(eb.Name(eb.ClassOf(spec))) + " " + eb.NameWithNumber(o) + " -> " +
+                              eb.NameWithNumber(end) + " (" + std::to_string(static_cast<int>(deg)) + " deg off)";
+                }
+                continue;
+            }
+            // v0.18.49 (2 Nov 21:49:09/:14: MantleMarker_82 -> CoverSlotMarker_365, the way back down, refused twice with "this
+            // pawn has no custom action 34" and took the press): a path this pawn can't take is left out
+            if (!HasCustomAction(me, ca)) {
+                if (missing.size() < 200) missing += (missing.empty() ? "" : ", ") + eb.NameWithNumber(o) + " -> " + eb.NameWithNumber(end) +
+                                                     " (custom action " + std::to_string(ca) + ")";
+                continue;
+            }
+            // v0.18.50 (000617 00:32:10: on top, a press re-took CoverSlotMarker_369 -> MantleMarker_84, the wall just climbed,
+            // its start 99 units behind her): a path whose start is behind us (past 40 units) or whose end is nearer than its
+            // start is one we've already taken
+            {
+                const float ds = d.Size2D();
+                FVector de = eb.Location(static_cast<AActor*>(end)) - at;
+                de.Z = 0.0f;
+                const bool startBehind = ds > 40.0f && (d.X * facing.X + d.Y * facing.Y) < 0.0f;
+                if (startBehind || de.Size2D() < ds) {
+                    if (passed.size() < 200) passed += (passed.empty() ? "" : ", ") + eb.NameWithNumber(o) + " -> " + eb.NameWithNumber(end) +
+                                                       " (start " + std::to_string(static_cast<int>(ds)) + (startBehind ? " units behind" : " units away") +
+                                                       ", end " + std::to_string(static_cast<int>(de.Size2D())) + ")";
+                    continue;
+                }
+            }
+            // v0.18.51 (000620: on top, a press took SFXNav_JumpDownNode_8 -> _9 151 units away and put Liara back on the floor):
+            // a jump down is taken only at its ledge
+            if (ca == CustomAction_JumpDown && d.Size2D() > 100.0f) {
+                if (farDrops.size() < 200) farDrops += (farDrops.empty() ? "" : ", ") + eb.NameWithNumber(o) + " -> " + eb.NameWithNumber(end) +
+                                                       " (" + std::to_string(static_cast<int>(d.Size2D())) + " units)";
+                continue;
+            }
+            cands.push_back({ spec, o, end, ca, d.Size2D(), specLen });
+        }
+    }
+    if (cands.empty()) {
+        Log("SquadManager: no climb, mantle, ladder, jump, boost or leap path within 250 units in front of " + eb.NameWithNumber(me) +
+            " (" + std::to_string(starts) + " nav points near" + (unused.empty() ? "" : "; custom paths here we don't take: " + unused) +
+            (behind.empty() ? "" : "; paths here that point elsewhere: " + behind) + (tooShort.empty() ? "" : "; paths too short to take: " + tooShort) +
+            (missing.empty() ? "" : "; paths this pawn has no move for: " + missing) +
+            (passed.empty() ? "" : "; paths already behind us: " + passed) +
+            (farDrops.empty() ? "" : "; jump-downs too far from their ledge: " + farDrops) + ")");
+        return false;
+    }
+    if (!passed.empty()) Log("SquadManager: paths left out for " + eb.NameWithNumber(me) + " (already behind us): " + passed);
+    if (!farDrops.empty()) Log("SquadManager: jump-downs left out for " + eb.NameWithNumber(me) + " (over 100 units from their ledge): " + farDrops);
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d < b.d; });
+    for (size_t i = 0; i < cands.size() && i < 3; ++i) {
+        const Cand& c = cands[i];
+        Field<UObject*>(pc, Controller_CurrentPath) = c.spec;
+        Field<UObject*>(pc, Controller_MoveTarget) = c.end;
+        Parms::StartCustomAction s{ c.ca, nullptr, 0u, 0, 0u };
+        eb.Call(me, "StartCustomAction", "BioPawn", &s);
+        Log("SquadManager: " + eb.NameWithNumber(me) + " takes " + eb.Name(eb.ClassOf(c.spec)) + " " + eb.NameWithNumber(c.start) + " -> " +
+            eb.NameWithNumber(c.end) + " (" + std::to_string(static_cast<int>(c.d)) + " units from us, " + std::to_string(static_cast<int>(c.len)) +
+            " long; custom action " + std::to_string(c.ca) + "): " +
+            (s.ReturnValue ? "started" : "refused (" + WhyActionRefused(me, c.ca) + ")"));
+        if (s.ReturnValue) {
+            m_ourClimbSpec = c.spec;
+            m_ourClimbEnd = c.end;
+            m_ourClimbAtMs = EngineBridge::NowMs();
+            m_ourClimbAction = c.ca;
+            return true;
+        }
+        Field<UObject*>(pc, Controller_CurrentPath) = nullptr;    // v0.18.49: never leave a refused path behind
+        Field<UObject*>(pc, Controller_MoveTarget) = nullptr;
+    }
+    return false;
+}
+
+// v0.18.8b (WORKLIST_2026-10-22c M1): why BioPawn.StartCustomAction said no, from what can be read: no class for that
+// action on this pawn, busy with another, the cover it needs, its physics.
+std::string SquadManager::WhyActionRefused(APawn* me, int ca) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "BioPawn")) return "no pawn";
+    auto& classes = Field<TArray<UObject*>>(me, BioPawn_CustomActionClasses);
+    if (!classes.Data || ca < 0 || ca >= classes.Count || !classes.Data[ca]) return "this pawn has no custom action " + std::to_string(ca);
+    std::string why;
+    const int busy = Field<int32_t>(me, BioPawn_CurrentCustomAction);
+    if (busy) why = "busy with custom action " + std::to_string(busy);
+    const uint8_t cover = Field<uint8_t>(me, BioPawn_CoverType);
+    const bool inCover = Field<UObject*>(me, BioPawn_CurrentLink) != nullptr;
+    why += std::string(why.empty() ? "" : ", ") + (inCover ? "cover type " + std::to_string(cover) : std::string("not in cover"));
+    why += ", physics " + std::to_string(Field<uint8_t>(me, Actor_Physics)) + ", class " + eb.Name(classes.Data[ca]);
+    return why;
+}
+
+// v0.18.6 (T6): the end of the nearest mantle or climb path in front of the pawn (the reach specs a cover climb uses).
+UObject* SquadManager::FindTraversalEnd(APawn* me, float range, std::string* what) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* navCls = eb.FindClass("NavigationPoint");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!navCls || !objs || !objs->Data) return nullptr;
+    const FVector at = eb.Location(me);
+    const FVector facing = ViewFacing(me);     // v0.18.49: in cover the pawn faced out of the wall ("no climb or mantle end near")
+    UObject* best = nullptr;
+    float bestD = range;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, navCls) || eb.IsPendingKill(o) || Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+        const FVector n = eb.Location(static_cast<AActor*>(o));
+        if (std::fabs(n.Z - at.Z) > 200.0f || (n - at).Size2D() >= bestD) continue;
+        auto& specs = Field<TArray<UObject*>>(o, NavPoint_PathList);
+        for (int k = 0; specs.Data && k < std::min(specs.Count, 64); ++k) {
+            UObject* spec = specs.Data[k];
+            if (!spec || eb.IsPendingKill(spec)) continue;
+            const char* cls = eb.Name(eb.ClassOf(spec));
+            if (!strstr(cls, "Mantle") && !strstr(cls, "Climb")) continue;
+            UObject* end = Field<UObject*>(spec, ReachSpec_EndActor);
+            if (!end || eb.IsPendingKill(end) || !eb.IsA(end, "Actor")) continue;
+            FVector dir = eb.Location(static_cast<AActor*>(end)) - at;
+            // v0.18.8b (WORKLIST_2026-10-22c M1, "the second level climb glitches down to before the first"): a mantle or
+            // climb goes up or across, never down; an end below us is the level we climbed from
+            if (dir.Z < -40.0f) continue;
+            dir.Z = 0.0f;
+            const float len = dir.Size2D();
+            if (len < 40.0f || (dir.X * facing.X + dir.Y * facing.Y) / len < 0.5f) continue;   // ahead of us, not where we stand
+            best = end;
+            bestD = (n - at).Size2D();
+            if (what) *what = eb.NameWithNumber(end) + " (" + cls + " from " + eb.NameWithNumber(o) + ")";
+        }
+    }
+    return best;
+}
+
+void SquadManager::TraversalWatch(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed;
+    if (!me || eb.IsPendingKill(me) || !eb.IsA(me, "BioPawn")) { m_lastAction = -1; m_pressAtMs = 0; m_wasFalling = false; return; }
+    const int32_t action = Field<int32_t>(me, BioPawn_CurrentCustomAction);
+    auto state = [&]() {
+        char b[200];
+        const FVector v = eb.Velocity(me);
+        const FVector at = eb.Location(me);              // v0.18.114 (S6)
+        snprintf(b, sizeof(b), "physics %u, speed %.0f, %s, custom action %d, at %.0f %.0f %.0f", static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)),
+                 v.Size(), Field<UObject*>(me, BioPawn_CurrentLink) ? "in cover" : "not in cover", action, at.X, at.Y, at.Z);
+        return std::string(b);
+    };
+    // v0.18.53 (3 Nov session A2/A3, "crouch, then teleport": 11 of 20 mantles moved 0 units in 1 s and were finished by hand):
+    // a climb with bAlignPawnBeforeMove first asks the controller for a precise move to the path's start
+    // (SFXCustomAction_ProceduralMoveBase.StartCustomAction -> PreAlignPawnLocation -> SetReachPreciseDestination), and only
+    // its ReachedPrecisePosition event plays the start animation (SFXGame.txt 162558). Our PlayerController never makes that
+    // AI move, so 150 ms into our own climb, still in its sync stage, the pawn is put on the start and the event is called.
+    // v0.18.55 (000652: every kick was left out, "it is a SFXCustomAction_AIMantleUp, no ProceduralMoveBase"): a henchman's
+    // mantle is SFXGameContent's SFXCustomAction_SimpleMoveBase (AIMantleUp), which aligns the same way (StartCustomAction ->
+    // SetReachPreciseDestination(MovementPath.Start), a 3 s DestTimeout, ReachedPrecisePosition -> PlayStartAnimation). Only
+    // starts 0 units off played (366/370/371); 364, 5 units off, stood 1 s. Its start animation sets MovePhysics, so a pawn
+    // without it has not started yet.
+    // Two steps: at 150 ms the pawn is put on the start and turned toward the end (the game's own precise-move check may then
+    // pass, as for the 0-unit starts); at 450 ms, if the start animation still hasn't played, ReachedPrecisePosition is called.
+    // v0.18.56 (000659: the 0-unit starts were still at physics 1 at 455 ms, as the action turns the pawn for 0.5 s first
+    // (SetFacePreciseRotation(..., 0.5)), and 364's climb, started at 465 ms, was cut by the 1 s hand-finish check 0.55 s later):
+    // step 2 runs at 700 ms, and the hand-finish check counts its second from step 2.
+    const bool alignStep1 = !m_alignKicked && now - m_ourClimbAtMs > 150.0;
+    const bool alignStep2 = m_alignKicked && !m_alignCalled && now - m_ourClimbAtMs > 700.0;
+    if (m_ourClimbSpec && action == m_ourClimbAction && action != 0 && (alignStep1 || alignStep2)) {
+        if (alignStep1) m_alignKicked = true;
+        else m_alignCalled = true;
+        auto& acts = Field<TArray<UObject*>>(me, BioPawn_CustomActions);
+        UObject* ca = acts.Data && action < acts.Count ? acts.Data[action] : nullptr;
+        const bool live = ca && eb.IsLiveObject(ca);
+        const bool proc = live && eb.IsA(ca, "SFXCustomAction_ProceduralMoveBase");
+        const bool simple = live && !proc && eb.IsA(ca, "SFXCustomAction_SimpleMoveBase");
+        const bool align = proc ? (Field<uint32_t>(ca, ProcMove_Flags174) & ProcMove_bAlignPawnBeforeMove) != 0
+                         : simple ? (Field<uint32_t>(ca, SimpleMove_Flags144) & SimpleMove_bAlignPawnBeforeMove) != 0 : false;
+        const uint8_t movePhys = simple ? Field<uint8_t>(ca, SimpleMove_MovePhysics) : 0;
+        auto notStarted = [&]() {
+            if (proc) return Field<uint8_t>(ca, ProcMove_MoveStage) == ProcMove_StageSync;
+            return Field<uint8_t>(me, Actor_Physics) != movePhys;
+        };
+        char info[128] = "";
+        if (proc) snprintf(info, sizeof(info), " (%s, flags174 0x%08X, stage %u)", eb.Name(eb.ClassOf(ca)), Field<uint32_t>(ca, ProcMove_Flags174),
+                           static_cast<unsigned>(Field<uint8_t>(ca, ProcMove_MoveStage)));
+        else if (simple) snprintf(info, sizeof(info), " (%s, flags144 0x%08X, move physics %u, physics %u)", eb.Name(eb.ClassOf(ca)),
+                                  Field<uint32_t>(ca, SimpleMove_Flags144), static_cast<unsigned>(movePhys), static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)));
+        if ((proc || simple) && align && notStarted() && alignStep1) {
+            UObject* path = proc ? (eb.IsA(ca, "SFXCustomAction_ReachSpecMove") ? Field<UObject*>(ca, ReachSpecMove_MovementPath) : nullptr)
+                                 : Field<UObject*>(ca, SimpleMove_MovementPath);
+            UObject* start = path && eb.IsLiveObject(path) ? Field<UObject*>(path, ReachSpec_Start) : nullptr;
+            UObject* end = path && eb.IsLiveObject(path) ? Field<UObject*>(path, ReachSpec_EndActor) : nullptr;
+            std::string moved = "no start to stand on";
+            if (start && eb.IsLiveObject(start)) {
+                const FVector s = eb.Location(static_cast<AActor*>(start));
+                const FVector at = eb.Location(me);
+                const float d = (s - at).Size2D();
+                if (d < 1.0f) moved = "already on its start";
+                else if (d <= 120.0f) {
+                    Parms::SetLocation loc{ { s.X, s.Y, at.Z }, 0, 0 };
+                    eb.Call(me, "SetLocation", "Actor", &loc);
+                    moved = "put on its start (" + std::to_string(static_cast<int>(d)) + " units)" + (loc.ReturnValue ? "" : " REFUSED");
+                } else moved = "its start is " + std::to_string(static_cast<int>(d)) + " units away (left where it is)";
+                // the precise rotation the action asked for (SetFacePreciseRotation toward the path's end)
+                if (end && eb.IsLiveObject(end) && eb.IsA(end, "Actor")) {
+                    const FVector e = eb.Location(static_cast<AActor*>(end));
+                    const float yaw = std::atan2(e.Y - s.Y, e.X - s.X) * 32768.0f / 3.14159265f;
+                    FRotator r = eb.Rotation(me);
+                    Parms::SetRotation rp{ { r.Pitch, static_cast<int32_t>(yaw), r.Roll }, 0 };
+                    eb.Call(me, "SetRotation", "Actor", &rp);
+                }
+            }
+            if (m_alignLogs++ < 40)
+                Log("SquadManager: our " + eb.NameWithNumber(me) + "'s custom action " + std::to_string(action) + " waits for the AI's precise move to its start; " +
+                    moved + ", facing its end" + info);
+        } else if (alignStep2 && (proc || simple) && align) {
+            const bool waiting = notStarted();
+            if (waiting) eb.Call(ca, "ReachedPrecisePosition", proc ? "SFXCustomAction_ProceduralMoveBase" : "SFXCustomAction_SimpleMoveBase", nullptr);
+            if (m_climbSinceMs > 0 && !m_climbRescued) { m_climbSinceMs = now; m_climbFrom = eb.Location(me); }   // v0.18.56
+            if (m_alignLogs++ < 40)
+                Log("SquadManager: our " + eb.NameWithNumber(me) + "'s custom action " + std::to_string(action) + " at " +
+                    std::to_string(static_cast<int>(now - m_ourClimbAtMs)) + " ms: " +
+                    (waiting ? std::string("still not started, ReachedPrecisePosition called: ") + (notStarted() ? "it still hasn't started" : "its animation starts")
+                             : std::string("its start animation played by itself")) + info);
+        } else if (alignStep1 && m_alignLogs++ < 40) {
+            // v0.18.54 (000647, W53-4: no kick line in 4 climbs): say which check left the kick out
+            std::string why;
+            if (!acts.Data) why = "the pawn has no CustomActions array";
+            else if (action >= acts.Count) why = "action " + std::to_string(action) + " is past its CustomActions array (" + std::to_string(acts.Count) + ")";
+            else if (!ca) why = "its CustomActions[" + std::to_string(action) + "] is empty";
+            else if (!live) why = "its CustomActions[" + std::to_string(action) + "] is no live object";
+            else if (!proc && !simple) why = "it is a " + std::string(eb.Name(eb.ClassOf(ca))) + ", neither ProceduralMoveBase nor SimpleMoveBase";
+            else if (!align) why = "bAlignPawnBeforeMove is off";
+            else why = "its start animation already plays";
+            Log("SquadManager: our " + eb.NameWithNumber(me) + "'s custom action " + std::to_string(action) + " at " +
+                std::to_string(static_cast<int>(now - m_ourClimbAtMs)) + " ms: no precise-move kick: " + why + info);
+        }
+    }
+    if (action == 0) { m_alignKicked = false; m_alignCalled = false; }
+    // v0.18.6 (T6): a cover mantle or climb that doesn't move our squadmate within 0.7 s (its body stance didn't play, or
+    // its root motion didn't take under a PlayerController) is finished by hand: onto the nav point the climb leads to.
+    if ((action == CustomAction_CoverMantle || action == CustomAction_CoverClimb) && action != m_lastAction) {
+        m_climbFrom = eb.Location(me);
+        m_climbSinceMs = now;
+        m_climbRescued = false;
+    }
+    // v0.18.8b (22c M1): 1 s (was 0.7 s; our input watchdog no longer resets the climb's own move block mid-climb)
+    if ((action == CustomAction_CoverMantle || action == CustomAction_CoverClimb) && !m_climbRescued && m_climbSinceMs > 0 && now - m_climbSinceMs > 1000.0) {
+        m_climbRescued = true;
+        const float moved = (eb.Location(me) - m_climbFrom).Size();
+        if (moved < 20.0f) {
+            std::string what;
+            UObject* end = nullptr;
+            if (m_ourClimbEnd && eb.IsLiveObject(m_ourClimbEnd)) {      // v0.18.49: the end of the path we started
+                end = m_ourClimbEnd;
+                what = eb.NameWithNumber(end) + " (the end of our path)";
+            } else {
+                end = FindTraversalEnd(me, 300.0f, &what);
+            }
+            std::string result = "no climb or mantle end near to finish it on";
+            std::string stagePart;
+            {   // v0.18.54 (000647): the action object's stage when the hand finish comes
+                auto& acts = Field<TArray<UObject*>>(me, BioPawn_CustomActions);
+                UObject* ca = acts.Data && action < acts.Count ? acts.Data[action] : nullptr;
+                if (ca && eb.IsLiveObject(ca) && eb.IsA(ca, "SFXCustomAction_ProceduralMoveBase")) {
+                    char b[128];
+                    snprintf(b, sizeof(b), "%s stage %u, flags174 0x%08X; ", eb.Name(eb.ClassOf(ca)),
+                             static_cast<unsigned>(Field<uint8_t>(ca, ProcMove_MoveStage)), Field<uint32_t>(ca, ProcMove_Flags174));
+                    stagePart = b;
+                }
+                else if (ca && eb.IsLiveObject(ca) && eb.IsA(ca, "SFXCustomAction_SimpleMoveBase")) {
+                    char b[128];
+                    snprintf(b, sizeof(b), "%s flags144 0x%08X, move physics %u; ", eb.Name(eb.ClassOf(ca)),
+                             Field<uint32_t>(ca, SimpleMove_Flags144), static_cast<unsigned>(Field<uint8_t>(ca, SimpleMove_MovePhysics)));
+                    stagePart = b;
+                }
+            }
+            if (end) {
+                const FVector to = eb.Location(static_cast<AActor*>(end));
+                Parms::NoParms np{};
+                eb.Call(me, "EndCustomAction", "BioPawn", &np);
+                Parms::SetLocation loc{ { to.X, to.Y, to.Z + 10.0f }, 0, 0 };
+                eb.Call(me, "SetLocation", "Actor", &loc);
+                Parms::SetPhysics ph{ PHYS_Falling, {} };
+                eb.Call(me, "SetPhysics", "Actor", &ph);
+                result = std::string("finished it by hand onto ") + what + ": " + (loc.ReturnValue ? "OK" : "SetLocation refused");
+            }
+            Log("SquadManager: our " + eb.NameWithNumber(me) + "'s custom action " + std::to_string(action) + " moved it " +
+                std::to_string(static_cast<int>(moved)) + " units in 1 s (" + AnimState(me) + "); " + stagePart + result);
+        }
+    }
+    // v0.18.49 (the 2 Nov session: 15 times the game's own custom action 33 started 9 ms after a press in cover and moved
+    // Kaidan 0-1 units): the PC has no path of its own, so that climb ran on whatever path we had left (or none). The game's
+    // own climb is replaced by ours, with a path in front of the camera.
+    // v0.18.53 (3 Nov session A6, "a running gap jump falls": 18:44:21 and 18:47:52 in 710Chase the game itself started custom
+    // action 46 (LadderUp) on our sprinting Kaidan, flew it 3 s and dropped it): ladders and wall climbs are the same
+    // SFXCustomAction_ReachSpecMove on the PC's stale path, so they are replaced too.
+    if ((action == CustomAction_CoverMantle || action == CustomAction_CoverClimb || action == CustomAction_ClimbFromTop ||
+         action == CustomAction_LadderUp || action == CustomAction_LadderDown || action == CustomAction_ClimbWallUp ||
+         action == CustomAction_ClimbWallDown) &&
+        m_lastAction == 0 && !(m_ourClimbSpec && now - m_ourClimbAtMs < 150.0)) {
+        UObject* pc = eb.PC();
+        UObject* path = pc ? Field<UObject*>(pc, Controller_CurrentPath) : nullptr;
+        if (m_gameClimbLogs < 30)
+            Log("SquadManager: the game started custom action " + std::to_string(action) + " on our " + eb.NameWithNumber(me) +
+                " itself (the PC's path " + (path && eb.IsLiveObject(path) ? eb.Name(eb.ClassOf(path)) + std::string(" ") + eb.NameWithNumber(Field<UObject*>(path, ReachSpec_EndActor)) : std::string("none")) +
+                "); ours replaces it");
+        Parms::NoParms np{};
+        eb.Call(me, "EndCustomAction", "BioPawn", &np);
+        m_ourClimbSpec = nullptr;
+        const bool ours = TryTraversal(me);
+        if (m_gameClimbLogs++ < 30 && !ours) Log("SquadManager: no path of ours to replace it with; the game's climb stopped");
+        m_climbSinceMs = 0;
+        const int32_t nowAction = Field<int32_t>(me, BioPawn_CurrentCustomAction);
+        if (nowAction == CustomAction_CoverMantle || nowAction == CustomAction_CoverClimb) {
+            m_climbFrom = eb.Location(me);
+            m_climbSinceMs = now;
+            m_climbRescued = false;
+        }
+        m_lastAction = nowAction;
+        m_pressAtMs = 0;
+        return;
+    }
+    // v0.18.49 (2 Nov 21:48:06-:13: three of our climbs from 75/36/8 units finished in 2.45 s without crossing; the walk to
+    // the path's start moved the pawn, so the 1 s check never fired): when our traversal is over, a pawn short of its end is
+    // put there by hand. Then the PC's path is cleared.
+    if (action != m_lastAction && m_ourClimbSpec && action != m_ourClimbAction) {
+        UObject* end = m_ourClimbEnd;
+        if (end && eb.IsLiveObject(end) && m_ourClimbAction != CustomAction_JumpDown && m_ourClimbAction != CustomAction_GapJump &&
+            m_ourClimbAction != CustomAction_LeapHumanoid && m_ourClimbAction != CustomAction_LeapLarge) {
+            const FVector to = eb.Location(static_cast<AActor*>(end));
+            const FVector at = eb.Location(me);
+            const float off = (to - at).Size2D();
+            const bool below = at.Z < to.Z - 40.0f;
+            if (off > 70.0f || below) {
+                Parms::SetLocation loc{ { to.X, to.Y, to.Z + 10.0f }, 0, 0 };
+                eb.Call(me, "SetLocation", "Actor", &loc);
+                Parms::SetPhysics ph{ PHYS_Falling, {} };
+                eb.Call(me, "SetPhysics", "Actor", &ph);
+                char b[96];
+                snprintf(b, sizeof(b), "%.0f units short (%.0f below)", off, std::max(0.0f, to.Z - at.Z));
+                Log("SquadManager: our " + eb.NameWithNumber(me) + "'s custom action " + std::to_string(m_ourClimbAction) + " ended " + b +
+                    " of " + eb.NameWithNumber(end) + "; put it there by hand: " + (loc.ReturnValue ? "OK" : "SetLocation refused"));
+            }
+        }
+        ClearOurClimb(me);
+    }
+    if (action != m_lastAction) {
+        if (m_lastAction >= 0 && m_traversalLogs < 200) {
+            ++m_traversalLogs;
+            if (action != 0) Log("SquadManager: our " + eb.NameWithNumber(me) + " started custom action " + std::to_string(action) + " (" + state() + ")");
+            else {
+                // v0.18.114 (S6): how far and how high the action took the pawn
+                const FVector at = eb.Location(me);
+                char b[200];
+                snprintf(b, sizeof(b), " after %.0f ms: moved %.0f units (%.0f across, height %+.0f), now at %.0f %.0f %.0f, physics %u",
+                         m_actionAtMs > 0 ? now - m_actionAtMs : 0.0, (at - m_actionFrom).Size(), (at - m_actionFrom).Size2D(),
+                         at.Z - m_actionFrom.Z, at.X, at.Y, at.Z, static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)));
+                Log("SquadManager: our " + eb.NameWithNumber(me) + " finished custom action " + std::to_string(m_lastAction) + b);
+            }
+        }
+        if (action != 0) { m_actionFrom = eb.Location(me); m_actionAtMs = now; }
+        if (action != 0) m_pressAtMs = 0;              // the press did something
+        m_lastAction = action;
+    }
+    {   // v0.18.114 (WORKLIST_2026-11-10 S6, "occasionally fell through the gap"): a fall of more than 150 units, logged on landing
+        const bool falling = Field<uint8_t>(me, Actor_Physics) == PHYS_Falling;
+        if (falling && !m_wasFalling) { m_fallFrom = eb.Location(me); m_fallAtMs = now; m_fallAction = action; }
+        if (!falling && m_wasFalling) {
+            const FVector at = eb.Location(me);
+            const float drop = m_fallFrom.Z - at.Z;
+            if (drop > 150.0f && m_dropLogs < 60) {
+                ++m_dropLogs;
+                char b[240];
+                snprintf(b, sizeof(b), " dropped %.0f units in %.0f ms (from %.0f %.0f %.0f to %.0f %.0f %.0f, %.0f across; custom action %d at the start, %d now, physics %u)",
+                         drop, now - m_fallAtMs, m_fallFrom.X, m_fallFrom.Y, m_fallFrom.Z, at.X, at.Y, at.Z, (at - m_fallFrom).Size2D(),
+                         m_fallAction, action, static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)));
+                Log("SquadManager: our " + eb.NameWithNumber(me) + b);
+            }
+        }
+        m_wasFalling = falling;
+    }
+    {   // v0.18.103 (problem 10): the wheel closing (a pad player casts by letting go of it)
+        static int s_lastMode = -1;
+        const int mode = eb.CurrentGameMode();
+        if ((s_lastMode == 3 || s_lastMode == 5) && mode != s_lastMode) {
+            UObject* sel = eb.PC() ? Field<UObject*>(eb.PC(), BioPC_PlayerSelection) : nullptr;
+            CombatSync::Get().LogWheelPress(me, sel ? Field<UObject*>(sel, PlayerSelection_CurrentTarget) : nullptr,
+                                            ((s_lastMode == 3 ? std::string("the power wheel closed (game mode ") : std::string("the command wheel closed (game mode ")) +
+                                             std::to_string(mode) + ")").c_str());
+        }
+        s_lastMode = mode;
+    }
+    const bool down = Gamepad::KeyDown(LootSync::UseKey()) || PadCombo::Single(GameState::Get().Settings().padUse.load());
+    // v0.18.53 (3 Nov session, 18:22:19-18:24:10: no press did anything until the next claim): the press itself was gated by
+    // the log cap, so after 200 traversal lines every press was ignored; only the line is capped now
+    if (down && !m_actionKeyWasDown) {
+        m_pressAtMs = now;
+        UObject* sel = eb.PC() ? Field<UObject*>(eb.PC(), BioPC_PlayerSelection) : nullptr;
+        UObject* target = sel ? Field<UObject*>(sel, PlayerSelection_CurrentTarget) : nullptr;
+        if (m_traversalLogs < 400) {
+            ++m_traversalLogs;
+            Log("SquadManager: action key on our " + eb.NameWithNumber(me) + " (" + state() + ", game mode " + std::to_string(eb.CurrentGameMode()) +
+                ", target " + (target ? eb.NameWithNumber(target) + " " + eb.Name(eb.ClassOf(target)) : std::string("none")) + ")");
+            if (m_traversalLogs == 400) Log("SquadManager: no more traversal lines until the next claim (presses still work)");
+        }
+        // v0.18.103 (6 Nov session report problem 10: six presses at 21:34 with the power wheel open cast nothing)
+        // v0.18.104 (QA 001026-001030): also the keyboard's command wheel (game mode 5), which Runt can open
+        if (eb.CurrentGameMode() == 3 || eb.CurrentGameMode() == 5)
+            CombatSync::Get().LogWheelPress(me, target, eb.CurrentGameMode() == 3 ? "a press with the power wheel open" : "a press with the command wheel open");
+        // v0.18.0 (P4.3, "climb and vault": every press said target none and started nothing): the game offers a squadmate
+        // no traversal target, so start the traversal the AI would use here.
+        // v0.18.4 (WORKLIST_2026-10-20d S8, X3 "cover failed": at 21:42:06 the press meant for cover started a cover-to-cover
+        // mantle): the game handles the press first (taking cover, a use); our traversal only 200 ms later if nothing started.
+        if (!target && action == 0) {
+            m_traversalAtMs = now + 200.0;
+            m_traversalWasInCover = Field<UObject*>(me, BioPawn_CurrentLink) != nullptr;
+        }
+    }
+    m_actionKeyWasDown = down;
+    if (m_traversalAtMs > 0 && now >= m_traversalAtMs) {
+        m_traversalAtMs = 0;
+        // v0.18.4 (S6): in cover too, with forward held as the game's own cover mantle wants (a plain press leaves cover).
+        UObject* input = eb.PC() ? Field<UObject*>(eb.PC(), PC_PlayerInput) : nullptr;
+        const bool forward = input && eb.IsLiveObject(input) && Field<float>(input, PlayerInput_RawJoyUp) > 0.8f;
+        const bool inCover = Field<UObject*>(me, BioPawn_CurrentLink) != nullptr;
+        if (inCover && !m_traversalWasInCover) {
+            if (m_traversalLogs < 200) { ++m_traversalLogs; Log("SquadManager: our " + eb.NameWithNumber(me) + " took cover (" + state() + ")"); }
+        } else if (Field<int32_t>(me, BioPawn_CurrentCustomAction) == 0) {
+            // v0.18.49: in cover with or without forward held (the game's own cover climb no longer runs without a path)
+            (void)forward;
+            TryTraversal(me);
+        }
+    }
+    if (m_pressAtMs > 0 && now - m_pressAtMs > 1000.0) {
+        m_pressAtMs = 0;
+        if (m_traversalLogs < 200) { ++m_traversalLogs; Log("SquadManager: the action key started nothing on our " + eb.NameWithNumber(me) + " within 1 s (" + state() + ")"); }
+    }
+}
+
+void SquadManager::ClientTick(double now) {
+    if (!NetManager::Get().IsHandshaken()) return;
+    if (!EngineBridge::Get().WorldSettled()) return;   // don't move or possess pawns during our own load
+    UpdatePossession(now);
+    // v0.18.15 (WORKLIST_2026-10-25 L1, Player 3's crash in the power tutorial: the game's cover-action code read bCanBlindUp of a
+    // null weapon): the squadmate we play never stays in cover without a weapon in hand
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_possessed && eb.IsA(m_possessed, "BioPawn") && !Field<UObject*>(m_possessed, Pawn_Weapon) &&
+        (Field<UObject*>(m_possessed, BioPawn_CurrentLink) || Field<uint8_t>(m_possessed, BioPawn_CoverType) != 0)) {
+        if (Field<UObject*>(m_possessed, BioPawn_CurrentLink)) eb.Call(m_possessed, "LeaveCover", "BioPawn", nullptr);
+        Parms::SetCoverByte t{ 0, {} };
+        eb.Call(m_possessed, "SetCoverType", "BioPawn", &t);
+        eb.Call(m_possessed, "SetCoverAction", "BioPawn", &t);
+        if (m_unarmedCoverLogs++ < 6) Log("SquadManager: " + eb.NameWithNumber(m_possessed) + " was in cover with no weapon in hand; out of cover (the game's cover code needs one)");
+    }
+    if (m_possessed && m_originalShepard && now - m_lightCheckMs > 500.0) {   // v0.17.0 (P4.4)
+        m_lightCheckMs = now;
+        MoveWeaponLights(m_originalShepard, m_possessed, "Kismet lit our hidden Shepard");
+    }
+    ClientLendTick(now);                    // v0.13.0 (SquadStoryBorrow.cpp)
+    TraversalWatch(now);                    // v0.17.0 (P5.5)
+    PhysicsWatch(now);                      // v0.18.21 (S1)
+    HeavyCleanupTick(now);                  // v0.18.110 (D1)
+    HeavyPutDownTick(now);                  // v0.21.4 (A2)
+    ClientReviveTick(now);                  // SquadRevive.cpp
+    BleedFxTick(now);                       // v0.18.8 (R1)
+    ReticleTick(now);                       // v0.18.9 (22c C1)
+    SendLocalTransform(now);
+    ApplyRemoteTransforms(now);
+}
+
+void SquadManager::UpdatePossession(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const uint8_t me = NetManager::Get().MySlot();
+    const SquadmateID mine = m_claims[me];
+    if (mine == SquadmateID::None && m_clientLent) { m_clientLent = false; m_haveLentPos = m_snapOnReturn = false; }   // v0.13.0
+    // v0.7.0 item 21: during the host's special section (Atlas, turret, ...) we watch the host instead.
+    // v0.13.0 (stage 9 §1): also while the host's story borrows our squadmate.
+    // v0.18.15 (L6.4, user decision 25 Oct): wherever squadmates are pawns on both screens, not only in combat missions
+    const bool want = mine != SquadmateID::None && PawnSection() && m_hostInMission && m_hostSpecialMode == 0 && !m_clientLent;
+    // Stage 3 run 1: don't *take* control during a host cutscene (the intro's end places the
+    // squad). Never release because of one: dialogue counts as cinematic too.
+    bool canAcquire = want && !WorldSync::Get().HostInCinematic();
+    // v0.18.4 (WORKLIST_2026-10-20d S1.1, Player 2's crash at 20:43): taking the squadmate while our own copy of the scene
+    // still played it crashed. v0.18.6 (WORKLIST_2026-10-21 D-a, the user: "the inconsistency in returning control is the
+    // issue"; half the give-backs waited the full 30 s for looping or idling copies that never ended): our copy lets go of
+    // the squadmate at once (its group's actor None, its anim control ended; the rest of the scene plays on) and we take
+    // it; only a cinematic with our camera in it is waited for, 2 s at most.
+    if (canAcquire && m_givenBackMs > 0 && !m_possessed) {
+        if (!m_givenBackReleased) {
+            m_givenBackReleased = true;
+            std::string names;
+            APawn* comp = FindCompanion(mine);
+            const int n = comp ? CutsceneWatch::Get().ReleasePawn(comp, &names) : 0;
+            if (n) Log("SquadManager: given back: our copy of the scene let go of " + eb.NameWithNumber(comp) + " (" + names + "); taking control");
+        }
+        if (CutsceneWatch::LocalSceneRunning() && now - m_givenBackMs < 2000.0) {
+            canAcquire = false;
+            if (!m_givenBackLogged) { m_givenBackLogged = true; Log("SquadManager: given back during a cutscene on our screen; taking control when it ends (2 s at most)"); }
+            m_possessionStatus = "Your squadmate comes back in a moment.";
+        } else {
+            m_givenBackMs = 0;
+        }
+    }
+
+    if (m_possessed) {
+        const bool alive = std::find(m_pawns.begin(), m_pawns.end(), m_possessed) != m_pawns.end();
+        if (!alive) {
+            // Our companion was removed by the game (scripted exit, etc.): go back to Shepard.
+            m_possessed = nullptr;
+            if (m_originalShepard && std::find(m_pawns.begin(), m_pawns.end(), m_originalShepard) != m_pawns.end())
+                eb.PossessWithPlayerController(m_originalShepard);
+            m_originalShepard = nullptr;
+            m_companionAI = nullptr;
+            m_possessionStatus = "Companion pawn left the world.";
+        }
+        else if (!want) ReleasePossession(m_hostSpecialMode ? "the host is in a special section"
+                                          : m_clientLent ? "the story needs our squadmate" : "claim released / left mission");
+        // v0.11.0 (two-PC 19:57 and 20:26: a new claim mid-mission kept the client on the old squadmate while
+        // the host drove the new one): a claim change hands the old one back and takes the new one at once.
+        else if (IdentifySquadmate(m_possessed) != mine) {
+            ReleasePossession("you claimed another squadmate");
+            m_nextPossessAttemptMs = 0;
+        }
+    }
+
+    // v0.18.28 (WORKLIST_2026-10-27 A3: "please log why control doesn't follow"): a claimed squadmate that isn't ours yet, and
+    // why, each time the reason changes
+    if (mine != SquadmateID::None && !m_possessed) {
+        const SquadmateInfo* wi = GetSquadmateInfo(mine);
+        const std::string why = !PawnSection() ? "no squadmate pawns on " + eb.MapName() + " here"
+            : !m_hostInMission ? "the host's roster says the host isn't where squadmates are pawns"
+            : m_hostSpecialMode ? "the host is in a special section"
+            : m_clientLent ? "the story has it (lent)"
+            : WorldSync::Get().HostInCinematic() ? "the host's cutscene runs"
+            : !canAcquire ? "a scene on our screen still has it (given back)"
+            : !FindCompanion(mine) ? "its pawn isn't in this world"
+            : m_remote[0].Empty() && !NetManager::Get().IsSimulated() ? "no position from the host yet" : std::string();
+        if (why != m_claimWaitWhy) {
+            m_claimWaitWhy = why;
+            if (!why.empty() && m_claimWaitLogs++ < 40) Log(std::string("SquadManager: claimed ") + (wi ? wi->name : "?") + ", not controlled yet: " + why);
+        }
+    } else {
+        m_claimWaitWhy.clear();
+    }
+    if (want && !canAcquire && !m_possessed) m_possessionStatus = "Waiting for the host's cutscene to end...";
+    if (m_hostSpecialMode && mine != SquadmateID::None && !m_possessed)
+        m_possessionStatus = "The host is in a special section (" + HostSpecialSection() + "). Watching until it ends.";
+    else if (m_clientLent && !m_possessed)
+        m_possessionStatus = StoryBorrowBanner();         // v0.18.15: no countdown (the user)
+    if (canAcquire && !m_possessed && now >= m_nextPossessAttemptMs) {
+        m_nextPossessAttemptMs = now + 2000.0;
+        APawn* comp = FindCompanion(mine);
+        const SquadmateInfo* info = GetSquadmateInfo(mine);
+        if (!comp) {
+            m_possessionStatus = std::string("Waiting for ") + (info ? info->name : "companion") + " to appear in this mission...";
+        } else {
+            APawn* shepard = eb.PlayerPawn();
+            AController* ai = eb.ControllerOf(comp);
+            // Squadmates sit at a parking spot far off the map until the mission script places
+            // them. A client that followed with `open` may never run that script, so its companion
+            // is still parked (stage 3 run 1: black screen on the client, and the host teleported
+            // its Garrus into the void). Start next to the host's Shepard instead.
+            TransformSample hostSample;
+            bool haveHost = !m_remote[0].Empty() && m_remote[0].Sample(now, hostSample);
+            // v0.18.28 (WORKLIST_2026-10-27 A3, 000387/000393: a sim client's claim never took control: no host sends its
+            // Shepard's spot there, so this waited for ever): a simulated session starts from our own Shepard instead
+            if (!haveHost && NetManager::Get().IsSimulated() && shepard && eb.IsLiveObject(shepard)) {
+                const FVector at = eb.Location(shepard);
+                hostSample = TransformSample{};
+                hostSample.pos[0] = at.X; hostSample.pos[1] = at.Y; hostSample.pos[2] = at.Z;
+                hostSample.yaw = eb.Rotation(shepard).Yaw;
+                haveHost = true;
+            }
+            if (!haveHost) m_possessionStatus = "Waiting for the host's position...";
+            else {
+            // v0.13.0 (stage 9 §1): back from the story: start where the host's copy ended up.
+            if (m_snapOnReturn) {
+                m_snapOnReturn = false;
+                const float off = (eb.Location(comp) - m_lentPos).Size();
+                if (off > kStorySnapUnits) {
+                    Parms::SetLocation back{ { m_lentPos.X, m_lentPos.Y, m_lentPos.Z }, 0, 0 };
+                    eb.Call(comp, "SetLocation", "Actor", &back);
+                    Field<FRotator>(comp, Actor_Rotation) = FRotator(0, m_lentYaw, 0);
+                    char line[200];
+                    snprintf(line, sizeof(line), "SquadManager: back from the story; our copy was %.0f units from the host's, moved there: %s",
+                             off, back.ReturnValue ? "OK" : "REFUSED");
+                    Log(line);
+                }
+            }
+            const FVector hostPos(hostSample.pos[0], hostSample.pos[1], hostSample.pos[2]);
+            const FVector compPos = eb.Location(comp);
+            const float dist = (compPos - hostPos).Size();
+            if (dist > kMaxCompanionStartDistance) {
+                const double yaw = hostSample.yaw * (6.283185307179586 / 65536.0);
+                const FVector start(hostPos.X - static_cast<float>(std::cos(yaw) * 150.0 - std::sin(yaw) * 120.0),
+                                    hostPos.Y - static_cast<float>(std::sin(yaw) * 150.0 + std::cos(yaw) * 120.0),
+                                    hostPos.Z);
+                Parms::SetLocation loc{ { start.X, start.Y, start.Z }, 0, 0 };
+                eb.Call(comp, "SetLocation", "Actor", &loc);
+                char line[200];
+                snprintf(line, sizeof(line), "SquadManager: companion was %.0f units from the host's Shepard (parked); moved next to Shepard: %s",
+                         dist, loc.ReturnValue ? "OK" : "REFUSED");
+                Log(line);
+            }
+            eb.SetAIEnabled(comp, false);
+            // v0.10.4 (Cowork H3: a squadmate claimed in AI cover stayed in it until the player pressed Space):
+            // the player starts standing; the AI's cover slot is released.
+            if (Field<UObject*>(comp, BioPawn_CurrentLink) && eb.IsA(comp, "BioPawn")) {
+                eb.Call(comp, "LeaveCover", "BioPawn", nullptr);
+                Log("SquadManager: " + eb.NameWithNumber(comp) + " was in its AI's cover; out of cover for you");
+            }
+            if (eb.PossessWithPlayerController(comp)) {
+                ScheduleAnimCheck(comp, "after we took control");   // v0.18.6 (T3)
+                if (m_returnPending) {                              // v0.18.6 (D-a): "yours again" only now
+                    m_returnPending = false;
+                    const double gb = m_givenBackAtMs > 0 ? now - m_givenBackAtMs : 0.0;
+                    Log("SquadManager: control back " + std::to_string(static_cast<int>(gb)) + " ms after the host gave " + eb.NameWithNumber(comp) + " back");
+                    GameState::Get().SetStatus(std::string(info ? info->name : "Your squadmate") + " is yours again.");
+                }
+                m_possessed = comp;
+                m_originalShepard = shepard;
+                m_companionAI = ai;
+                eb.SetViewTarget(comp);
+                eb.SetInputLocked(false);
+                eb.SetMin1Health(comp, true);         // only the host may down us
+                // v0.13.0 (stage 9 §7): a human-controlled squadmate uses up spare ammo (an AI one never does),
+                // but henchmen can't pick up inventory: let ours take thermal clips like Shepard.
+                uint32_t& pickFlags = Field<uint32_t>(comp, Pawn_Flags578);
+                m_compHadPickup = (pickFlags & Pawn_bCanPickupInventory) != 0;
+                pickFlags |= Pawn_bCanPickupInventory;
+                // v0.18.6 (WORKLIST_2026-10-21 T6/T7.7, X3: "swat-turning round a corner doesn't work"): the squadmate gets
+                // Shepard's traversal abilities while a player plays it (swat turn, cover slip, mantle, climb up, leap).
+                {
+                    uint32_t& f574 = Field<uint32_t>(comp, Pawn_Flags574);
+                    m_compFlags574 = f574;
+                    m_compFlags578 = pickFlags;
+                    const uint32_t want574 = Pawn_bCanMantle | Pawn_bCanClimbUp, want578 = Pawn_bCanSwatTurn | Pawn_bCanLeap | Pawn_bCanCoverSlip;
+                    if ((f574 & want574) != want574 || (pickFlags & want578) != want578) {
+                        char line[200];
+                        snprintf(line, sizeof(line), "SquadManager: %s had mantle %d, climb up %d, swat turn %d, leap %d, cover slip %d; all on while you play it",
+                                 eb.NameWithNumber(comp).c_str(), (f574 & Pawn_bCanMantle) ? 1 : 0, (f574 & Pawn_bCanClimbUp) ? 1 : 0,
+                                 (pickFlags & Pawn_bCanSwatTurn) ? 1 : 0, (pickFlags & Pawn_bCanLeap) ? 1 : 0, (pickFlags & Pawn_bCanCoverSlip) ? 1 : 0);
+                        Log(line);
+                    }
+                    f574 |= want574;
+                    pickFlags |= want578;
+                }
+                m_spectating = false;
+                m_possessionStatus = std::string("Controlling ") + (info ? info->name : "companion") + ".";
+                GameState::Get().SetStatus(m_possessionStatus);
+            } else {
+                eb.SetAIEnabled(comp, true);
+                m_possessionStatus = "Possession failed (see log). Retrying...";
+            }
+            }   // haveHost
+        }
+    }
+
+    // Spectator mode: no companion under our control -> follow the host's Shepard.
+    const bool spectate = !m_possessed && !m_remote[0].Empty() && !WalkBodies::Get().Active();   // v0.7.0: bodies replace it
+    if (spectate != m_spectating) {
+        m_spectating = spectate;
+        eb.SetInputLocked(spectate);
+        if (spectate) m_possessionStatus = m_possessionStatus.empty() ? "Spectating the host." : m_possessionStatus;
+    }
+    // v0.18.79 (QA 000829: a client walking as Javik in Purgatory read "Spectating the host."): in a hub the walk bodies replace
+    // spectating, so the old line gives way to what we walk as
+    // v0.18.80 (QA 000836: "Walking as Shepard." while playing Javik: the line was made before the claim came): refreshed while shown
+    if (!spectate && !m_possessed && WalkBodies::Get().Active() &&
+        (m_possessionStatus == "Spectating the host." || m_possessionStatus.rfind("Walking as ", 0) == 0)) {
+        const SquadmateInfo* own = GetSquadmateInfo(ClaimOf(NetManager::Get().MySlot()));
+        m_possessionStatus = std::string("Walking as ") + (own ? own->name : "Shepard") + ".";
+    }
+}
+
+void SquadManager::ReleasePossession(const char* why) {
+    DropMedigel(why);
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* comp = m_possessed;
+    m_possessed = nullptr;
+    if (!comp) return;
+    eb.SetMin1Health(comp, false);
+    if (!m_compHadPickup) Field<uint32_t>(comp, Pawn_Flags578) &= ~Pawn_bCanPickupInventory;   // v0.13.0
+    if (eb.IsLiveObject(comp)) {                                                                 // v0.18.6 (T6/T7.7)
+        const uint32_t m574 = Pawn_bCanMantle | Pawn_bCanClimbUp, m578 = Pawn_bCanSwatTurn | Pawn_bCanLeap | Pawn_bCanCoverSlip;
+        uint32_t& f574 = Field<uint32_t>(comp, Pawn_Flags574);
+        uint32_t& f578 = Field<uint32_t>(comp, Pawn_Flags578);
+        f574 = (f574 & ~m574) | (m_compFlags574 & m574);
+        f578 = (f578 & ~m578) | (m_compFlags578 & m578);
+    }
+    if (m_originalShepard) MoveWeaponLights(comp, m_originalShepard, "handing back");   // v0.17.0 (P4.4)
+    const bool shepardAlive = m_originalShepard &&
+        std::find(m_pawns.begin(), m_pawns.end(), m_originalShepard) != m_pawns.end();
+    if (!shepardAlive) m_originalShepard = nullptr;
+    if (m_originalShepard) eb.PossessWithPlayerController(m_originalShepard);
+    if (m_companionAI && !eb.IsPendingKill(m_companionAI)) eb.PossessWithController(m_companionAI, comp);
+    eb.SetAIEnabled(comp, true);
+    if (m_originalShepard) eb.SetViewTarget(m_originalShepard);
+    Log(std::string("SquadManager: released companion (") + why + ")");
+    m_originalShepard = nullptr;
+    m_companionAI = nullptr;
+    m_possessionStatus = std::string("Released companion: ") + why;
+}
+
+// ---------------------------------------------------------------------------
+// Transforms
+// ---------------------------------------------------------------------------
+void SquadManager::SendLocalTransform(double now) {
+    if (now - m_lastSendMs < 11.0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const bool host = NetManager::Get().IsHost();
+    // v0.7.0: on the Normandy (WalkBodies) a client walks its own Shepard and sends that.
+    APawn* pawn = host ? eb.PlayerPawn() : (m_possessed ? m_possessed : (WalkBodies::Get().Active() ? eb.PlayerPawn() : nullptr));
+    if (!pawn) return;
+    // ~30 Hz; v0.18.9 (WORKLIST_2026-10-22c N1, "a little jittery on fast turns"): up to ~90 Hz while the yaw has moved more
+    // than ~8 degrees since the last packet
+    const int32_t yaw = eb.Rotation(pawn).Yaw;
+    const int32_t dyaw = static_cast<int16_t>(static_cast<uint16_t>(yaw - m_lastSentYaw));   // wrapped to +-32768
+    if (now - m_lastSendMs < 33.0 && std::abs(dyaw) < 1500) return;
+    m_lastSentYaw = yaw;
+    m_lastSendMs = now;
+
+    PawnTransformPacket p{};
+    p.playerIndex = NetManager::Get().MySlot();
+    p.sequence = ++m_sendSequence;
+    p.senderTimeMs = static_cast<uint32_t>(static_cast<uint64_t>(now));
+    FVector l = eb.Location(pawn), v = eb.Velocity(pawn);
+    FRotator r = eb.Rotation(pawn);
+    p.posX = l.X; p.posY = l.Y; p.posZ = l.Z;
+    p.velX = v.X; p.velY = v.Y; p.velZ = v.Z;
+    p.pitch = r.Pitch; p.yaw = r.Yaw; p.roll = r.Roll;
+    if (UObject* pc = eb.PC()) {
+        FRotator aim = Field<FRotator>(pc, Actor_Rotation);
+        p.aimPitch = aim.Pitch; p.aimYaw = aim.Yaw;
+    }
+    if (CombatSync::Get().IsLocalFiring()) p.movementFlags |= MovementFlags::Firing;
+    // v0.7.0: tight aim (SFXWeapon.bIsZoomed on the weapon in hand) for the puppet's aim pose elsewhere.
+    if (UObject* w = Field<UObject*>(pawn, Pawn_Weapon))
+        if (eb.IsA(w, "SFXWeapon_NativeBase") && (Field<uint32_t>(w, SFXWeapon_Flags3BC) & SFXWeapon_bIsZoomed))
+            p.movementFlags |= MovementFlags::Aiming;
+    // v0.7.0: reload (BioPawn.ReloadWeapon = StartCustomAction(9)).
+    if (eb.IsA(pawn, "BioPawn") && Field<int>(pawn, BioPawn_CurrentCustomAction) == BioPawn_CustomActionReload)
+        p.movementFlags |= MovementFlags::Reloading;
+    // v0.10.0 (stage 6, rest of item 16): cover. InCover + Crouched = mid-level cover, InCover alone = standing.
+    if (eb.IsA(pawn, "BioPawn")) {
+        const uint8_t cover = Field<uint8_t>(pawn, BioPawn_CoverType);
+        if (cover != 0) p.movementFlags |= MovementFlags::InCover;
+        if (cover == CoverType_MidLevel) p.movementFlags |= MovementFlags::Crouched;
+        // v0.18.24 (WORKLIST_2026-10-27 S11.1, the clip: on the host's screen BananaBee's Kaidan rose above the crates and
+        // dropped back several times instead of climbing): a traversal (any custom action but reload, power and melee) or a
+        // flying/ladder move tells the other screens to let the copy float along the path
+        const int ca = Field<int32_t>(pawn, BioPawn_CurrentCustomAction);
+        const uint8_t phys = Field<uint8_t>(pawn, Actor_Physics);
+        if ((ca != 0 && ca != BioPawn_CustomActionReload && ca != 132 && ca != 133) || phys == PHYS_Flying || phys == kPhysLadder)
+            p.movementFlags |= MovementFlags::Traversing;
+    }
+
+    if (host) NetManager::Get().Broadcast(CH_TRANSFORM, p, false);
+    else NetManager::Get().SendToHost(CH_TRANSFORM, p, false);
+
+    // v0.18.9 (WORKLIST_2026-10-22c N2): the host's Shepard's weapon goes to the clients too (every 5 s for late joiners)
+    if (host && pawn && now - m_lastWeaponCheckMs > 250.0) {
+        m_lastWeaponCheckMs = now;
+        const std::string w = eb.WeaponClassName(pawn);
+        if (!w.empty() && (w != m_sentWeapon || pawn != m_sentWeaponPawn || now - m_weaponResendMs > 5000.0)) {
+            m_weaponResendMs = now;
+            m_sentWeapon = w;
+            m_sentWeaponPawn = pawn;
+            CompanionWeaponPacket wp{};
+            wp.playerIndex = 0;
+            CopyToField(wp.weaponClass, w);
+            NetManager::Get().Broadcast(CH_COMBAT, wp, true);
+        }
+    }
+    // v0.4.4: tell the host which weapon our companion holds, whenever it changes.
+    if (!host && m_possessed && now - m_lastWeaponCheckMs > 250.0) {
+        m_lastWeaponCheckMs = now;
+        const std::string w = eb.WeaponClassName(pawn);
+        if (!w.empty() && (w != m_sentWeapon || pawn != m_sentWeaponPawn)) {
+            m_sentWeapon = w;
+            m_sentWeaponPawn = pawn;
+            CompanionWeaponPacket wp{};
+            wp.playerIndex = NetManager::Get().MySlot();
+            CopyToField(wp.weaponClass, w);
+            NetManager::Get().SendToHost(CH_COMBAT, wp, true);
+        }
+    }
+}
+
+void SquadManager::HandleTransform(uint8_t fromSlot, const PawnTransformPacket& in) {
+    PawnTransformPacket p = in;
+    auto& net = NetManager::Get();
+    if (net.IsHost()) {
+        if (fromSlot == 0 || fromSlot >= kMaxPlayers) return;
+        if (m_lend[fromSlot].active) return;              // v0.13.0: the story has it; we send its transforms
+        p.playerIndex = fromSlot;                         // never trust the claimed slot
+        net.Broadcast(CH_TRANSFORM, p, false, fromSlot);  // single source: relay the original
+    } else {
+        if (p.playerIndex >= kMaxPlayers) return;
+        if (p.playerIndex == net.MySlot()) {
+            // v0.13.0 (stage 9 §1): while the story borrows our squadmate the host sends where its copy is.
+            if (m_clientLent && std::isfinite(p.posX) && std::isfinite(p.posY) && std::isfinite(p.posZ)) {
+                m_lentPos = FVector(p.posX, p.posY, p.posZ);
+                m_lentYaw = p.yaw;
+                m_lentVel = std::isfinite(p.velX) && std::isfinite(p.velY) && std::isfinite(p.velZ) ? FVector(p.velX, p.velY, p.velZ) : FVector();
+                m_haveLentPos = true;
+            }
+            return;
+        }
+    }
+    TransformSample s;
+    s.sequence = p.sequence;
+    s.senderTimeMs = p.senderTimeMs;
+    s.pos[0] = p.posX; s.pos[1] = p.posY; s.pos[2] = p.posZ;
+    s.vel[0] = p.velX; s.vel[1] = p.velY; s.vel[2] = p.velZ;
+    s.pitch = p.pitch; s.yaw = p.yaw; s.roll = p.roll;
+    s.aimPitch = p.aimPitch; s.aimYaw = p.aimYaw;
+    s.flags = p.movementFlags;
+    for (float f : s.pos) if (!std::isfinite(f) || std::fabs(f) > 1e7f) return;   // reject garbage
+    if (m_remote[p.playerIndex].Push(s, EngineBridge::NowMs())) m_remoteRecvMs[p.playerIndex] = EngineBridge::NowMs();
+}
+
+void SquadManager::ApplyRemoteTransforms(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const uint8_t me = NetManager::Get().MySlot();
+    // v0.7.0: on the Normandy remote players are WalkBodies; our own Shepard is ours to walk again
+    // (collision back on, so it touches its own streaming triggers).
+    if (WalkBodies::Get().Active()) {
+        if (NetManager::Get().IsClient()) SetHostShepardPuppet(nullptr);
+        return;
+    }
+    for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {
+        if (slot == me) continue;
+        if (m_remote[slot].Empty()) { WatchSkip(slot, "no transforms received", now); continue; }
+        APawn* pawn = PawnForSlot(slot);
+        if (!pawn) { WatchSkip(slot, "no pawn for this slot (claim? squadmate not in the world?)", now); continue; }
+        if (slot != 0 && NetManager::Get().IsHost() && m_hostSpecialMode) { WatchSkip(slot, "special section", now); continue; }   // v0.7.0 item 21: their AI fights meanwhile
+        if (slot != 0 && NetManager::Get().IsHost() && SyncActions::Get().HostHolds(slot)) { WatchSkip(slot, "enemy grab", now); continue; }   // v0.8.0 item 27: grab animation owns it
+        if (slot != 0 && NetManager::Get().IsHost() && m_lend[slot].active) { WatchSkip(slot, "lent to the story", now); continue; }   // v0.13.0
+        if (slot != 0) SetPuppetAI(pawn, true);
+        else if (NetManager::Get().IsClient()) SetHostShepardPuppet(pawn);
+        // Host: during our own cutscene the matinee animates the companion; moving it to the
+        // client's position every frame froze it (stage 3 run 2: "no animations for the co-op player").
+        if (slot != 0 && NetManager::Get().IsHost() && WorldSync::Get().LocalCinematic()) { WatchSkip(slot, "our cutscene", now); continue; }
+        if (slot == 0 && pawn == m_ragdollPuppet) continue;   // v0.5.0: the downed host lies where he fell
+        TransformSample s;
+        if (!m_remote[slot].Sample(now, s)) {
+            if (m_traversePuppet[slot]) {                // v0.18.24 (S11.1): its samples stopped mid-climb: collision back
+                m_traversePuppet[slot] = false;
+                Field<uint32_t>(pawn, Actor_Flags260) |= Actor_bCollideWorld;
+                Parms::SetPhysics ph{ PHYS_Falling, {} };
+                eb.Call(pawn, "SetPhysics", "Actor", &ph);
+            }
+            WatchSkip(slot, "no interpolation sample", now);
+            continue;
+        }
+        // Host guard: never move our companion to a client position far from our Shepard (a
+        // client in an unloaded world sends its parking-spot or falling position).
+        if (slot != 0 && NetManager::Get().IsHost()) {
+            const FVector want(s.pos[0], s.pos[1], s.pos[2]);
+            APawn* shep = eb.PlayerPawn();
+            if (shep && (want - eb.Location(shep)).Size() > kMaxRemoteCompanionDistance) {
+                if (!m_warnedFar[slot]) {
+                    m_warnedFar[slot] = true;
+                    char line[200];
+                    snprintf(line, sizeof(line), "SquadManager: ignoring Player %d's companion position %.0f units from Shepard (client world not ready?)",
+                             slot + 1, (want - eb.Location(shep)).Size());
+                    Log(line);
+                }
+                WatchSkip(slot, "too far from Shepard (guard)", now);
+                continue;
+            }
+            if (m_warnedFar[slot]) { m_warnedFar[slot] = false; Log("SquadManager: Player " + std::to_string(slot + 1) + "'s companion position is near Shepard again"); }
+        }
+        // v0.18.24 (S11.1): while its player climbs, our copy has no gravity and no world collision (the crates pushed it up
+        // and gravity dropped it back); afterwards both come back and it lands
+        const bool traversing = (s.flags & MovementFlags::Traversing) != 0;
+        if (traversing && !m_traversePuppet[slot]) {
+            m_traversePuppet[slot] = true;
+            Field<uint32_t>(pawn, Actor_Flags260) &= ~Actor_bCollideWorld;
+            if (m_traverseLogs++ < 30) Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) + " climbs: our copy follows its path (no gravity, no world collision)");
+        } else if (!traversing && m_traversePuppet[slot]) {
+            m_traversePuppet[slot] = false;
+            Field<uint32_t>(pawn, Actor_Flags260) |= Actor_bCollideWorld;
+            Parms::SetPhysics ph{ PHYS_Falling, {} };
+            eb.Call(pawn, "SetPhysics", "Actor", &ph);
+        }
+        eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), FRotator(s.pitch, s.yaw, s.roll),
+                                FVector(s.vel[0], s.vel[1], s.vel[2]));
+        if (traversing) Field<uint8_t>(pawn, Actor_Physics) = PHYS_None;   // after: ApplyPuppetTransform may set walking
+        else PuppetFallWatch(slot, pawn, s.vel[2], now);                    // v0.21.8: the long fall on the other screens
+        if (now < m_applyWatchUntilMs) {
+            const FVector got = eb.Location(pawn);
+            char line[200];
+            snprintf(line, sizeof(line), "moved %s to (%.0f, %.0f, %.0f); now at (%.0f, %.0f, %.0f)", eb.NameWithNumber(pawn).c_str(),
+                     s.pos[0], s.pos[1], s.pos[2], got.X, got.Y, got.Z);
+            WatchSkip(slot, line, now);
+        }
+
+        // Host: hold the weapon the client holds (checked once a second; switching takes a moment). v0.18.9 (22c N2): a client
+        // the same for the host's Shepard copy and the other players' squadmates
+        const bool applyWeapon = NetManager::Get().IsHost() ? slot != 0 : slot != NetManager::Get().MySlot();
+        // v0.18.53 (3 Nov session: "SFXPawn_Liara_0 has no SFXWeapon_AssaultRifle_Avenger in its inventory" after the client
+        // went from Kaidan to Liara): a weapon sent for the player's last squadmate is not tried on its new one
+        if (NetManager::Get().IsHost() && slot != 0 && !m_remoteWeapon[slot].empty() && m_remoteWeaponFor[slot] != m_claims[slot]) {
+            m_remoteWeapon[slot].clear();
+            m_warnedWeapon[slot] = false;
+        }
+        if (applyWeapon && !m_remoteWeapon[slot].empty() && now - m_weaponAppliedMs[slot] > 1000.0) {
+            m_weaponAppliedMs[slot] = now;
+            const bool differs = eb.WeaponClassName(pawn) != m_remoteWeapon[slot];
+            bool equipped = differs && eb.EquipWeaponByClass(pawn, m_remoteWeapon[slot]);
+            // v0.18.110 (D1): a heavy weapon the player picked up isn't in this copy's inventory: made here, then held
+            if (differs && !equipped) {
+                UClass* wc = eb.FindClass(m_remoteWeapon[slot].c_str());
+                if (IsHeavyWeaponClass(wc) && GiveHeavyWeapon(pawn, wc, "the player holds it", slot != 0)) equipped = true;
+            }
+            // v0.8.0 item 31: "changing weapon" callout on the client's squadmate.
+            if (equipped && GameState::Get().Settings().squadVoices.load()) eb.TriggerVocalization(kVocChangingWeapon, pawn);
+            if (differs && !equipped &&
+                !m_warnedWeapon[slot]) {
+                m_warnedWeapon[slot] = true;
+                Log("SquadManager: " + eb.NameWithNumber(pawn) + " has no " + m_remoteWeapon[slot] + " in its inventory");
+            }
+        }
+
+        // Spectating client: our camera looks where the host looks.
+        if (slot == 0 && m_spectating && !m_possessed) {
+            if (UObject* pc = eb.PC()) {
+                FRotator aim(s.aimPitch, s.aimYaw, 0);
+                Field<FRotator>(pc, Actor_Rotation) = aim;
+                Field<FRotator>(pc, PC_TargetViewRotation) = aim;
+                Field<FRotator>(pc, PC_BlendedTargetViewRotation) = aim;
+                Field<FVector>(pc, Actor_Location) = FVector(s.pos[0], s.pos[1], s.pos[2]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claims & roster
+// ---------------------------------------------------------------------------
+void SquadManager::RequestClaim(SquadmateID id) {
+    if (!NetManager::Get().IsClient() || !NetManager::Get().IsHandshaken()) return;
+    SelectSquadmateRequestPacket p{};
+    p.requestedSquadmate = id;
+    NetManager::Get().SendToHost(CH_LOBBY, p, true);
+}
+
+void SquadManager::HandleClaimRequest(uint8_t fromSlot, const SelectSquadmateRequestPacket& p) {
+    if (!NetManager::Get().IsHost() || fromSlot == 0 || fromSlot >= kMaxPlayers) return;
+    SelectSquadmateResponsePacket resp{};
+    resp.playerIndex = fromSlot;
+    resp.assignedSquadmate = p.requestedSquadmate;
+
+    // v0.15.0 (3-player session fix 4): a lent squadmate whose claim is released or changed goes to the host's
+    // AI cleanly, and its player is told it is no longer lent (before the claim changes, under the old name).
+    auto endLend = [&](const char* why) {
+        if (m_lend[fromSlot].active && p.requestedSquadmate != m_claims[fromSlot]) SetLend(fromSlot, false, why);
+    };
+    if (p.requestedSquadmate == SquadmateID::None) {
+        endLend("claim released");
+        if (APawn* c = FindCompanion(m_claims[fromSlot])) SetPuppetAI(c, false);
+        m_claims[fromSlot] = SquadmateID::None;
+        resp.success = 1;
+    } else if (!GetSquadmateInfo(p.requestedSquadmate)) {
+        CopyToField(resp.reason, "Unknown squadmate.");
+    } else if (std::find(m_available.begin(), m_available.end(), p.requestedSquadmate) == m_available.end() &&
+               (RefreshAvailable(), true) &&   // v0.6.0: a claim right after joining beat the 1 s refresh (Cowork)
+               std::find(m_available.begin(), m_available.end(), p.requestedSquadmate) == m_available.end()) {
+        CopyToField(resp.reason, m_hostInMission ? "Not in this mission's squad." : "Not recruited in host save.");
+    } else {
+        bool taken = false;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) if (s != fromSlot && m_claims[s] == p.requestedSquadmate) taken = true;
+        // v0.18.4 (S2.6): a squadmate kept for a player who dropped, for a minute
+        std::string reservedFor;
+        const std::string me = NetManager::Get().SlotName(fromSlot);
+        for (const Reservation& r : m_reserved)
+            if (r.squad == p.requestedSquadmate && r.name != me && EngineBridge::NowMs() < r.untilMs) reservedFor = r.name;
+        if (taken) {
+            CopyToField(resp.reason, "Already claimed by another player.");
+        } else if (!reservedFor.empty()) {
+            CopyToField(resp.reason, ("Kept for " + reservedFor + " (rejoining).").c_str());
+        } else {
+            endLend("claim changed");
+            if (m_claims[fromSlot] != p.requestedSquadmate)
+                if (APawn* old = FindCompanion(m_claims[fromSlot])) SetPuppetAI(old, false);
+            m_claims[fromSlot] = p.requestedSquadmate;
+            resp.success = 1;
+        }
+    }
+    NetManager::Get().SendToSlot(fromSlot, CH_LOBBY, resp, true);
+    if (resp.success && p.requestedSquadmate != SquadmateID::None) LendIfInUse(fromSlot);   // v0.15.0
+    m_rosterDirty = true;
+    const SquadmateInfo* info = GetSquadmateInfo(p.requestedSquadmate);
+    Log("SquadManager: Player " + std::to_string(fromSlot + 1) + " claim " + (info ? info->name : "release") +
+        (resp.success ? " accepted" : " rejected: " + SafeString(resp.reason)));
+}
+
+void SquadManager::HandleClaimResponse(const SelectSquadmateResponsePacket& p) {
+    if (p.playerIndex != NetManager::Get().MySlot()) return;
+    const SquadmateInfo* info = GetSquadmateInfo(p.assignedSquadmate);
+    // v0.9.0 (5.2): the host released our claim (story removed our squadmate, or not in the squad).
+    if (p.success && !info && p.reason[0]) {
+        m_squadLostNotice = SafeString(p.reason);
+        GameState::Get().SetStatus(m_squadLostNotice + ". Pick another squadmate in the overlay.");
+        Log("SquadManager: the host released our squadmate: " + m_squadLostNotice);
+        return;
+    }
+    if (p.success && info) m_squadLostNotice.clear();
+    if (p.success) {
+        // v0.21.12 (17 Nov L4: "You take control in the next combat mission" was stale since hubs: a claimed squadmate is
+        // the player's body in hubs too, 18 Oct decision)
+        const char* when = m_hostInMission ? ". Taking control..."
+                         : WalkBodies::Get().Active() ? ". You walk as them here."
+                                                      : ". You take control when the next mission or hub loads.";
+        GameState::Get().SetStatus(info ? std::string("Claimed ") + info->name + when : std::string("Released your squadmate."));
+    } else {
+        GameState::Get().SetStatus("Claim rejected: " + SafeString(p.reason));
+    }
+}
+
+void SquadManager::BroadcastRoster() {
+    SquadRosterResponsePacket p{};
+    p.inMission = m_hostInMission ? 1 : 0;
+    p.availableSquadCount = static_cast<uint8_t>(std::min<size_t>(m_available.size(), 8));
+    for (uint8_t i = 0; i < p.availableSquadCount; ++i) p.availableSquad[i] = m_available[i];
+    for (uint8_t s = 0; s < kMaxPlayers; ++s) {
+        p.claimedByPlayer[s] = m_claims[s];
+        p.slotConnected[s] = NetManager::Get().IsSlotReady(s) ? 1 : 0;
+        if (p.slotConnected[s]) CopyToField(p.playerNames[s], NetManager::Get().SlotName(s));
+    }
+    const int difficulty = EngineBridge::Get().GetDifficulty();
+    p.hostDifficulty = difficulty >= 0 ? static_cast<uint8_t>(difficulty) : 0xFF;
+    p.hostSpecialMode = m_hostSpecialMode;
+    if (m_hostInMission) CopyToField(p.currentMissionMap, EngineBridge::Get().MapName());
+    NetManager::Get().Broadcast(CH_LOBBY, p, true);
+}
+
+void SquadManager::HandleRoster(const SquadRosterResponsePacket& p) {
+    if (!NetManager::Get().IsClient()) return;
+    m_hostInMission = p.inMission != 0;
+    m_available.clear();
+    for (uint8_t i = 0; i < p.availableSquadCount && i < 8; ++i)
+        if (GetSquadmateInfo(p.availableSquad[i])) m_available.push_back(p.availableSquad[i]);
+    for (uint8_t s = 0; s < kMaxPlayers; ++s)
+        m_claims[s] = GetSquadmateInfo(p.claimedByPlayer[s]) ? p.claimedByPlayer[s] : SquadmateID::None;
+    WorldSync::Get().SetHostDifficulty(p.hostDifficulty);
+    const uint8_t special = SpecialModeName(p.hostSpecialMode) ? p.hostSpecialMode : 0;
+    if (special != m_hostSpecialMode)
+        Log(special ? "SquadManager: the host entered a special section (" + std::string(SpecialModeName(special)) + "); watching the host"
+                    : std::string("SquadManager: the host's special section ended"));
+    m_hostSpecialMode = special;
+    for (uint8_t s = 0; s < kMaxPlayers; ++s) {
+        m_slotOnline[s] = p.slotConnected[s] != 0;
+        m_playerNames[s] = m_slotOnline[s] ? SafeString(p.playerNames[s]) : std::string();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vitals (host-authoritative health of every player's pawn)
+// ---------------------------------------------------------------------------
+void SquadManager::BroadcastVitals() {
+    EngineBridge& eb = EngineBridge::Get();
+    PlayerVitalsPacket p{};
+    for (uint8_t s = 0; s < kMaxPlayers; ++s) {
+        if (s != 0 && (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s))) continue;
+        APawn* pawn = PawnForSlot(s);
+        if (!pawn) continue;
+        PlayerVitalsEntry& e = p.entries[p.count++];
+        e.playerIndex = s;
+        e.health = eb.GetHealth(pawn);
+        e.healthMax = eb.GetMaxHealth(pawn);
+        e.shields = eb.GetShields(pawn);
+        e.shieldsMax = eb.GetMaxShields(pawn);
+        e.downed = (eb.IsDownOrDead(pawn) || (s == 0 && m_hostDowned)) ? 1 : 0;
+        m_allVitals[s] = e;
+        m_haveVitals[s] = true;
+        if ((e.downed != 0) != m_loggedDowned[s]) {
+            m_loggedDowned[s] = e.downed != 0;
+            Log("SquadManager: Player " + std::to_string(s + 1) + "'s " + eb.NameWithNumber(pawn) +
+                (e.downed ? " is down" : " is back up"));
+        }
+    }
+    // v0.6.0: the squad's medi-gel and the downed host's bleed-out time.
+    m_hostMedigel = eb.GetMedigel(eb.PlayerPawn());
+    p.hostMedigel = static_cast<int16_t>(std::max(-1, std::min(m_hostMedigel, 32767)));
+    const float bleed = BleedOutSeconds();
+    p.bleedOutTenths = bleed < 0.0f ? 0 : static_cast<uint16_t>(std::min(65535.0f, std::max(1.0f, bleed * 10.0f)));
+    if (p.count) NetManager::Get().Broadcast(CH_COMBAT, p, true);
+}
+
+void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
+    if (!NetManager::Get().IsClient()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const uint8_t me = NetManager::Get().MySlot();
+    m_hostMedigel = p.hostMedigel;
+    m_bleedOutTenths = p.bleedOutTenths;
+    MirrorMedigel();
+    for (uint8_t i = 0; i < p.count && i < kMaxPlayers; ++i) {
+        const PlayerVitalsEntry& e = p.entries[i];
+        if (e.playerIndex < kMaxPlayers) { m_allVitals[e.playerIndex] = e; m_haveVitals[e.playerIndex] = true; }
+        if (e.playerIndex == 0) {
+            if (e.downed && !m_hostVitals.downed) GameState::Get().SetStatus("Shepard is down! Use Unity (medi-gel) from your power wheel.");
+            else if (!e.downed && m_hostVitals.downed) GameState::Get().SetStatus("Shepard is back up.");
+            m_hostVitals = e;
+        }
+        if (e.playerIndex != me) continue;
+        const bool wasDowned = m_myVitals.downed != 0;
+        const PlayerVitalsEntry prev = m_myVitals;
+        m_myVitals = e;
+        if (!m_possessed || !IsLivePawn(m_possessed) || eb.IsPendingKill(m_possessed)) continue;   // v0.17.0 (crash dumps 22:09/22:26)
+        // v0.18.0 (P3.4, "health bar jitters", 8:46): our game regenerates shields between packets and every packet snapped
+        // them back. Take the host's number only when it changed since the last packet (damage, the host's own regen),
+        // or when ours is far off (a quarter of the maximum).
+        const bool first = m_vitalsAppliedFor != m_possessed;
+        m_vitalsAppliedFor = m_possessed;
+        if (e.health >= 0) {
+            const float local = eb.GetHealth(m_possessed), want = std::max(1.0f, e.health);
+            const bool changed = first || std::fabs(e.health - prev.health) > 1.0f;
+            const float maxH = std::max(eb.GetMaxHealth(m_possessed), 1.0f);
+            if (std::fabs(local - want) > 1.0f && (changed || std::fabs(local - want) > maxH * 0.25f)) eb.SetHealth(m_possessed, want);
+        }
+        if (e.shields >= 0) {
+            const float local = eb.GetShields(m_possessed);
+            const bool changed = first || std::fabs(e.shields - prev.shields) > 1.0f;
+            const float maxS = std::max(eb.GetMaxShields(m_possessed), 1.0f);
+            // v0.18.4 (WORKLIST_2026-10-20d S8, X15: the shield bar still jittered while regenerating): while the host's shields
+            // rise, each packet is a little behind our own regen and pulled our bar back. Rising: only lift ours to it; ours
+            // goes down to the host's on damage (the host's number fell) or when it is a quarter off.
+            const bool rising = !first && e.shields > prev.shields + 1.0f;
+            const bool farOff = std::fabs(local - e.shields) > maxS * 0.25f;   // ("far" is a Windows macro)
+            const bool apply = farOff || (changed && (!rising || local < e.shields));
+            if (std::fabs(local - e.shields) > 1.0f && apply) eb.SetShields(m_possessed, e.shields);
+        }
+        // v0.18.6 (WORKLIST_2026-10-21 T7.4, d13: "the redness on the HUD does not appear; players die suddenly"): the
+        // host's numbers fell, so our game never ran its own hit path: give the player the hit feedback a player pawn gets.
+        if (!first && !e.downed && (e.shields < prev.shields - 1.0f || e.health < prev.health - 1.0f))
+            HitFeedback(e.shields < prev.shields - 1.0f && e.health >= prev.health - 1.0f);
+        if (e.downed && !wasDowned) {
+            eb.SetInputLocked(true);
+            GameState::Get().SetStatus("You are down! Wait for the host to revive you.");
+        } else if (!e.downed && wasDowned) {
+            eb.SetInputLocked(false);
+            GameState::Get().SetStatus("You have been revived.");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.18.10 (WORKLIST_2026-10-23 B3, M4/e15): other players' flashlights. The level's SFXSeqAct_AttachWeaponFlashlight
+// gives its one light actor to one pawn's SFXInventoryManager (AddWeaponDynamicLights), and SFXWeapon.AttachFlashlight
+// reads it from the weapon owner's own manager, so only that pawn shines: the host's Shepard on the host, the squadmate
+// we play on a client (EngineBridge::OnSeqOpActivated retargets it). Every other player's body on our screen gets a
+// copy of that light (Actor.Spawn with the level light as the template) through its own manager while the level's
+// light is on, and loses it when it goes off, the body changes or the world ends. Twice a second, so claims, joins and
+// the op's own animation delay are followed.
+// ---------------------------------------------------------------------------------------------------------------
+void SquadManager::OnLevelFlashlight(UObject* op, bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int32_t lightOff = eb.PropertyOffset(eb.ClassOf(op), "Flashlight");
+    const int32_t vfxOff = eb.PropertyOffset(eb.ClassOf(op), "CE_AdditionalEffect");
+    UObject* light = lightOff > 0 ? Field<UObject*>(op, static_cast<size_t>(lightOff)) : nullptr;
+    CutsceneWatch::Get().HostSendFlashlight(op, on);   // v0.18.15 (L9): every run goes to the clients (host only)
+    if (on && !light) return;   // an op without a weapon light (only the ambient "PlayerLight")
+    m_levelLightOn = on;
+    if (on) {
+        m_levelLight = light;
+        m_levelLightVfx = vfxOff > 0 ? Field<UObject*>(op, static_cast<size_t>(vfxOff)) : nullptr;
+    }
+    m_lightTickMs = 0;   // follow at once
+    if (m_lightLogs++ < 20)
+        Log(std::string("SquadManager: the level's flashlight is ") + (on ? "on" : "off") + " (" + eb.FullPath(op, 10) + (light ? ", light " + eb.NameWithNumber(light) : std::string()) +
+            "); other players' bodies follow");
+}
+
+void SquadManager::DropBodyLight(APawn* pawn, const char* why) {
+    auto it = m_bodyLights.find(pawn);
+    if (it == m_bodyLights.end()) return;
+    UObject* light = it->second;
+    m_bodyLights.erase(it);
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.IsLiveObject(pawn) && !eb.IsPendingKill(pawn)) {
+        UObject* inv = Field<UObject*>(pawn, Pawn_InvManager);
+        if (inv && eb.IsA(inv, "SFXInventoryManager") && Field<UObject*>(inv, InvManager_AttachedFlashlight) == light)
+            eb.Call(inv, "RemoveWeaponDynamicLights", "SFXInventoryManager", nullptr);
+    }
+    if (light && eb.IsLiveObject(light) && !eb.IsPendingKill(light)) {
+        Parms::ActorDestroy d{};
+        eb.Call(light, "Destroy", "Actor", &d);
+    }
+    if (m_lightLogs++ < 30) Log("SquadManager: weapon light off for " + (eb.IsLiveObject(pawn) ? eb.NameWithNumber(pawn) : std::string("a gone body")) + " (" + why + ")");
+}
+
+void SquadManager::WeaponLightsTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_lightEpoch) {   // the old world's lights and pawns are gone with it
+        m_lightEpoch = eb.WorldEpoch();
+        m_bodyLights.clear();
+        m_levelLightOn = false;
+        m_levelLight = m_levelLightVfx = nullptr;
+    }
+    if (now - m_lightTickMs < 500.0) return;
+    m_lightTickMs = now;
+    const bool live = m_levelLightOn && m_levelLight && eb.IsLiveObject(m_levelLight) && !eb.IsPendingKill(m_levelLight);
+    NetManager& net = NetManager::Get();
+    APawn* lit = net.IsClient() && m_possessed ? m_possessed : eb.PlayerPawn();   // the body the level's op lights here
+    std::vector<APawn*> want;
+    if (live && net.IsActive()) {
+        for (uint8_t s = 0; s < kMaxPlayers; ++s) {
+            if (s != 0 && m_claims[s] == SquadmateID::None) continue;
+            if (net.IsClient() && s == net.MySlot()) continue;
+            APawn* body = PawnForSlot(s);
+            if (!body || body == lit || !eb.IsLiveObject(body) || eb.IsPendingKill(body) || eb.IsDownOrDead(body)) continue;
+            if (std::find(want.begin(), want.end(), body) == want.end()) want.push_back(body);
+        }
+    }
+    std::vector<APawn*> drop;
+    for (auto& [pawn, light] : m_bodyLights)
+        if (std::find(want.begin(), want.end(), pawn) == want.end()) drop.push_back(pawn);
+    for (APawn* p : drop) DropBodyLight(p, live ? "not another player's body now" : "the level's light is off");
+    for (APawn* body : want) {
+        if (m_bodyLights.count(body)) continue;
+        UObject* inv = Field<UObject*>(body, Pawn_InvManager);
+        if (!inv || !eb.IsA(inv, "SFXInventoryManager") || (Field<uint32_t>(inv, InvManager_Flags3A4) & InvManager_bFlashlightAttached)) continue;
+        const FVector at = eb.Location(body);
+        Parms::ActorSpawn sp{};
+        sp.SpawnClass = eb.ClassOf(m_levelLight);
+        sp.SpawnLocation = { at.X, at.Y, at.Z + 60.0f };
+        sp.ActorTemplate = m_levelLight;   // same class: brightness, colour, cone and radius come along
+        sp.bNoCollisionFail = 1;
+        eb.Call(body, "Spawn", "Actor", &sp);
+        UObject* light = static_cast<UObject*>(sp.ReturnValue);
+        bool ok = false;
+        if (light && eb.IsLiveObject(light)) {
+            Parms::AddWeaponDynamicLights a{ light, nullptr, m_levelLightVfx };
+            ok = eb.Call(inv, "AddWeaponDynamicLights", "SFXInventoryManager", &a) &&
+                 (Field<uint32_t>(inv, InvManager_Flags3A4) & InvManager_bFlashlightAttached) && Field<UObject*>(inv, InvManager_AttachedFlashlight) == light;
+            if (ok) m_bodyLights[body] = light;
+            else { Parms::ActorDestroy d{}; eb.Call(light, "Destroy", "Actor", &d); }
+        }
+        if (m_lightLogs++ < 30) {
+            UObject* weapon = Field<UObject*>(body, Pawn_Weapon);
+            Log("SquadManager: weapon light on for " + eb.NameWithNumber(body) + " (a copy of " + eb.NameWithNumber(m_levelLight) + "): " +
+                (ok ? "OK, on " + (weapon ? eb.NameWithNumber(weapon) : std::string("no weapon yet")) : light ? std::string("AddWeaponDynamicLights FAILED") : std::string("Spawn FAILED")));
+        }
+    }
+}
+
+} // namespace ME3Coop
+
+namespace ME3Coop {
+
+// v0.8.1 probe (applywatch, Cowork: injected client transforms never moved Garrus on a sim host): why
+// ApplyRemoteTransforms skips each slot, or where it moved its pawn, for 3 s (twice a second per slot).
+void SquadManager::WatchSkip(uint8_t slot, const std::string& what, double now) {
+    if (now >= m_applyWatchUntilMs || slot >= kMaxPlayers) return;
+    if (what == m_applyWatchLast[slot] && now - m_applyWatchLastMs[slot] < 500.0) return;
+    m_applyWatchLast[slot] = what;
+    m_applyWatchLastMs[slot] = now;
+    Log("SquadManager: applywatch Player " + std::to_string(slot + 1) + ": " + what);
+}
+
+void SquadManager::ProbeApplyWatch() {
+    m_applyWatchUntilMs = EngineBridge::NowMs() + 3000.0;
+    for (auto& s : m_applyWatchLast) s.clear();
+    Log("SquadManager: applywatch for 3 s (role " + std::string(NetManager::Get().IsHost() ? "host" : NetManager::Get().IsClient() ? "client" : "none") + ")");
+}
+
+} // namespace ME3Coop
+
+namespace ME3Coop {
+
+// v0.9.0 (stage 5.2): the story removes a claimed squadmate (Thessia, Horizon, the Virmire survivor,
+// squad changes) or the host's squad simply doesn't include it. When the claimed squadmate is missing
+// from the host's available list for long enough, release the claim and tell that player why, so it
+// watches the host and picks someone else instead of waiting for a pawn that never comes.
+void SquadManager::HostClaimWatch(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_claimWatchEpoch) {
+        m_claimWatchEpoch = eb.WorldEpoch();
+        m_claimWatchStartMs = now;
+        for (uint8_t s = 0; s < kMaxPlayers; ++s) { m_claimMissingSince[s] = 0; m_claimSeenThisWorld[s] = false; }
+    }
+    if (!eb.WorldSettled() || now - m_claimWatchStartMs < 10000.0) return;
+    const bool cine = eb.InMission() && WorldSync::Get().LocalCinematic();   // scenes hide or move squadmates
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        const SquadmateID id = m_claims[s];
+        if (id == SquadmateID::None || !NetManager::Get().IsSlotReady(s) || cine) { m_claimMissingSince[s] = 0; continue; }
+        // v0.13.0: lent to the story and still in the world (e.g. hidden for a scene): not gone.
+        if (m_lend[s].active && FindCompanion(id)) { m_claimMissingSince[s] = 0; continue; }
+        if (std::find(m_available.begin(), m_available.end(), id) != m_available.end()) {
+            m_claimSeenThisWorld[s] = true;
+            m_claimMissingSince[s] = 0;
+            continue;
+        }
+        if (m_claimMissingSince[s] == 0) { m_claimMissingSince[s] = now; continue; }
+        // Missing for 4 s after being here (left the squad), or 30 s into a world it never appeared in.
+        const double wait = m_claimSeenThisWorld[s] ? 4000.0 : 30000.0;   // v0.11.0: 10 s felt late (two-PC: 12 s)
+        if (now - m_claimMissingSince[s] < wait) continue;
+        const SquadmateInfo* info = GetSquadmateInfo(id);
+        const std::string name = info ? info->name : "Your squadmate";
+        const std::string reason = m_claimSeenThisWorld[s] ? name + " left the squad"
+                                   : name + (eb.InMission() ? " isn't in this mission's squad" : " isn't in the squad");
+        m_claims[s] = SquadmateID::None;
+        m_claimMissingSince[s] = 0;
+        m_rosterDirty = true;
+        SelectSquadmateResponsePacket r{};
+        r.playerIndex = s;
+        r.assignedSquadmate = SquadmateID::None;
+        r.success = 1;
+        CopyToField(r.reason, reason);
+        NetManager::Get().SendToSlot(s, CH_LOBBY, r, true);
+        Log("SquadManager: released Player " + std::to_string(s + 1) + "'s claim: " + reason);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// squadwatch (v0.10.3, Cowork D2): every henchman pawn's tag, controller, hidden/parked state, logged on
+// change, so one play through the prologue shows where the story swaps or hides Anderson. Works without
+// a session.
+// ---------------------------------------------------------------------------
+void SquadManager::ProbeSquadWatch(const std::string& args) {
+    const double secs = args.empty() ? 600.0 : std::max(10.0, std::min(atof(args.c_str()), 7200.0));
+    if (args == "off") { m_squadWatchUntilMs = 0; Log("SquadManager: squadwatch off"); return; }
+    m_squadWatchUntilMs = EngineBridge::NowMs() + secs * 1000.0;
+    m_squadWatchLast.clear();
+    m_squadWatchPick = nullptr;
+    Log("SquadManager: squadwatch on for " + std::to_string(static_cast<int>(secs)) + " s (logs henchman changes; `squadwatch off` ends it)");
+}
+
+void SquadManager::SquadWatchTick(double now) {
+    if (now >= m_squadWatchUntilMs) {
+        if (m_squadWatchUntilMs > 0) { m_squadWatchUntilMs = 0; Log("SquadManager: squadwatch done"); }
+        return;
+    }
+    if (now < m_squadWatchNextMs) return;
+    m_squadWatchNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* hench = eb.FindClass("SFXPawn_Henchman");
+    if (!hench) return;
+    APawn* me = m_originalShepard ? m_originalShepard : eb.PlayerPawn();
+    const FVector at = me ? eb.Location(me) : FVector();
+    std::unordered_map<APawn*, std::string> seen;
+    APawn* andersonPick = nullptr;
+    float andersonD = 0;
+    for (APawn* p : eb.CollectPawns()) {
+        if (!eb.IsA(p, hench)) continue;
+        const float d = me ? (eb.Location(p) - at).Size() : 0.0f;
+        AController* c = eb.ControllerOf(p);
+        const bool hidden = (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden) != 0;
+        const SquadmateID id = IdentifyUncached(p);
+        std::string desc = "tag " + eb.FNameToString(eb.TagOf(p)) + ", " + (c ? eb.Name(eb.ClassOf(c)) : "no controller") +
+                           (hidden ? ", hidden" : ", visible") + (d > 10000.0f ? ", parked/far" : d > 2500.0f ? ", away" : ", near Shepard") +
+                           (p == m_possessed ? ", OURS" : "");
+        if (id == SquadmateID::Anderson && (!andersonPick || d < andersonD)) { andersonPick = p; andersonD = d; }
+        auto old = m_squadWatchLast.find(p);
+        if (old == m_squadWatchLast.end()) Log("SquadManager: squadwatch + " + eb.NameWithNumber(p) + ": " + desc);
+        else if (old->second != desc) Log("SquadManager: squadwatch ~ " + eb.NameWithNumber(p) + ": " + desc + " (was " + old->second + ")");
+        seen.emplace(p, desc);
+    }
+    for (const auto& [p, desc] : m_squadWatchLast)
+        if (!seen.count(p)) Log("SquadManager: squadwatch - a henchman left the world (was " + desc + ")");
+    m_squadWatchLast.swap(seen);
+    if (andersonPick != m_squadWatchPick) {
+        m_squadWatchPick = andersonPick;
+        Log("SquadManager: squadwatch: a claim of Anderson would now use " + (andersonPick ? eb.NameWithNumber(andersonPick) : std::string("nobody")));
+    }
+}
+} // namespace ME3Coop

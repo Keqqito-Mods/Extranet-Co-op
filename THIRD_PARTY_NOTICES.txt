@@ -1,0 +1,17 @@
+Extranet Co-op: third-party notices
+===================================
+
+The ASIs are built with these libraries, git submodules under extern\ with their own licence files:
+
+  Library      Licence                    Source                                      Licence file
+  MinHook      BSD 2-Clause               https://github.com/TsudaKageyu/minhook      extern\minhook\LICENSE.txt
+  ENet         MIT                        https://github.com/lsalzman/enet            extern\enet\LICENSE
+  Dear ImGui   MIT                        https://github.com/ocornut/imgui            extern\imgui\LICENSE.txt
+
+Not included: the Steamworks SDK (Valve Corporation). Download it yourself (BUILDING.txt); the released mod ships
+Valve's redistributable steam_api64.dll.
+
+The installer and the picture tool list their own NuGet libraries in tools\TextureCache\THIRD_PARTY_NOTICES.txt.
+
+Mass Effect is a trademark of EA International (Studio and Publishing) Ltd. This mod is not made, endorsed or
+supported by BioWare or Electronic Arts. It contains no game files.
