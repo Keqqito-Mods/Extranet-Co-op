@@ -108,7 +108,7 @@ If you do not want to follow the proper directions to submit logs, please just e
 - Anything cutscene related: jitters, missing actor, late actor, no vehicles, etc.
 - Shepard lost his talents & I had to spend my points again.
 - I skipped dialogue really quickly and soft-locked my friend.
-
+- Anything listed in the release notes as known issues.
 </details>
 
 Note the time of anything worth reporting. Take screenshots or small videos/GIFs when appropriate and send them as well. If other players were in the session, their logs from the same folder on their PCs help a lot. Please name each file or folder by player, for example `Host`, `Player 2`.
