@@ -49,6 +49,7 @@ public:
     APawn* FindCompanion(uint8_t id);       // the squadmate's pawn in this world (nullptr if none)
     APawn* PawnForSlot(uint8_t slot);       // what represents that player here
     APawn* LocalShepard();                  // Shepard in this world (the host's, mirrored on clients)
+    const PlayerVitalsEntry* HostVitals() const { return m_haveVitals[0] ? &m_vitals[0] : nullptr; }   // the host's last numbers
     // ME2 v0.21.0: that player's interpolated transform now (false = none); read-only (ME2's HammerLE2 holds our copy of the host's
     // Hammerhead at the host's samples while we're on foot)
     bool RemoteSample(uint8_t slot, double nowMs, TransformSample& out) const { return slot < kMaxPlayers && m_remote[slot].Sample(nowMs, out); }
@@ -103,8 +104,6 @@ private:
     void RefreshAvailable();
     void BroadcastRoster();
     void BroadcastVitals();
-    void HoldHostCopy();                        // v0.21.65 (ME2): client tick
-    void ReleaseHoldRegen(bool live);           // v0.21.66 (ME2): the held copy's regen back (live) or forgotten
     void ApplyVitals(const PlayerVitalsPacket& p);
     void HandleTransform(uint8_t fromSlot, const PawnTransformPacket& p);
     void HandleClaimRequest(uint8_t fromSlot, const SelectSquadmateRequestPacket& p);
@@ -163,16 +162,7 @@ private:
     uint64_t m_autoClaimEpoch = 0;
     double m_claimMissingSinceMs = 0;           // client: our claim isn't in the host's squad here since
     bool m_downLocked = false;
-    // v0.21.65 (ME2, me2-qa 002185): client: our copy of the host's Shepard while the host is down or dead, held at the host's
-    // numbers every tick (its own regen climbed ~25 health between the 250 ms vitals)
-    APawn* m_hostCopyHold = nullptr;
-    float m_holdHealth = 1.0f, m_holdShields = 0.0f;
-    bool m_holdLogged = false;
-    int m_holdTicks = 0;
-    double m_holdLastMs = 0;                    // v0.21.66
-    UObject* m_holdRegenModule = nullptr;       // v0.21.66: the regen we switched off on the held copy
-    float m_holdRegenRate = 0;
-    bool m_holdEffectHeld = false;
+    APawn* m_flooredCopy = nullptr;             // client: our copy of the host's Shepard, kept at 1 health or more (compared first)
     // R2: client, ME1 hubs: our squadmate's pawn as our body (AI off, no collision); our Shepard hidden outside scenes
     APawn* m_body = nullptr;
     APawn* m_bodyShepard = nullptr;

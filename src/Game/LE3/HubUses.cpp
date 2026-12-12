@@ -411,6 +411,7 @@ void KismetSync::LocalTalkGuard(double now) {
             Log("KismetSync: our copy of the host's conversation " + std::to_string(res) + " runs " +
                 std::to_string(static_cast<int>((now - m_hostTalkSeenMs) / 1000.0)) + " s after the host's ended: " +
                 (ended ? "ended here" : "RemoveConversation FAILED"));
+            if (ended) m_talkEndedMs = now;   // v0.21.65
             m_hostTalkResRef = 0;
             m_localTalkSinceMs = 0;
             return;
@@ -432,11 +433,52 @@ void KismetSync::LocalTalkGuard(double now) {
     const bool ended = mgr && eb.Call(mgr, "RemoveConversation", "BioConversationManager", &rc);
     Log("KismetSync: a talk with " + eb.NameWithNumber(target) + " started in our game alone (the game's own use; " + gated->path +
         " goes through the host): " + (ended ? "ended here" : "RemoveConversation FAILED") + "; asking the host instead");
+    if (ended) m_talkEndedMs = now;   // v0.21.65
     m_localTalkSinceMs = 0;
     m_lastUseMs = 0;
     m_talkGuardIgnoreMode = true;
     HubClientUsePress(now, target);
     m_talkGuardIgnoreMode = false;
+}
+
+// v0.21.65 (the coordinator, 11 Dec, after ME2 v0.21.87: ME2's clean-up of a cut-short talk left the game's HUD off): the
+// RemoveConversation above is native, and whether it ends the cinematic mode the talk began (BioPlayerController.SetCinematicMode,
+// which also switches myHUD.bShowHUD) isn't known; the path never ran in QA (529 client logs, 11 Dec). 3 s after it the HUD and the
+// cinematic flag are logged, and a cinematic mode still on with no conversation or scene left is ended the game's own way,
+// SetCinematicMode(false) (HUD, move and look input, the squad's AI). It also shows our pawn: one hidden before stays hidden.
+void KismetSync::TalkEndHudCheck(double now) {
+    if (m_talkEndedMs == 0 || now - m_talkEndedMs < 3000.0) return;
+    m_talkEndedMs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || !eb.IsLiveObject(pc) || !eb.IsA(pc, "BioPlayerController")) return;
+    auto hudState = [&]() -> const char* {
+        UObject* hud = Field<UObject*>(pc, PC_myHUD);
+        if (!hud || !eb.IsLiveObject(hud) || !eb.IsA(hud, "HUD")) return "none";
+        return (Field<uint32_t>(hud, HUD_Flags5A4) & HUD_bShowHUD) ? "shown" : "HIDDEN";
+    };
+    auto cineOn = [&]() { return (Field<uint32_t>(pc, PC_Flags77C) & PC_bCinematicMode) != 0; };
+    WorldSync& ws = WorldSync::Get();
+    const bool busy = ws.LocalConversationRunning() || ws.HostInCinematic() || CutsceneWatch::Get().HubSceneWatchedHere();
+    const std::string before = "game mode " + std::to_string(eb.CurrentGameMode()) + ", cinematic mode " + (cineOn() ? "ON" : "off") +
+                               ", the game's HUD " + hudState();
+    if (!cineOn() || busy) {
+        Log("KismetSync: 3 s after ending the talk here: " + before + (cineOn() ? "; a conversation or scene runs: left alone" : "; nothing to do"));
+        return;
+    }
+    UObject* pawn = reinterpret_cast<UObject*>(eb.PlayerPawn());
+    const bool hidden = pawn && eb.IsLiveObject(pawn) && (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) != 0;
+    Parms::SetCinematicMode p{};
+    p.bInCinematicMode = 0; p.bAffectsHUD = 1; p.bAffectsMovement = 1; p.bAffectsTurning = 1; p.bAffectsButtons = 1;
+    const bool ok = eb.Call(pc, "SetCinematicMode", "BioPlayerController", &p);
+    bool rehid = false;
+    if (hidden && eb.IsLiveObject(pawn) && !eb.IsPendingKill(pawn) && !(Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden)) {
+        Parms::SetHidden h{ 1 };
+        rehid = eb.Call(pawn, "SetHidden", "Actor", &h);
+    }
+    Log("KismetSync: 3 s after ending the talk here: " + before + "; ended it with SetCinematicMode(false): " + (ok ? "called" : "FAILED") +
+        "; cinematic mode now " + (cineOn() ? "ON" : "off") + ", the game's HUD now " + hudState() + (rehid ? "; our pawn hidden again (as before)" : ""));
+    COOP_EXPECT_MSG(std::string(hudState()) != "HIDDEN", "V2165.hud", "the game's HUD still hidden after SetCinematicMode(false)");
 }
 
 // v0.18.28 (WORKLIST_2026-10-27 A4): `forced` = the probe's `use <actor>`, a press on that actor instead of the selection.

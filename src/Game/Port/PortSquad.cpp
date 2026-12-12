@@ -121,10 +121,9 @@ void PortSquad::OnSessionEnded() {
     SetShepardMirror(nullptr);
     if (m_watching || m_downLocked) eb.SetInputLocked(false);
     m_watching = m_downLocked = false;
-#if ME_GAME == 1 || ME_GAME == 2   // ME1 v0.21.184: the host-copy vitals (me2-code v0.21.64-66) in ME1 too (me1-qa 002211)
-    ReleaseHoldRegen(false);   // v0.21.66: the old world's module is gone; nothing written
-#endif
-    m_hostCopyHold = nullptr;   // v0.21.65
+    // ME1 v0.21.200: the 1-health floor off our own Shepard again (ApplyVitals put it there while he stood in for the host's)
+    if (m_flooredCopy && m_flooredCopy == eb.PlayerPawn() && IsLivePawn(m_flooredCopy) && !eb.IsPendingKill(m_flooredCopy)) eb.SetMin1Health(m_flooredCopy, false);
+    m_flooredCopy = nullptr;
     for (auto& c : m_claims) c = 0;
     for (auto& b : m_remote) b.Reset();
     for (double& t : m_remoteRecvMs) t = 0;
@@ -186,10 +185,7 @@ void PortSquad::ResetWorld() {
     m_mirror = nullptr;
     m_watching = false;
     m_downLocked = false;
-#if ME_GAME == 1 || ME_GAME == 2   // ME1 v0.21.184: the host-copy vitals (me2-code v0.21.64-66) in ME1 too (me1-qa 002211)
-    ReleaseHoldRegen(false);   // v0.21.66: the old world's module is gone; nothing written
-#endif
-    m_hostCopyHold = nullptr;   // v0.21.65: a new world's copy may sit at the old address
+    m_flooredCopy = nullptr;   // a new world's copy may sit at the old address
     m_nextPossessMs = 0;
     for (auto& b : m_remote) b.Reset();
     for (double& t : m_remoteRecvMs) t = 0;
@@ -411,6 +407,14 @@ void PortSquad::SetShepardMirror(APawn* pawn) {
     APawn* old = m_mirror;
     m_mirror = nullptr;
     if (old && IsLivePawn(old) && !eb.IsPendingKill(old)) {
+#if ME_GAME == 1
+        // v0.21.214 (E2450-1): its touches were skipped while it mirrored (LE1 EngineBridgeGame); its untouches go the same way
+        // before it is ours again, so no trigger keeps a touch it never saw
+        m_mirror = old;
+        Parms::SetCollision none{ 0u, 0u, 0u };
+        eb.Call(old, "SetCollision", "Actor", &none);
+        m_mirror = nullptr;
+#endif
         Parms::SetCollision sc{ m_mirrorHadCollide ? 1u : 0u, m_mirrorHadBlock ? 1u : 0u, 0u };
         eb.Call(old, "SetCollision", "Actor", &sc);
         PortGame::SetSelectable(old, true);
@@ -421,10 +425,19 @@ void PortSquad::SetShepardMirror(APawn* pawn) {
     m_mirrorHadCollide = (f & Actor_bCollideActors) != 0;
     m_mirrorHadBlock = (f & Actor_bBlockActors) != 0;
     Parms::SetCollision sc{ 0u, 0u, 0u };
-    const bool ok = eb.Call(pawn, "SetCollision", "Actor", &sc);
+    bool ok = eb.Call(pawn, "SetCollision", "Actor", &sc);   // its touches end here the game's own way
     PortGame::SetSelectable(pawn, false);   // ME1: no "Talk" prompt on it for the squadmate we control
     m_mirror = pawn;
+#if ME_GAME == 1
+    // v0.21.214 (E2450-1, me1-qa n47-n53): in ME1 a pawn with actor collision off leaves the collision hash, and its body then renders
+    // black until the host walks. So ME1's mirror collides (no blocking); its script touches are skipped while it mirrors (LE1
+    // EngineBridgeGame), the host's Shepard touching the host's triggers.
+    Parms::SetCollision on{ 1u, 0u, 0u };
+    ok = eb.Call(pawn, "SetCollision", "Actor", &on) && ok;
+    Log("PortSquad: " + eb.NameWithNumber(pawn) + " mirrors the host's Shepard; actor collision on without blocking, its touches skipped" + (ok ? "" : " (a SetCollision call FAILED)"));
+#else
     Log("PortSquad: " + eb.NameWithNumber(pawn) + " mirrors the host's Shepard; actor collision " + (ok ? "off" : "could NOT be turned off"));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -543,65 +556,9 @@ void PortSquad::ClientTick(double now) {
         m_preLendCheckPawn = nullptr;
     }
     WeaponTick(now);
-#if ME_GAME == 1 || ME_GAME == 2   // ME1 v0.21.184: the host-copy vitals (me2-code v0.21.64-66) in ME1 too (me1-qa 002211)
-    HoldHostCopy();
-#endif
     SendLocalTransform(now);
     ApplyRemoteTransforms(now);
 }
-
-#if ME_GAME == 1 || ME_GAME == 2   // ME1 v0.21.184: the host-copy vitals (me2-code v0.21.64-66) in ME1 too (me1-qa 002211)
-// v0.21.65 (me2-qa 002185): client: while the host is down or dead, our copy of his Shepard keeps the host's numbers every tick
-// v0.21.66 (me2-qa 002197: 'EXPECT FAIL V265.hold ... climbed to 28 while held at 1' 46 s after the death, after the squad menu): the
-// copy's regen ran between our ticks. Its regen is off while held (PortGame::WriteRegen / HoldEffectRegen, as PortRegen's down), and
-// the expect counts only ticks that follow a held tick within 250 ms.
-void PortSquad::ReleaseHoldRegen(bool live) {
-    if (live && m_holdRegenModule) PortGame::WriteRegen(m_holdRegenModule, m_holdRegenRate, true);
-    if (live && m_holdEffectHeld && m_hostCopyHold) PortGame::HoldEffectRegen(m_hostCopyHold, false);
-    m_holdRegenModule = nullptr;
-    m_holdEffectHeld = false;
-}
-
-void PortSquad::HoldHostCopy() {
-    if (!m_hostCopyHold) return;
-    EngineBridge& eb = EngineBridge::Get();
-    APawn* shep = LocalShepard();
-    if (shep != m_hostCopyHold || shep == m_possessed || !IsLivePawn(shep) || eb.IsPendingKill(shep) || eb.IsDead(shep)) {
-        ReleaseHoldRegen(shep == m_hostCopyHold && IsLivePawn(shep) && !eb.IsPendingKill(shep));
-        m_hostCopyHold = nullptr;
-        return;
-    }
-    if (m_holdTicks == 0) {
-        PortGame::RegenState st;
-        if (PortGame::ReadRegen(shep, st) && st.regenerates && st.module) {
-            m_holdRegenModule = st.module;
-            m_holdRegenRate = st.rate;
-            PortGame::WriteRegen(st.module, st.rate, false);
-        }
-        if (PortGame::HoldEffectRegen(shep, true) > 0) m_holdEffectHeld = true;
-        Log("PortSquad: our copy of the host's " + eb.NameWithNumber(shep) + ": its health regen off while held" +
-            (m_holdRegenModule ? std::string() : std::string(" (no regen module found)")) + (m_holdEffectHeld ? ", a regen effect held" : ""));
-    }
-    const double now = EngineBridge::NowMs();
-    const float h = eb.GetHealth(shep), s = eb.GetShields(shep);
-    // the hold keeps it within a tick's regen; a climb past 5% of the maximum right after a held tick means it isn't holding
-    if (m_holdTicks++ > 0 && now - m_holdLastMs < 250.0)
-        COOP_EXPECT_MSG(h <= m_holdHealth + std::max(2.0f, eb.GetMaxHealth(shep) * 0.05f), "V265.hold",
-                    "our copy of the host's " + eb.NameWithNumber(shep) + " climbed to " + std::to_string(static_cast<int>(h)) + " while held at " +
-                    std::to_string(static_cast<int>(m_holdHealth)) + ", " + std::to_string(static_cast<int>(now - m_holdLastMs)) + " ms after the last held tick");
-    m_holdLastMs = now;
-    bool set = false;
-    if (h > m_holdHealth + 0.5f && eb.SetHealth(shep, m_holdHealth)) set = true;
-    if (s > m_holdShields + 0.5f && eb.SetShields(shep, m_holdShields)) set = true;
-    if (set && !m_holdLogged) {
-        m_holdLogged = true;
-        char line[200];
-        snprintf(line, sizeof(line), "PortSquad: our copy of the host's %s is held at the host's numbers every tick while he is down or dead: health %.0f -> %.0f, shields %.0f -> %.0f",
-                 eb.NameWithNumber(shep).c_str(), h, m_holdHealth, s, m_holdShields);
-        Log(line);
-    }
-}
-#endif
 
 // A client with no squadmate in a mission takes the first free one the host offers (once per world): the core loop
 // starts without a trip to the overlay. Overlay -> Squad changes it.
@@ -1593,6 +1550,9 @@ void PortSquad::SendLocalTransform(double now) {
     else {
         if (eb.IsDownOrDead(pawn)) p.movementFlags |= MovementFlags::Downed;
         if (const PortGame::CoverSupport* cs = PortGame::GetCoverSupport(); cs && cs->flags) p.movementFlags |= cs->flags(pawn);   // v0.20.63 (O3)
+#if ME_GAME == 2
+        if (host && eb.IsA(pawn, "Vehicle")) p.movementFlags |= MovementFlags::HostVehicle;   // v0.21.74 (protocol 518)
+#endif
     }
     if (host) net.Broadcast(CH_TRANSFORM, p, false);
     else net.SendToHost(CH_TRANSFORM, p, false);
@@ -1622,6 +1582,11 @@ void PortSquad::HandleTransform(uint8_t fromSlot, const PawnTransformPacket& in)
         if (const PortGame::RemoteVehicleSupport* rv = PortGame::GetRemoteVehicleSupport(); rv && rv->sample) rv->sample(p.playerIndex, p);
         return;
     }
+    // ME2 v0.21.74 (me2-qa 002116/002323: our copy of the host's Hammerhead slid onto its Shepard as it got out): the host in or out of
+    // its vehicle is another body, so nothing is interpolated between the two
+    if (const TransformSample* last = m_remote[p.playerIndex].Newest();
+        last && ((last->flags ^ s.flags) & MovementFlags::HostVehicle) && static_cast<int32_t>(s.sequence - last->sequence) > 0)
+        m_remote[p.playerIndex].Reset();
     if (m_remote[p.playerIndex].Push(s, EngineBridge::NowMs())) m_remoteRecvMs[p.playerIndex] = EngineBridge::NowMs();
 }
 
@@ -1643,6 +1608,8 @@ void PortSquad::ApplyRemoteTransforms(double now) {
                 // v0.19.161: our copy of the host's vehicle follows the host's transforms instead (the host sends its vehicle)
                 pawn = PortGame::HostVehicleCopy();
                 if (!pawn || PortGame::IsOwnVehicle(pawn)) { SetShepardMirror(nullptr); continue; }
+                SetShepardMirror(pawn);
+                continue;   // ME2 v0.21.74: HammerLE2's HoldHostCopy moves it (two movers: this one ignored its hold)
             }
             SetShepardMirror(pawn);
 #if ME_GAME == 1
@@ -1844,53 +1811,18 @@ void PortSquad::ApplyVitals(const PlayerVitalsPacket& p) {
         m_vitals[e.playerIndex] = e;
         m_haveVitals[e.playerIndex] = true;
         if (e.playerIndex == 0) PortRevive::Get().OnHostVitals(e.downed != 0, p.hostMedigel, p.bleedOutTenths, e.health);   // R5
-#if ME_GAME == 1 || ME_GAME == 2   // ME1 v0.21.184: the host-copy vitals (me2-code v0.21.64-66) in ME1 too (me1-qa 002211)
-        // v0.21.64 (ME2, me2-qa 002165: the host's Shepard went down and 'DIVERGE player1 health host=2/0 client=1000/1000' held 66 s): our
-        // copy of the host's Shepard never took the host's numbers. It takes the host's share of health and shields onto its own maximums
-        // (at least 1 health: the copy must not die here), when they differ by more than 2%.
+        // ME1 v0.21.200, both games (me1-qa 002377 E2377-1, ME2 002269): v0.21.64-66 wrote the host's health and shields onto our copy of
+        // his Shepard. The game's HUD arc and its near-death screen read that pawn, not the squadmate we control, so a hurt or downed
+        // host turned our screen dark and red. Our copy keeps its own numbers now; the co-op bars, the down state and StateNet
+        // read the packet (m_vitals, PortRevive, HostVitals). Only the 1-health floor stays: the host decides his death.
         if (e.playerIndex == 0 && e.playerIndex != me) {
             APawn* shep = LocalShepard();
-            if (shep && shep != m_possessed && shep != eb.PlayerPawn() && IsLivePawn(shep) && !eb.IsPendingKill(shep) && !eb.IsA(shep, "Vehicle") && !eb.IsDead(shep)) {
-                static APawn* s_floored = nullptr;   // the host decides his death; a hit here must not kill the copy at 1 health
-                if (s_floored != shep) { s_floored = shep; eb.SetMin1Health(shep, true); }
-                const float mh = eb.GetMaxHealth(shep), ms = eb.GetMaxShields(shep);
-                int changed = 0;
-                if (e.healthMax > 1.0f && mh > 1.0f) {
-                    const float want = std::max(1.0f, std::max(0.0f, e.health) / e.healthMax * mh);
-                    if (std::fabs(eb.GetHealth(shep) - want) > mh * 0.02f && eb.SetHealth(shep, want)) changed |= 1;
-                }
-                if (e.shieldsMax > 1.0f && ms > 1.0f && e.shields >= 0.0f) {
-                    const float want = std::max(0.0f, e.shields) / e.shieldsMax * ms;
-                    if (std::fabs(eb.GetShields(shep) - want) > ms * 0.02f && eb.SetShields(shep, want)) changed |= 2;
-                }
-                // v0.21.65 (me2-qa 002185: during the down 'DIVERGE player1 health host=2/0 client=65/63', after the death 0 vs 51-126
-                // per mille): between these 250 ms packets the copy's own regen climbed again. While the host is down or dead it is held
-                // at the host's numbers every tick (ClientTick).
-                const bool hold = e.downed || (e.healthMax > 1.0f && e.health < 1.0f);
-                if (hold) {
-                    if (m_hostCopyHold != shep) { if (m_hostCopyHold) ReleaseHoldRegen(false); m_holdLogged = false; m_holdTicks = 0; }
-                    m_hostCopyHold = shep;
-                    m_holdHealth = (e.healthMax > 1.0f && mh > 1.0f) ? std::max(1.0f, std::max(0.0f, e.health) / e.healthMax * mh) : 1.0f;
-                    m_holdShields = (e.shieldsMax > 1.0f && ms > 1.0f) ? std::max(0.0f, e.shields) / e.shieldsMax * ms : 0.0f;
-                } else if (m_hostCopyHold) {
-                    ReleaseHoldRegen(m_hostCopyHold == shep);   // v0.21.66: its regen back
-                    m_hostCopyHold = nullptr;
-                    Log("PortSquad: our copy of the host's " + eb.NameWithNumber(shep) + " is no longer held (the host is up)");
-                }
-                static int s_copyLogs = 0;
-                static bool s_lastDown = false;
-                const bool downFlip = (e.downed != 0) != s_lastDown;   // a down or a get-up is logged past the cap
-                s_lastDown = e.downed != 0;
-                if (changed && (s_copyLogs < 10 || downFlip)) {
-                    ++s_copyLogs;
-                    char line[200];
-                    snprintf(line, sizeof(line), ": health %.0f/%.0f, shields %.0f/%.0f (the host's %.0f/%.0f, %.0f/%.0f)%s",
-                             eb.GetHealth(shep), mh, eb.GetShields(shep), ms, e.health, e.healthMax, e.shields, e.shieldsMax, e.downed ? ", down" : "");
-                    Log("PortSquad: our copy of the host's " + eb.NameWithNumber(shep) + " takes the host's numbers" + line);
-                }
+            if (shep && shep != m_flooredCopy && shep != m_possessed && shep != eb.PlayerPawn() && IsLivePawn(shep) && !eb.IsPendingKill(shep) &&
+                !eb.IsA(shep, "Vehicle") && !eb.IsDead(shep)) {
+                m_flooredCopy = shep;
+                eb.SetMin1Health(shep, true);
             }
         }
-#endif
         if (e.playerIndex != me) continue;
         const PlayerVitalsEntry prev = m_myVitals;
         m_myVitals = e;

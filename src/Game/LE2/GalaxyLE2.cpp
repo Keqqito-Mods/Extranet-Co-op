@@ -54,6 +54,9 @@ const char* ResName(int r) {
 int ResIndex(int r) { for (int i = 0; i < kResCount; ++i) if (kRes[i] == r) return i; return -1; }
 bool s_resKnown = false;
 int32_t s_res[kResCount] = {};
+// v0.21.71 (me2-qa 002294, B3: a client's depot purchase stayed local; the party paid nothing): the depot's fuel is
+// SFXInventoryManager.CurrentFuel (SFXGameModeGalaxy.BuyFuel, SFXGame.txt #24942), not resource 9, which stays 0. The watch keeps it too.
+float s_fuel = 0.0f;
 double s_resNextMs = 0;
 struct ResAsk { uint8_t id; int res; };   // our open requests (the answer doesn't name the kind)
 std::vector<ResAsk> s_resAsks;
@@ -106,8 +109,11 @@ void WatchResources(double now) {
     s_resNextMs = now + 500.0;
     int32_t v[kResCount];
     if (!ReadAll(v)) return;
+    UObject* fuelInv = Inventory();
+    const float fuel = fuelInv ? Field<float>(fuelInv, SFXInventoryManager_CurrentFuel) : s_fuel;
     if (!s_resKnown) {
         memcpy(s_res, v, sizeof(s_res));
+        s_fuel = fuel;
         s_resKnown = true;
         std::string line;
         for (int i = 0; i < kResCount; ++i) line += std::string(i ? ", " : "") + ResName(kRes[i]) + " " + std::to_string(v[i]);
@@ -117,10 +123,21 @@ void WatchResources(double now) {
     int32_t d[kResCount];
     bool any = false;
     for (int i = 0; i < kResCount; ++i) { d[i] = v[i] - s_res[i]; any = any || d[i]; }
-    if (!any) return;
+    const int32_t dFuel = static_cast<int32_t>(fuel - s_fuel + (fuel >= s_fuel ? 0.5f : -0.5f));   // v0.21.71: CurrentFuel, whole units
+    if (!any && !dFuel) return;
     memcpy(s_res, v, sizeof(s_res));
+    if (dFuel) s_fuel = fuel;
     const int iC = ResIndex(0), iP = ResIndex(8), iF = ResIndex(9);
     int32_t spent = d[iC] < 0 ? -d[iC] : 0;   // a depot purchase: credits down, fuel or probes up
+    // v0.21.71: the depot's fuel (CurrentFuel) rose: a purchase at 1 credit a unit (BuyFuel: +25 fuel, -25 credits; #24942). Priced
+    // from the fuel, not our credits: a held button buys every 0.1 s and StoreCredits puts our credits back after each drop, so the
+    // credit change across one 0.5 s watch can be nothing.
+    if (dFuel > 0 && d[iF] <= 0) {
+        SendRes(GalaxyActionOp::Buy, 9, dFuel, dFuel);
+        spent = 0;
+        if (d[iC] < 0) d[iC] = 0;
+    }
+    if (dFuel < 0) Log("GalaxyLE2: our flight used " + std::to_string(-dFuel) + " fuel (CurrentFuel, our own map); not sent");
     for (int i : { iP, iF }) {
         if (d[i] > 0 && spent > 0) {
             const int32_t share = (i == iP && d[iF] > 0) ? 0 : spent;   // both bought at once: the credits go with the fuel
@@ -129,7 +146,7 @@ void WatchResources(double now) {
             d[i] = 0;
         }
     }
-    if (d[iC] && spent) Log("GalaxyLE2: our credits changed by " + std::to_string(d[iC]) + " with nothing bought; not sent");
+    if (d[iC] && spent) Log("GalaxyLE2: our credits changed by " + std::to_string(d[iC]) + " with nothing bought here (a purchase of the party's, or the host's number set); not sent");
     else if (d[iC] > 0) Log("GalaxyLE2: our credits rose by " + std::to_string(d[iC]) + "; not sent");
     if (d[iF] < 0) Log("GalaxyLE2: our flight used " + std::to_string(-d[iF]) + " fuel (our own map); not sent");
     for (int i = 1; i < kResCount; ++i) {   // minerals found, probes launched
@@ -516,14 +533,16 @@ void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
         return;
     }
     if (res == 8 && p.b < 0 && have + p.b < 0) { r.a = have; send(); Log("GalaxyLE2: " + who + "'s probe launch: the party has no probes; declined"); return; }
-    bool ok = AdjustRes(inv, res, p.b, false);
+    // v0.21.71 (me2-qa 002294): fuel is each player's own (SFXInventoryManager.CurrentFuel, not resource 9): a client's depot fuel
+    // stays on its own game; the party pays its credits here
+    bool ok = (buy && res == 9) ? true : AdjustRes(inv, res, p.b, false);
     if (ok && buy && p.c > 0) ok = AdjustRes(inv, 0, -p.c, false);
     GetRes(inv, res, r.a);
     r.result = ok ? GalaxyActionCode::Ok : GalaxyActionCode::Failed;
     send();
     const std::string planet = SafeString(p.path);
     Log("GalaxyLE2: " + who + "'s " + (buy ? "purchase: " : "") + std::to_string(p.b) + " " + ResName(res) + (buy ? " for " + std::to_string(p.c) + " credits" : " at " + planet) +
-        ": " + (ok ? "applied" : "FAILED") + "; the party has " + std::to_string(r.a));
+        ": " + (ok ? "applied" : "FAILED") + (res == 9 ? "; the fuel is its own" : "; the party has " + std::to_string(r.a)));   // v0.21.72 (002309)
     if (ok && res >= 4 && res <= 7) Status(who + "'s probe found " + std::to_string(p.b) + " " + ResName(res) + (planet.empty() ? std::string() : " on " + planet) + ".");
     else if (ok && buy) Status(who + " bought " + std::to_string(p.b) + " " + ResName(res) + " for " + std::to_string(p.c) + " credits.");
 }

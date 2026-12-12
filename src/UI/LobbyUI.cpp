@@ -1188,7 +1188,9 @@ void LobbyUI::RenderDownedScreen(const GameSnapshot& s) {
     } else if (HostDownedScreen(s)) {
         char line[160];
         // v0.8.1: medi-gel only (user decision); the distance no longer matters.
-        if (s.reviverDistance >= 0.0f)
+        if (s.squadMedigel == 0)   // me1-qa 002389: the clients' banner says the same
+            snprintf(line, sizeof(line), "No medi-gel left");
+        else if (s.reviverDistance >= 0.0f)
             snprintf(line, sizeof(line), "Waiting for a co-op player's medi-gel");
         else
             snprintf(line, sizeof(line), "Every co-op player is down");

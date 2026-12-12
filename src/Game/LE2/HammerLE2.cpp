@@ -103,6 +103,7 @@ bool Leave(APawn* vehicle) {
     return called && p.ReturnValue;
 }
 
+bool FollowsHost(UObject* v);   // v0.21.76: our copy of the host's Hammerhead, moved by its samples
 UObject* Spawn(APawn* src, APawn* nearPawn = nullptr) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* arch = Field<UObject*>(src, Object_ObjectArchetype);
@@ -118,7 +119,9 @@ UObject* Spawn(APawn* src, APawn* nearPawn = nullptr) {
     // v0.19.184 (QA 001307/001310: replacements came at (16300 -1147 13) and (6556 2882 1338), ~12,000 units from where every watch
     // put our copy of the host's Hammerhead; the first one, at the section's start, was right): a replacement spawns beside our own
     // pawn (the driver, placed beside the host's copy when ours was lost), not beside a copy nothing mirrors meanwhile
-    const FVector l = (nearPawn && EngineBridge::Get().IsLiveObject(nearPawn)) ? eb.Location(nearPawn) : eb.Location(src);
+    // v0.21.76 (me2-qa 002340: with our Shepard 450 units to one side of the host's, kSide from it was 187 units from the host's
+    // vehicle, and on the host our new one knocked it into the lava): from the host's copy itself while it follows the host (v0.21.0)
+    const FVector l = (nearPawn && EngineBridge::Get().IsLiveObject(nearPawn) && !FollowsHost(src)) ? eb.Location(nearPawn) : eb.Location(src);
     if (nearPawn) {
         const FVector s = eb.Location(src);
         char buf[160];
@@ -405,22 +408,26 @@ void RegisterState() {
 // section it has no physics of its own and holds the host's latest sample (the host sends its vehicle's transform as its own)
 UObject* s_hostCopy = nullptr;
 uint8_t s_hostCopyPhys = 0;
-// v0.21.49 (me2-qa 002012, V248-1: 'DIVERGE hammer1 location ... 431 apart' from 3 s after the host's hammer leave to the end of the run):
-// the host sends its PlayerController's pawn, so once it leaves its Hammerhead sample 0 is its Shepard, put beside the vehicle; until
-// the section's end reached us our copy was moved onto Shepard's spot and kept it. A sample farther from the last one than a
-// Hammerhead can drive (kJumpUnits at more than kJumpSpeed) is held off for kJumpHoldMs: the end comes meanwhile and the copy is let
-// go where the host left it; if the section goes on, it was a teleport of the host's vehicle and the copy follows.
-constexpr float kJumpUnits = 250.0f;
-constexpr double kJumpSpeed = 6000.0;   // units per second
-constexpr double kJumpHoldMs = 3000.0;
-FVector s_hostCopyLast{};
-double s_hostCopyLastMs = 0, s_hostCopyJumpMs = 0;
-// v0.21.53 (me2-qa 002051: our copy stood 425 units off for the whole drive): the host's samples switch from its Shepard to its
-// Hammerhead as it gets in, a jump the hold took for a leave; and a host sitting still sends no new samples, so the held one was
-// never applied. Now no hold in the first kJumpGraceMs of following, and a held sample is applied when the hold ends.
-constexpr double kJumpGraceMs = 2000.0;
-double s_hostCopySinceMs = 0;
-TransformSample s_hostCopyHeld{};
+// v0.21.74 (protocol 518; me2-qa 002116, 002125, 002323: 'DIVERGE hammer1 location' 275-384 apart after the host's hammer leave): the
+// host sends its PlayerController's pawn, so once out of its Hammerhead sample 0 is its Shepard beside it. v0.21.49/53 guessed that from
+// a jump between samples, but RemoteSample interpolates: the jump came as a slide of small steps and our copy followed it. Now the host
+// says which samples are its vehicle (MovementFlags::HostVehicle), and only those move our copy.
+double s_hostCopyOffMs = 0;   // since when the copy stands away from where it was put
+int s_hostCopyOffLogs = 0;
+bool s_hostCopyWaits = false;
+// me2-qa 002125: the copy followed the host's every small move 280 units to its side. Probably (not proven): an actor that
+// overlaps the world where it is put is moved by the engine to a free spot close by; the host's own vehicle does stand there.
+// Once the copy lands off its spot it is put there with its world collision off for that call only (the log says whether it helped).
+bool s_hostCopyFree = false;
+bool PutHostCopy(APawn* hc, const FVector& at, const TransformSample& s) {
+    uint32_t& flags = Field<uint32_t>(hc, Actor_Flags27C);
+    constexpr uint32_t kWorld = Actor_bCollideWorld | Actor_bCollideWhenPlacing;
+    const uint32_t world = flags & kWorld;
+    if (s_hostCopyFree) flags &= ~kWorld;
+    EngineBridge::Get().ApplyPuppetTransform(hc, at, FRotator(s.pitch, s.yaw, s.roll), FVector(s.vel[0], s.vel[1], s.vel[2]));
+    flags |= world;
+    return (EngineBridge::Get().Location(hc) - at).Size() < 100.0f;
+}
 void HoldHostCopy() {
     EngineBridge& eb = EngineBridge::Get();
     APawn* hc = LevelVehicle();
@@ -429,40 +436,48 @@ void HoldHostCopy() {
         s_hostCopy = hc;
         s_hostCopyPhys = Field<uint8_t>(hc, Actor_Physics);
         Log("HammerLE2: our copy of the host's Hammerhead " + Nm(hc) + " follows the host's samples (physics " + std::to_string(s_hostCopyPhys) + " -> 0)");
-        s_hostCopyLastMs = 0;
-        s_hostCopyJumpMs = 0;
-        s_hostCopySinceMs = EngineBridge::NowMs();
+        s_hostCopyOffMs = 0;
+        s_hostCopyWaits = false;
+        s_hostCopyFree = false;
     }
     if (Field<uint8_t>(hc, Actor_Physics) != Physics_None) { Parms::SetPhysics none{ Physics_None, {} }; eb.Call(hc, "SetPhysics", "Actor", &none); }
     TransformSample s;
     const double now = EngineBridge::NowMs();
-    if (!PortSquad::Get().RemoteSample(0, now, s)) {
-        if (s_hostCopyJumpMs == 0 || now - s_hostCopyJumpMs < kJumpHoldMs) return;
-        s = s_hostCopyHeld;   // no newer sample came during the hold: the held one is where the host's vehicle is
-        Log("HammerLE2: no newer sample from the host during the hold: our copy of its Hammerhead goes to the held one");
-        s_hostCopyLastMs = 0;   // apply it below without another jump check
+    if (!PortSquad::Get().RemoteSample(0, now, s)) return;
+    if (!(s.flags & MovementFlags::HostVehicle)) {
+        if (!s_hostCopyWaits) { s_hostCopyWaits = true; Log("HammerLE2: the host is out of its Hammerhead: our copy of it stays where it is"); }
+        return;
     }
+    s_hostCopyWaits = false;
     const FVector at(s.pos[0], s.pos[1], s.pos[2]);
-    if (s_hostCopyLastMs > 0 && now - s_hostCopySinceMs >= kJumpGraceMs) {
-        const float dx = at.X - s_hostCopyLast.X, dy = at.Y - s_hostCopyLast.Y, dz = at.Z - s_hostCopyLast.Z;
-        const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const double dt = std::max(1.0, now - s_hostCopyLastMs);
-        if (d > kJumpUnits && d * 1000.0 / dt > kJumpSpeed) {
-            s_hostCopyHeld = s;
-            if (s_hostCopyJumpMs == 0) {
-                s_hostCopyJumpMs = now;
-                Log("HammerLE2: the host's sample jumped " + std::to_string(static_cast<int>(d)) + " units in " + std::to_string(static_cast<int>(dt)) +
-                    " ms (its Shepard out of the vehicle?): our copy of its Hammerhead holds its place up to " + std::to_string(static_cast<int>(kJumpHoldMs / 1000)) + " s");
-            }
-            if (now - s_hostCopyJumpMs < kJumpHoldMs) return;
-            Log("HammerLE2: the host's Hammerhead section goes on after the jump: our copy follows the host's samples again (a teleport)");
-        }
+    if (!PutHostCopy(hc, at, s) && !s_hostCopyFree) {
+        const float was = (eb.Location(hc) - at).Size();
+        s_hostCopyFree = true;
+        const bool there = PutHostCopy(hc, at, s);
+        Log("HammerLE2: our copy of the host's Hammerhead landed " + std::to_string(static_cast<int>(was)) + " units from its spot; put again without its world collision: " +
+            (there ? std::string("there now") : "still " + std::to_string(static_cast<int>((eb.Location(hc) - at).Size())) + " units off"));
     }
-    s_hostCopyJumpMs = 0;
-    s_hostCopyLast = at;
-    s_hostCopyLastMs = now;
-    eb.ApplyPuppetTransform(hc, at, FRotator(s.pitch, s.yaw, s.roll), FVector(s.vel[0], s.vel[1], s.vel[2]));
+    // 002125: the copy stood 280 units off for 205 s of the drive with nothing in the log to say why
+    const FVector is = eb.Location(hc);
+    const float off = (is - at).Size();
+    if (off < 100.0f) { s_hostCopyOffMs = 0; return; }
+    if (s_hostCopyOffMs <= 0) { s_hostCopyOffMs = now; return; }
+    if (now - s_hostCopyOffMs < 2000.0 || s_hostCopyOffLogs >= 8) return;
+    ++s_hostCopyOffLogs;
+    s_hostCopyOffMs = now + 8000.0;   // again 10 s later at the earliest
+    std::string close;
+    int n = 0;
+    for (APawn* q : eb.CollectPawns()) {
+        if (q == hc || n >= 5) continue;
+        const float d = (eb.Location(q) - at).Size();
+        if (d < 500.0f) { ++n; close += (close.empty() ? "" : ", ") + Nm(q) + " " + std::to_string(static_cast<int>(d)); }
+    }
+    char line[320];
+    std::snprintf(line, sizeof line, "HammerLE2: our copy of the host's Hammerhead stands %.0f units from where it is put for 2 s: at (%.0f %.0f %.0f), put at (%.0f %.0f %.0f); within 500 of that spot: ",
+                  off, is.X, is.Y, is.Z, at.X, at.Y, at.Z);
+    Log(line + (close.empty() ? std::string("no pawn") : close));
 }
+bool FollowsHost(UObject* v) { return v && v == s_hostCopy && !s_hostCopyWaits; }
 void ReleaseHostCopy() {
     if (s_hostCopy && LiveVehicle(s_hostCopy) && EngineBridge::Get().PlayerPawn() != s_hostCopy) {
         Parms::SetPhysics back{ s_hostCopyPhys, {} };

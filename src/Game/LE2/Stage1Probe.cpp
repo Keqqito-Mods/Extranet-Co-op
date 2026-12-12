@@ -1,4 +1,6 @@
 #include "Stage1Probe.hpp"
+#include "MedigelLE2.hpp"
+#include "HudWatchLE2.hpp"
 
 #include <windows.h>
 
@@ -959,6 +961,7 @@ void Stage1Probe::Shoot(const std::string& args) {
     m_shootWeapon = Field<UObject*>(me, Pawn_Weapon);
     if (m_shootWeapon && !eb.IsLiveObject(m_shootWeapon)) m_shootWeapon = nullptr;
     m_shootUsed0 = m_shootWeapon && eb.IsA(m_shootWeapon, "SFXWeapon") ? Field<float>(m_shootWeapon, SFXWeapon_AmmoUsedCount) : 0.0f;
+    m_shootUsedLast = m_shootUsed0; m_shootUsedSum = 0; m_shootReloads = 0;   // v0.21.68
     const std::string before = ShootWeaponState(m_shootWeapon);
     // v0.21.66 (me2-qa 002185/002197: 1 round per 2-2.5 s shoot): BioPawn.Tick (SFXGame.txt #8187) calls StopFire on a human-controlled pawn
     // whose Controller.bFire is 0, as the fire key's release does; the probe holds bFire at 1 until its StopFire (Tick)
@@ -1016,6 +1019,16 @@ void Stage1Probe::Weapon(const std::string& arg) {
     s.cWeapon = pick;
     const bool ok = eb.Call(me, "SetWeaponImmediately", "BioPawn", &s) && s.ReturnValue;
     Log("Probe: weapon: " + eb.NameWithNumber(me) + " takes " + eb.Name(pick) + ": " + (ok ? "ok, holds " : "refused, holds ") + ShootWeaponState(Field<UObject*>(me, Pawn_Weapon)));
+}
+
+// v0.21.68 (me2-qa 002269): adds the rounds since the last sample; a drop in AmmoUsedCount is a reload (the count starts again at 0)
+void Stage1Probe::SampleShootAmmo(UObject* w) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!w || w != m_shootWeapon || !eb.IsLiveObject(w) || !eb.IsA(w, "SFXWeapon")) return;
+    const float now = Field<float>(w, SFXWeapon_AmmoUsedCount);
+    if (now >= m_shootUsedLast) m_shootUsedSum += now - m_shootUsedLast;
+    else { m_shootUsedSum += now; ++m_shootReloads; }
+    m_shootUsedLast = now;
 }
 
 std::string Stage1Probe::ShootWeaponState(UObject* w) {
@@ -1674,6 +1687,8 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "invulnerable") Invulnerable(arg);
     else if (cmd == "state") PawnState(arg);
     else if (cmd == "revive") Revive(arg);
+    else if (cmd == "medigel") MedigelLE2::Probe(arg);   // v0.21.83
+    else if (cmd == "hudweapon") HudWatchLE2::Probe();   // v0.21.84
     else if (cmd == "possess") Possess(arg);
     else if (cmd == "handback") HandBack();
     else if (cmd == "henchrecords") HenchRecords();
@@ -2340,6 +2355,45 @@ void Stage1Probe::Galaxy(const std::string& args) {
             eb.NameWithNumber(om) + ", mode " + std::to_string(eb.CurrentGameMode()) + "; now " + GalaxyLine());
         return;
     }
+    // v0.21.69 (B3, me2-qa: a fuel depot purchase, credits taken once): the depot button's path (BioSFHandler_GalaxyMap.BuyFuel ->
+    // SFXGameModeGalaxy.StartFuel, BuyFuel repeated every 0.1 s while held, StopFuel; SFXGame.txt #18379, #24942-#24946). BuyFuel adds
+    // 25 fuel and takes 25 credits per call, only in a system view (m_nCurrentState 3) with the depot selected. `galaxy buyfuel [n]`
+    // selects the system's depot (m_pDepotObject) and makes n calls (default 4, at most 40; stops when BuyFuel says no). On a client
+    // the credits go through the host like any purchase of its own (StoreCredits): judge res.credits on both screens afterwards.
+    if (what == "buyfuel") {
+        int n = 4;
+        in >> n;
+        n = std::max(1, std::min(n, 40));
+        UObject* gm = PortGame::GameModeObject(9);
+        UObject* cam = GalaxyCamNow();
+        if (!gm || !eb.IsLiveObject(gm) || !eb.IsA(gm, "SFXGameModeGalaxy") || !cam) { Log("Probe: galaxy buyfuel: no galaxy map open (mode " + std::to_string(eb.CurrentGameMode()) + ")"); return; }
+        const int32_t state = Field<int32_t>(cam, GalaxyCam_CurrentState);
+        UObject* depot = Field<UObject*>(cam, GalaxyCam_DepotObject);
+        if (state != 3 || !depot || !eb.IsLiveObject(depot)) {
+            Log("Probe: galaxy buyfuel: needs a system view with a fuel depot (camera state " + std::to_string(state) + ", depot " +
+                (depot && eb.IsLiveObject(depot) ? eb.NameWithNumber(depot) : std::string("none")) + ")");
+            return;
+        }
+        UObject* inv = GalaxyInventory();
+        if (!inv) { Log("Probe: galaxy buyfuel: no inventory"); return; }
+        const std::string before = GalaxyLine();
+        const float fuel0 = Field<float>(inv, SFXInventoryManager_CurrentFuel);
+        Field<UObject*>(cam, GalaxyCam_SelectedObject) = depot;   // as the depot's selection
+        struct { uint8_t pad[0x80]; } p{};
+        eb.Call(gm, "StartFuel", "SFXGameModeGalaxy", &p);
+        int calls = 0;
+        for (int i = 0; i < n; ++i) {
+            struct { uint32_t ReturnValue; uint8_t pad[0x7C]; } b{};
+            if (!eb.Call(gm, "BuyFuel", "SFXGameModeGalaxy", &b) || !(b.ReturnValue & 1)) break;
+            ++calls;
+        }
+        struct { uint8_t pad[0x80]; } s{};
+        eb.Call(gm, "StopFuel", "SFXGameModeGalaxy", &s);
+        char fb[96];
+        std::snprintf(fb, sizeof fb, "%d of %d BuyFuel calls; CurrentFuel %.0f -> %.0f", calls, n, fuel0, Field<float>(inv, SFXInventoryManager_CurrentFuel));
+        Log("Probe: galaxy buyfuel at " + eb.NameWithNumber(depot) + ": " + fb + "; before: " + before + "; after: " + GalaxyLine());
+        return;
+    }
     if (what == "off") { m_galaxyUntilMs = 0; Log("Probe: galaxy watch: off"); return; }
     if (what == "objects") { std::string f; in >> f; GalaxyObjects(f, nullptr); return; }   // v0.19.150
     if (what == "landblock") { std::string f; in >> f; GalaxyLandBlock(Lower(f), m_landBlocked, m_landEvents); return; }   // v0.19.154
@@ -2363,7 +2417,7 @@ void Stage1Probe::Galaxy(const std::string& args) {
         Log("Probe: galaxy watch for " + std::to_string(static_cast<int>((m_galaxyUntilMs - now) / 1000.0)) + " s: " + GalaxyLine());
         return;
     }
-    Log("Probe: galaxy [watch [s] | off | give <resource 0-9> <amount> | scan [off] | launch | objects [filter] | orbit force <name part> | landblock on|off|state]");
+    Log("Probe: galaxy [watch [s] | off | give <resource 0-9> <amount> | scan [off] | launch | objects [filter] | orbit force <name part> | landblock on|off|state | buyfuel [n]]");
 }
 
 void Stage1Probe::GalaxyTick(double now) {
@@ -2875,6 +2929,7 @@ void Stage1Probe::Tick() {
     const double now = EngineBridge::NowMs();
     if (m_shootStopMs > 0 && now < m_shootStopMs && eb.WorldEpoch() == m_shootEpoch) {   // v0.21.66: the fire key held
         if (UObject* pc = eb.PC()) Field<uint8_t>(pc, Controller_bFire) = 1;
+        if (APawn* me = eb.PlayerPawn()) SampleShootAmmo(Field<UObject*>(me, Pawn_Weapon));   // v0.21.68
     }
     if (m_shootStopMs > 0 && (now >= m_shootStopMs || eb.WorldEpoch() != m_shootEpoch)) {   // v0.21.28: the shoot probe's StopFire
         m_shootStopMs = 0;
@@ -2887,8 +2942,11 @@ void Stage1Probe::Tick() {
             // v0.21.62: rounds used since StartFire (a reload in between shows as fewer)
             UObject* w = eb.PlayerPawn() ? Field<UObject*>(eb.PlayerPawn(), Pawn_Weapon) : nullptr;
             std::string used;
-            if (w && w == m_shootWeapon && eb.IsLiveObject(w) && eb.IsA(w, "SFXWeapon"))
-                used = "; rounds used " + std::to_string(static_cast<int>(Field<float>(w, SFXWeapon_AmmoUsedCount) - m_shootUsed0));
+            if (w && w == m_shootWeapon && eb.IsLiveObject(w) && eb.IsA(w, "SFXWeapon")) {
+                SampleShootAmmo(w);   // v0.21.68: the sum over reloads, never negative
+                used = "; rounds used " + std::to_string(static_cast<int>(m_shootUsedSum + 0.5f)) +
+                       (m_shootReloads ? " (" + std::to_string(m_shootReloads) + " reload(s) in between)" : std::string());
+            }
             else if (w != m_shootWeapon)
                 used = "; the weapon in hand changed";
             Log("Probe: shoot: our weapon now " + ShootWeaponState(w) + used);

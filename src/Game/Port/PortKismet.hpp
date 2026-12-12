@@ -90,6 +90,7 @@ private:
         bool localOnly = false;          // fires on every machine by itself (level loaded, conversation nodes): never sent
         bool leaveWorld = false;         // ME2 v0.21.54: an SFXSeqEvt_LeaveWorld (the Exit box's event; COOP_EXPECT A6.exitbox on clients)
         int32_t leaveSeen = 0;           // v0.21.54: its count as the client's once-a-second check last saw it
+        bool squadSpawned = false;       // ME2 v0.21.89: the squad setup's re_SpawnHenchmenFinished: ours is waited for before the host's
         int8_t savedWho = -1;            // client: WhoTriggers before we blocked a player-only touch
         std::string personal;            // what personal screen the event opens ("" none; "?" not looked at yet)
         bool personalKnown = false;
@@ -107,7 +108,8 @@ private:
         bool galaxyBlocked = false;      // v0.19.152: host: switched off while a client holds the helm
         bool galaxyOpened = false;       // v0.19.152: client: ours while we hold the helm (hubGroup set to 1)
     };
-    struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; };
+    struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; bool waited = false; };
+    struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; };   // v0.21.72: visibleMs 0 = level still hidden
 
     void ResetWorld();
     bool Alive(const Entry& e) const;
@@ -127,6 +129,7 @@ private:
     uint64_t m_elevEpoch = 0;
     void AskHostOwnFire(Entry& e, uint32_t mask);                          // v0.20.75 (census A1): client
     void HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p);       // v0.20.75 (census A1): host
+    void HostRetryAsks(double now);   // ME2 v0.21.72 (me2-qa 002308): clients' damage events whose level is hidden here
     int m_hostOnlyBlocked = 0;
     int m_ownAskLogs = 0;
     int m_lockerBlocked = 0;
@@ -210,6 +213,8 @@ private:
     std::unordered_map<UObject*, size_t> m_byPtr;
     std::unordered_multimap<uint32_t, size_t> m_byHash;
     std::vector<PendingEvt> m_pending;
+    std::vector<PendingAsk> m_hostAsks;   // v0.21.72
+    double m_hostAskNextMs = 0;
     UClass* m_seqEventClass = nullptr;
     uint64_t m_epoch = 0;
     int m_cursor = 0;

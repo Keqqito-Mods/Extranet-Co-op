@@ -1892,6 +1892,41 @@ void CombatSync::ClearHudTarget(const char* why) {
     if (m_aimLogs < 40) { ++m_aimLogs; Log(std::string("CombatSync: HUD target bar off (") + why + ")"); }
 }
 
+bool CombatSync::DropHudTargetOf(UObject* actor, const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!actor || !eb.IsOnGameThread()) return false;
+    UObject* pc = eb.PC();
+    UObject* sel = pc && eb.IsLiveObject(pc) && eb.IsA(pc, "BioPlayerController") ? Field<UObject*>(pc, BioPC_PlayerSelection) : nullptr;
+    if (sel && !eb.IsLiveObject(sel)) sel = nullptr;
+    UObject* own = sel ? Field<UObject*>(sel, PlayerSelection_CurrentTarget) : nullptr;
+    UObject* hud = HudHandler();
+    UObject* cur = hud ? Field<UObject*>(hud, HUD_CurrentTarget) : nullptr;
+    const bool selHad = own == actor, hudHad = cur == actor;
+    static int s_dropLogs = 0;
+    if (s_dropLogs < 40) {
+        ++s_dropLogs;
+        auto nameOf = [&](UObject* o) { return o ? (eb.IsLiveObject(o) ? eb.NameWithNumber(o) : std::string("(not live)")) : std::string("none"); };
+        Log(std::string("CombatSync: ") + why + ": the HUD's target " + nameOf(cur) + ", the player selection's " + nameOf(own) +
+            (selHad || hudHad ? "; it was " + eb.NameWithNumber(actor) + ": cleared, bar hidden" : std::string("; not ") + eb.NameWithNumber(actor)));
+    }
+    if (selHad) Field<UObject*>(sel, PlayerSelection_CurrentTarget) = nullptr;
+    if (hudHad) {
+        AActor*& c = Field<AActor*>(hud, HUD_CurrentTarget);
+        Parms::HudTargetChanged ch{ c, nullptr, nullptr };
+        eb.Call(hud, "TargetChanged", "SFXSFHandler_HUD", &ch);
+        c = nullptr;
+        if (m_aimPawn == actor) { m_hudOurs = false; m_aimPawn = nullptr; m_aimId = 0; }
+        HudStr empty("");
+        Parms::HudTargetDisplay d{};
+        d.sName = empty.raw;
+        d.sStatus = empty.raw;
+        m_hudSelfCall = true;
+        eb.Call(hud, "UpdateTargetStatusDisplay", "SFXSFHandler_HUD", &d);   // m_pCurrentTarget None: hides the bar
+        m_hudSelfCall = false;
+    }
+    return selHad || hudHad;
+}
+
 APawn* CombatSync::PawnByNetId(uint32_t id) {
     if (!id) return nullptr;
     auto index = BuildLocalIndex();

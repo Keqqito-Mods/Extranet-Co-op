@@ -163,6 +163,10 @@ public:
     // call with its values and the HUD's m_pCurrentTarget, and each change of that target, host or client (plus a functrace
     // of the HUD handler's other events), to compare the host's own bar with the client's
     void ProbeHudTrace(const std::string& arg);
+    // v0.21.67 (V2165-1, me3-qa 002538: the host's 'Webbing / Armor' bar, full, stayed up after the client burnt the web): if
+    // our HUD's target or the player selection's target is this actor (a placeable destroyed on another player's word), both
+    // are cleared and the bar hidden. Logs what it found under `why`. Returns whether either held it.
+    bool DropHudTargetOf(UObject* actor, const char* why);
 private:
     double m_hudTraceUntilMs = 0;
     int m_hudTraceLines = 0, m_hudTraceOurs = 0;

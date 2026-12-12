@@ -441,17 +441,34 @@ void PortTalk::LeftoverTick(double now, bool hostTalk) {
 // interest, a datapad) gives no verdict. Once per host talk; given up 60 s after the end (the host never back in play).
 void PortTalk::ExpectNoLeftoverTick(double now, bool hostTalk) {
 #if ME_GAME == 2
-    if (hostTalk) { m_expectEndMs = 0; return; }
-    if (m_expectEndMs <= 0 || now - m_expectEndMs < 20000.0) return;
+    // v0.21.72 (me2-qa 002311: neither PASS nor FAIL, and no line said why): a talk given up without a verdict logs what it last waited for
+    static const char* s_waits = "20 s to pass";
+    auto giveUp = [&](const char* why) {
+        if (m_expectEndMs > 0) {
+            char g[220];
+            snprintf(g, sizeof(g), "PortTalk: V234.staletalk: no verdict %.0f s after the host's conversation %d ended: %s (last waited for: %s)",
+                     (now - m_expectEndMs) / 1000.0, static_cast<int>(m_expectResRef), why, s_waits);
+            Log(g);
+        }
+        m_expectEndMs = 0;
+        s_waits = "20 s to pass";
+    };
+    if (hostTalk) { giveUp("the host talks again"); return; }
+    if (m_expectEndMs <= 0) return;
+    if (now - m_expectEndMs < 20000.0) { s_waits = "20 s to pass"; return; }
     // v0.21.56 (me2-qa 002099): our own GUI screens over a leftover hid it from the verdict; it comes 20 s after the last one closed
-    if (m_lastMenuMs > m_expectEndMs && now - m_lastMenuMs < 20000.0) { if (now - m_expectEndMs > 600000.0) m_expectEndMs = 0; return; }
-    if (LeftoverWindowOver(now, m_expectEndMs)) { m_expectEndMs = 0; return; }
+    if (m_lastMenuMs > m_expectEndMs && now - m_lastMenuMs < 20000.0) {
+        s_waits = "our own menu screens to be closed for 20 s";
+        if (now - m_expectEndMs > 600000.0) giveUp("10 minutes over");
+        return;
+    }
+    if (LeftoverWindowOver(now, m_expectEndMs)) { giveUp("the time is over"); return; }
     int32_t hm[3] = { 0, 0, 0 };
-    if (!StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, hm) || !(hm[0] == 0 || (hm[0] == 1 && !m_state.active))) return;
-    if (PortScenes::Get().OurCinematicPlaying(nullptr)) return;
+    if (!StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, hm) || !(hm[0] == 0 || (hm[0] == 1 && !m_state.active))) { s_waits = "the host to be in play"; return; }
+    if (PortScenes::Get().OurCinematicPlaying(nullptr)) { s_waits = "a cinematic of ours to end"; return; }
     PortGame::ConvState c;
     const bool runs = PortGame::ReadConversation(c) && c.active && !c.ended && !c.ambient;
-    if (runs && c.resRef != m_expectResRef) { m_expectEndMs = 0; return; }   // a conversation of our own: no verdict
+    if (runs && c.resRef != m_expectResRef) { giveUp("a conversation of our own runs"); return; }
     const int mode = EngineBridge::Get().CurrentGameMode();
     const bool modeLeft = !runs && (PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode));
     char d[220];
@@ -979,10 +996,15 @@ void PortTalk::HostVoteTick(const PortGame::ConvState* c, double now) {
 void PortTalk::ClientVoteTick() {
     const DialogueStatePacket& d = m_state;
     if (!VotingOn() || !d.active || d.numReplies < 2 || !d.voteOpen) { m_voteKeysDown = 0; return; }
-    if (d.conversationResRef != m_myVoteResRef || d.currentEntry != m_myVoteEntry) {
+    // ME1 v0.21.204 (E2447-1, 002447): the Investigate submenu keeps the conversation and the entry, only the mask changes; the host
+    // clears every vote then, so ours goes too (it stayed highlighted on the submenu's first line)
+    if (d.conversationResRef != m_myVoteResRef || d.currentEntry != m_myVoteEntry || d.voteMask != m_myVoteMask) {
+        if (m_myVote >= 0 && d.conversationResRef == m_myVoteResRef && d.currentEntry == m_myVoteEntry)
+            Log("PortTalk: the host's wheel changed level; our vote for reply " + std::to_string(m_myVote + 1) + " is cleared");
         m_myVote = -1;
         m_myVoteResRef = d.conversationResRef;
         m_myVoteEntry = d.currentEntry;
+        m_myVoteMask = d.voteMask;
     }
     uint32_t down = 0;
     const unsigned plain = PlainVoteDigits();
@@ -1018,6 +1040,9 @@ bool PortTalk::SendMyVote(int i, const char* how) {
     v.entry = d.currentEntry;
     NetManager::Get().SendToHost(CH_WORLD, v, true);
     m_myVote = i;
+    m_myVoteResRef = d.conversationResRef;   // the wheel it was for (the probe can vote before our tick has seen this wheel)
+    m_myVoteEntry = d.currentEntry;
+    m_myVoteMask = d.voteMask;
     Log("PortTalk: we vote for reply " + std::to_string(i + 1) + " (" + SafeString(d.replies[i]) + ")" + (how ? std::string(", ") + how : std::string()));
     return true;
 }

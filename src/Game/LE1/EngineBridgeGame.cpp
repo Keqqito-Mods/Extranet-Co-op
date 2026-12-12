@@ -116,11 +116,47 @@ void NoteProfileEvent(UObject* object, bool mainMenu) {
 // cycling BioTriggerStream.Touch/UnTouch -> BioAI_Inactive.OnEnteringStasis with BaseChange and GravityVolume touches; the 13 Nov
 // elevator stall had the same native stack): a level-streaming trigger's touch by a pawn whose controller is BioAI_Inactive (our
 // puppets on either side, and nothing that walks by itself) doesn't run. Streaming follows the players' own pawns.
+// v0.21.214 (E2450-1): a client's copy of the host's Shepard keeps its actor collision on (no blocking; PortSquad::SetShepardMirror),
+// since with it off his body leaves the collision hash and renders black. Its script touches don't run here at all: the host's
+// Shepard touches the host's triggers (area transitions, save volumes, streaming, stasis). The native Kismet touch events stay as the
+// other puppets' (player-only ones are off on clients, PortKismet::TouchBlock).
+int s_mirrorTouchSkips = 0;
 int s_streamTouchSkips = 0;
-bool StreamTouchAllowed(UObject* trigger, const void* parms) {
-    void* cls = s_triggerStreamClass.load(std::memory_order_relaxed);
-    if (!cls || !parms) return true;
+} // namespace
+// v0.21.215 (me1-qa n55, 002574: no off/on lit him with his touches skipped; in 002529, before the skip, it did): the probe
+// `shepcopy touchlet <trigger name>|all|none` lets that trigger's Touch/UnTouch by the mirror run (game thread only)
+std::string g_mirrorTouchLet;
+namespace {
+bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void* parms) {
+    if (!parms) return true;
     EngineBridge& eb = EngineBridge::Get();
+    if (APawn* mirror = PortSquad::Get().ShepardMirror(); mirror && *static_cast<UObject* const*>(parms) == mirror) {
+        if (!g_mirrorTouchLet.empty() && (g_mirrorTouchLet == "all" || g_mirrorTouchLet == eb.NameWithNumber(trigger))) {
+            Log("EngineBridge: " + eb.NameWithNumber(trigger) + "'s touch by our copy of the host's Shepard LET THROUGH (probe touchlet " + g_mirrorTouchLet + ")");
+            return true;
+        }
+        // v0.21.216 (me1-qa n56, 002580: only BioTriggerStream_20's touch lit him): a streaming trigger's Touch also brings the pawn
+        // out of stasis (DoStasis(Other, true); UnTouch: DoStasis(Other, false) unless dead), and a pawn left in stasis is drawn
+        // black. That part runs here; DoTouch/DoUntouch (the streaming, IsPlayerPawn) stays the host's.
+        void* streamCls = s_triggerStreamClass.load(std::memory_order_relaxed);
+        if (streamCls && eb.IsA(trigger, static_cast<const UClass*>(streamCls))) {
+            const bool touch = fname.Index == s_touchName.load(std::memory_order_relaxed);
+            Parms::DoStasis ds{ mirror, touch ? 1u : 0u };
+            const bool ok = eb.Call(trigger, "DoStasis", "BioTriggerStream", &ds);
+            static int s_stasisLogs = 0;
+            if (s_stasisLogs < 20 || s_stasisLogs % 200 == 0)
+                Log("EngineBridge: " + eb.NameWithNumber(trigger) + (touch ? ": our copy of the host's Shepard out of stasis" : ": our copy of the host's Shepard left it (stasis)") +
+                    " (its streaming skipped)" + (ok ? "" : " (DoStasis FAILED)"));
+            ++s_stasisLogs;
+        }
+        if (s_mirrorTouchSkips < 20 || s_mirrorTouchSkips % 200 == 0)
+            Log("EngineBridge: " + eb.NameWithNumber(trigger) + "'s touch by our copy of the host's Shepard skipped (the host's Shepard touches the host's; " +
+                std::to_string(s_mirrorTouchSkips + 1) + " so far)");
+        ++s_mirrorTouchSkips;
+        return false;
+    }
+    void* cls = s_triggerStreamClass.load(std::memory_order_relaxed);
+    if (!cls) return true;
     if (!eb.IsA(trigger, static_cast<const UClass*>(cls))) return true;
     UObject* other = *static_cast<UObject* const*>(parms);
     if (!other || !eb.IsLiveObject(other) || !eb.IsA(other, "BioPawn")) return true;
@@ -532,6 +568,13 @@ void LogViewPointCall(UObject* object, const void* parms) {
 }
 } // namespace
 
+std::string ScriptNowLE1() {   // v0.21.195 (StanceTraceLE1.cpp): the innermost ProcessEvent running now
+    if (s_peDepth <= 0 || s_peDepth > kPeStack) return "none";
+    const PeCall& c = s_peStack[s_peDepth - 1];
+    EngineBridge& eb = EngineBridge::Get();
+    return c.fn && c.obj ? std::string(eb.Name(eb.ClassOf(c.obj))) + "." + eb.Name(c.fn) + " on " + eb.NameWithNumber(c.obj) : std::string("none");
+}
+
 namespace EngineHook {
 void GameDetour(UObject* object, UFunction* function, void* parms, void* result) {
     if (function && object) {
@@ -567,7 +610,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             QuickSlotCurrentSafe(EngineBridge::Get().PlayerPawn(), "the menu opens");
         if (fname.Number == 0 && fname.Index == s_showShopGuiName.load(std::memory_order_relaxed)) StoreLE1::BeforeShowShop(object);   // v0.21.60
         if (fname.Number == 0 && (fname.Index == s_touchName.load(std::memory_order_relaxed) || fname.Index == s_untouchName.load(std::memory_order_relaxed)) &&
-            !StreamTouchAllowed(object, parms)) return;   // v0.21.11
+            !StreamTouchAllowed(object, fname, parms)) return;   // v0.21.11
         // v0.21.2 (DECISIONS 2683d765 item 5): a client's "sell all junk" goes through the host (StoreLE1)
         if (fname.Number == 0 && fname.Index == s_sellAllJunkName.load(std::memory_order_relaxed) && StoreLE1::g_shopClass &&
             Field<const void*>(object, Object_Class) == StoreLE1::g_shopClass && !StoreLE1::AllowSellAllJunk(object)) return;

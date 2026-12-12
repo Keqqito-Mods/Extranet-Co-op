@@ -32,6 +32,7 @@ public:
     bool IsBody(const UObject* o) const { return IsOurBody(o); }   // v0.18.24: probes
     static WalkBodies& Get();
     void Tick();                                   // game thread, after SquadManager
+    void ForgetOldWorld();                         // v0.21.64: PreTick: a new world took every actor we held
     void Initialize();                             // v0.18.68: the BodyAnim handler
     // v0.18.68 (X2): our own hub scene (a local matinee with our Shepard in a group, no conversation) plays on our walk body
     // (on by default; probe "scenemirror on|off")

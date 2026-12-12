@@ -358,7 +358,8 @@ void KismetSync::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     RestoreSwitchOutputs();                                 // v0.18.92 (C2): RandomSwitch links we turned off for one run
     OverRunTick(EngineBridge::NowMs());                     // v0.18.100
-    if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); ResetWorld(); }
+    if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); ResetWorld(); m_talkEndedMs = 0; }
+    TalkEndHudCheck(EngineBridge::NowMs());                 // v0.21.65
     NetManager& net = NetManager::Get();
     const bool enabled = GameState::Get().Settings().kismetSync.load();
     const bool active = m_watch || m_scanAlways || (enabled && net.IsActive());

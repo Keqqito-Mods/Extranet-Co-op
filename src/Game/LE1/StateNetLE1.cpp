@@ -11,11 +11,12 @@
 //   pitch.player<n>   Custom a = aim pitch in whole degrees, -60..60: our own pawn's view, a copy's aim direction  (K2)
 //   credits           Custom a = the party's credits (the host's are everyone's)                                 (B.5, C.2)
 // StateNet compares Custom values exactly, but a copy's yaw and pitch trail its sender's. So yaw and pitch go out with a tolerance:
-// a screen whose own value is within 20 (yaw) / 10 (pitch) degrees of a peer's newest value reports the peer's value; only a real
+// a client whose own value is within 30 (yaw) / 15 (pitch) degrees of the host's newest reports the host's (see Tolerant); only a real
 // difference diverges, and its line shows both numbers. Not while the pawn rides a vehicle, is down or a scene plays here.
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 
 #include "EngineBridge.hpp"
 #include "Network/NetManager.hpp"
@@ -37,17 +38,18 @@ int32_t AngleDist(int32_t a, int32_t b, bool wrap) {
     if (wrap) d = std::min(d, 360 - d);
     return d;
 }
-// our value, or a peer's newest one when ours is within tol of it
+// v0.21.200 (me1-qa 002373: 'DIVERGE yaw.player2 host=94 client=91' for 15 s): both sides took the other's last value when it was near, so
+// two near values could swap for as long as nobody turned. The host now reports its own value, changed only once it has moved by more
+// than tol / 2; a client takes the host's when its own is within tol plus that half.
 int32_t Tolerant(const std::string& name, int32_t v, int32_t tol, bool wrap) {
-    NetManager& net = NetManager::Get();
-    int32_t pv[3] = {};
-    if (net.IsClient()) {
-        if (StateNet::PeerValue(kSlotHost, name, StateNet::Field::Custom, pv) && AngleDist(pv[0], v, wrap) <= tol) return pv[0];
-        return v;
+    if (NetManager::Get().IsClient()) {
+        int32_t pv[3] = {};
+        return StateNet::PeerValue(kSlotHost, name, StateNet::Field::Custom, pv) && AngleDist(pv[0], v, wrap) <= tol + tol / 2 ? pv[0] : v;
     }
-    for (uint8_t s = 1; s < kMaxPlayers; ++s)
-        if (net.IsSlotReady(s) && StateNet::PeerValue(s, name, StateNet::Field::Custom, pv) && AngleDist(pv[0], v, wrap) <= tol) return pv[0];
-    return v;
+    static std::unordered_map<std::string, int32_t> s_sent;
+    const auto it = s_sent.emplace(name, v).first;
+    if (AngleDist(it->second, v, wrap) > tol / 2) it->second = v;
+    return it->second;
 }
 UObject* PartyInventory() {
     EngineBridge& eb = EngineBridge::Get();

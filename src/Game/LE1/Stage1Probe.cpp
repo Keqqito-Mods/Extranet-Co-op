@@ -1,6 +1,7 @@
 #include "Stage1Probe.hpp"
 
 #include <windows.h>
+#include <MinHook.h>
 
 #include <algorithm>
 #include <cctype>
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <map>
 #include <sstream>
 #include <vector>
 
@@ -18,11 +21,13 @@
 #include "PortKismet.hpp"
 #include "PortCensus.hpp"
 #include "StoreLE1.hpp"
+#include "MedigelLE1.hpp"
 #include "GalaxyLE1.hpp"
 #include "MakoGunnerLE1.hpp"
 #include "CoverLE1.hpp"
 #include "Network/NetManager.hpp"
 #include "PortSquad.hpp"
+#include "PortCombat.hpp"   // v0.21.192
 
 namespace ME3Coop {
 namespace PortGame {   // v0.20.49 (SquadMenuLE1.cpp)
@@ -33,7 +38,13 @@ void SetCopyHolsterModeLE1(bool game);    // v0.21.173
 void SetCopyDrawModeLE1(bool noReady);   // v0.21.178
 void SetCopyDrawGuardLE1(bool on);       // v0.21.179
 void SetCopyAwayGuardLE1(bool on);       // v0.21.185
+void SetCopySquadTickLE1(bool run);      // v0.21.196
+void SetOwnCastAimLE1(bool on);          // v0.21.190 (PortGameLE1.cpp)
 }
+void SetStanceTraceLE1(bool on);   // v0.21.195 (StanceTraceLE1.cpp)
+extern std::string g_mirrorTouchLet;   // v0.21.215 (EngineBridgeGame.cpp, E2450-1)
+void DoorInfoLE1(const std::string& name);                            // v0.21.199 (DoorProbeLE1.cpp)
+void DoorSetLE1(const std::string& name, const std::string& how);     // v0.21.199
 namespace PortGame { bool IsSelfBuffLE1(const std::string& power); }   // v0.20.13 (PortGameLE1.cpp)
 void PortSquadMenuProbe(const std::string& line);   // v0.21.36 (B3): src/Game/Port/PortUI.cpp
 namespace PortGame { void NoteOrderTargetLE1(APawn* caster, AActor* target); }   // v0.20.20 (PortGameLE1.cpp)
@@ -442,6 +453,29 @@ void Stage1Probe::Health(const std::string& tag) {
     char b[200];   // v0.21.17 (me1-qa 001422: the shield side of a damage report couldn't be checked): shields too
     snprintf(b, sizeof(b), "health %.1f / max %.1f, shields %.1f (calls %d %d)", h.ReturnValue, mh.ReturnValue, eb.GetShields(p), c1 ? 1 : 0, c2 ? 1 : 0);
     Log("Probe: hp " + eb.FullPath(p) + ": behavior " + eb.Name(eb.ClassOf(beh)) + ", " + b);   // v0.21.187: the full path
+    // v0.21.192 (me1-qa 002280): on a client, what the host last sent for it and what we applied
+    if (NetManager::Get().IsClient()) Log("Probe: hp " + eb.NameWithNumber(p) + " net: " + PortCombat::Get().NetHealthLine(p));
+}
+
+// sethp|setsh <tag|player> <percent> (v0.21.200, me1-qa E2377-1): a share of that pawn's own maximum, in this game only, never below 1
+// health (a host's Shepard at 1% or less counts as down: PortRevive). Its regen may raise it again.
+void Stage1Probe::SetPool(const std::string& args, bool shields) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string tag;
+    float pct = -1;
+    in >> tag >> pct;
+    const char* what = shields ? "setsh" : "sethp";
+    APawn* p = tag.empty() ? nullptr : FindPawn(tag);
+    if (!p || !(pct >= 0 && pct <= 100) || !eb.IsA(p, "BioPawn")) { Log(std::string("Probe: ") + what + " <tag|player> <percent 0-100>: no such BioPawn, or no percent"); return; }
+    const float before = shields ? eb.GetShields(p) : eb.GetHealth(p), top = shields ? eb.GetMaxShields(p) : eb.GetMaxHealth(p);
+    if (before < 0 || top <= 0) { Log(std::string("Probe: ") + what + " " + eb.NameWithNumber(p) + ": nothing to set"); return; }
+    const float want = shields ? top * pct / 100.0f : std::max(1.0f, top * pct / 100.0f);
+    const bool ok = shields ? eb.SetShields(p, want) : eb.SetHealth(p, want);
+    char b[120];
+    snprintf(b, sizeof(b), ": %.1f -> %.1f of %.1f%s", before, want, top, ok ? "" : " (call FAILED)");
+    Log(std::string("Probe: ") + what + " " + eb.NameWithNumber(p) + b);
+    Health(tag);
 }
 
 void Stage1Probe::Teleport(float dist) {
@@ -1203,6 +1237,346 @@ void Stage1Probe::Fire(const std::string& args) {
     m_fireMidLogged = false;
 }
 
+// v0.21.207 (E2450-1: the client's host Shepard black, weapons too, with the same light env, lights, channels and flags as a lit pawn's;
+// sharing the lit pawn's env didn't help). Three probes, all `of shepard|<tag>`:
+// raw: the whole memory of his pawn, light env (and its native state), mesh parts, weapons and materials, against the last `raw` and, for
+//   parts of the same class, against ours; materials with their parameters. Run it while he is black and again when he is lit.
+// swap: his body's first material and ours change places (again = back). He is lit and we are black: the material; no change: the lighting.
+// redress: BioPawnBehavior.ForceAppearanceUpdate, which makes his parts and materials again.
+namespace {
+struct RawObj { std::string role; std::string cls; std::vector<uint32_t> d; };
+std::map<std::string, RawObj> s_raw;
+uint64_t s_rawEpoch = 0;
+
+std::string RawDiff(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    auto isPtr = [](const std::vector<uint32_t>& v, size_t i) { return i + 1 < v.size() && v[i + 1] >= 1 && v[i + 1] < 0x8000 && v[i] > 0x10000; };
+    std::string t;
+    int n = 0, ptrs = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const bool pa = isPtr(a, i), pb = isPtr(b, i);
+        if (pa && pb) { if (a[i] != b[i] || a[i + 1] != b[i + 1]) ++ptrs; ++i; continue; }
+        if (a[i] == b[i]) continue;
+        if (++n > 70) continue;
+        float fa, fb;
+        memcpy(&fa, &a[i], 4); memcpy(&fb, &b[i], 4);
+        char l[96];
+        const bool floats = (fa == 0.f || (std::fabs(fa) > 1e-4f && std::fabs(fa) < 1e7f)) && (fb == 0.f || (std::fabs(fb) > 1e-4f && std::fabs(fb) < 1e7f));
+        if (floats) snprintf(l, sizeof l, " +%X %.3f>%.3f", static_cast<unsigned>(i * 4), fa, fb);
+        else snprintf(l, sizeof l, " +%X %x>%x", static_cast<unsigned>(i * 4), a[i], b[i]);
+        t += l;
+    }
+    return std::to_string(n) + " values, " + std::to_string(ptrs) + " pointers differ:" + t + (n > 70 ? " ..." : "");
+}
+
+std::vector<uint32_t> RawRead(const void* p, size_t size) {
+    std::vector<uint32_t> v;
+    size &= ~static_cast<size_t>(3);
+    if (p && size >= 8 && size <= 0x4000 && IsValidReadPtr(p, size)) { v.resize(size / 4); memcpy(v.data(), p, size); }
+    return v;
+}
+
+std::vector<RawObj> RawOf(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<RawObj> v;
+    std::vector<UObject*> seen;
+    auto add = [&](const std::string& role, UObject* o) {
+        if (!o || !eb.IsLiveObject(o) || std::find(seen.begin(), seen.end(), o) != seen.end()) return false;
+        seen.push_back(o);
+        UClass* c = eb.ClassOf(o);
+        v.push_back({ role, eb.Name(c), RawRead(o, static_cast<size_t>(Field<int32_t>(c, Struct_PropertySize))) });
+        return true;
+    };
+    add("pawn", p);
+    UObject* le = Field<UObject*>(p, BioPawn_LightEnv);
+    if (add("env", le) && eb.IsA(le, "DynamicLightEnvironmentComponent")) v.push_back({ "envstate", "native", RawRead(Field<void*>(le, DynLightEnv_State), 0x300) });
+    std::vector<std::pair<std::string, UObject*>> parts{ { "body", Field<UObject*>(p, Pawn_Mesh) } };
+    auto& arr = Field<TArray<UObject*>>(p, BioPawn_Meshes);
+    for (int i = 0; i < arr.Count && i < 16 && arr.Data; ++i) parts.push_back({ "part" + std::to_string(i), arr.Data[i] });
+    if (le && eb.IsLiveObject(le)) {   // what else his env lights: the weapons on his back
+        auto& aff = Field<TArray<UObject*>>(le, LightEnv_AffectedComponents);
+        for (int i = 0; i < aff.Count && i < 16 && aff.Data; ++i) parts.push_back({ "lit" + std::to_string(i), aff.Data[i] });
+    }
+    for (const auto& pr : parts) {
+        if (!add(pr.first, pr.second) || !eb.IsA(pr.second, "MeshComponent")) continue;
+        auto& mats = Field<TArray<UObject*>>(pr.second, MeshComp_Materials);
+        for (int i = 0; i < mats.Count && i < 2 && mats.Data; ++i) add(pr.first + ".mat" + std::to_string(i), mats.Data[i]);
+    }
+    return v;
+}
+
+std::string MaterialText(UObject* m) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m || !eb.IsLiveObject(m)) return "none";
+    std::string t = eb.NameWithNumber(m);
+    if (!eb.IsA(m, "MaterialInstanceConstant")) return t + " (" + eb.Name(eb.ClassOf(m)) + ")";
+    UObject* parent = Field<UObject*>(m, MIC_Parent);
+    t += " parent " + (parent && eb.IsLiveObject(parent) ? eb.FullPath(parent, 3) : std::string("none")) + ";";
+    char l[96];
+    const auto& sc = Field<TArrayRaw>(m, MIC_ScalarParams);
+    if (sc.Data && sc.Count > 0 && sc.Count < 64 && IsValidReadPtr(sc.Data, sc.Count * 0x1Cu))
+        for (int i = 0; i < sc.Count; ++i) {
+            const uint8_t* e = static_cast<const uint8_t*>(sc.Data) + i * 0x1C;
+            snprintf(l, sizeof l, "=%.3f", *reinterpret_cast<const float*>(e + 0x18));
+            t += " " + eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + 0x10)) + l;
+        }
+    const auto& ve = Field<TArrayRaw>(m, MIC_VectorParams);
+    if (ve.Data && ve.Count > 0 && ve.Count < 64 && IsValidReadPtr(ve.Data, ve.Count * 0x28u))
+        for (int i = 0; i < ve.Count; ++i) {
+            const uint8_t* e = static_cast<const uint8_t*>(ve.Data) + i * 0x28;
+            const float* c = reinterpret_cast<const float*>(e);
+            snprintf(l, sizeof l, "=(%.3f %.3f %.3f %.3f)", c[0], c[1], c[2], c[3]);
+            t += " " + eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + 0x20)) + l;
+        }
+    return t;
+}
+
+void ShepRaw(APawn* me, APawn* him) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_rawEpoch != eb.WorldEpoch()) { s_raw.clear(); s_rawEpoch = eb.WorldEpoch(); }
+    const bool first = s_raw.empty();
+    std::map<std::string, RawObj> ours;
+    if (eb.IsA(me, "BioPawn")) for (auto& o : RawOf(me)) ours[o.role] = o;
+    for (auto& o : RawOf(him)) {
+        const std::string head = "Probe: shepcopy raw: " + o.role + " (" + o.cls + ", " + std::to_string(o.d.size() * 4) + " bytes)";
+        auto was = s_raw.find(o.role);
+        if (was != s_raw.end() && was->second.cls == o.cls && was->second.d.size() == o.d.size()) Log(head + " since the last raw: " + RawDiff(was->second.d, o.d));
+        else Log(head + (first ? ": first reading" : ": new since the last raw"));
+        auto mine = ours.find(o.role);
+        if (o.role != "pawn" && mine != ours.end() && mine->second.cls == o.cls && mine->second.d.size() == o.d.size()) Log(head + " ours>his: " + RawDiff(mine->second.d, o.d));
+        s_raw[o.role] = o;
+    }
+    auto mats = [&](const char* who, APawn* p) {
+        std::vector<UObject*> parts{ Field<UObject*>(p, Pawn_Mesh) };
+        auto& arr = Field<TArray<UObject*>>(p, BioPawn_Meshes);
+        for (int i = 0; i < arr.Count && i < 16 && arr.Data; ++i) parts.push_back(arr.Data[i]);
+        UObject* le = Field<UObject*>(p, BioPawn_LightEnv);
+        if (le && eb.IsLiveObject(le)) { auto& aff = Field<TArray<UObject*>>(le, LightEnv_AffectedComponents); for (int i = 0; i < aff.Count && i < 16 && aff.Data; ++i) parts.push_back(aff.Data[i]); }
+        std::vector<UObject*> seen;
+        for (UObject* c : parts) {
+            if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "MeshComponent") || std::find(seen.begin(), seen.end(), c) != seen.end()) continue;
+            seen.push_back(c);
+            auto& m = Field<TArray<UObject*>>(c, MeshComp_Materials);
+            for (int i = 0; i < m.Count && i < 2 && m.Data; ++i) Log(std::string("Probe: shepcopy raw: ") + who + " " + eb.NameWithNumber(c) + " material " + std::to_string(i) + ": " + MaterialText(m.Data[i]));
+        }
+    };
+    mats("his", him);
+    if (first && eb.IsA(me, "BioPawn")) mats("our", me);
+}
+
+// v0.21.209 (me1-qa 002509: black 20 s after his parts were lit by Kaidan's env; 002499: the client works out his light ~50x too weak
+// while the host's own reading is normal; a short walk lights him): something at his spot may shadow him. near: every actor within
+// 250 units of him (his own attachments too), hidden or not, with each primitive's shadow and hidden bits. unshade: those primitives
+// (not his, not ours, not his attachments') stop casting shadows (CastShadow, dynamic, hidden), each re-attached; logged, not undone.
+void ShepNear(APawn* me, APawn* him, bool unshade) {
+    EngineBridge& eb = EngineBridge::Get();
+    const FVector at = eb.Location(him);
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* actor = eb.FindClass("Actor");
+    UClass* prim = eb.FindClass("PrimitiveComponent");
+    int n = 0, changed = 0;
+    for (int32_t i = 0; objs && actor && prim && i < objs->Count && n < 40; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || o == him || eb.IsPendingKill(o) || !eb.IsA(o, actor) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
+        const float dist = (eb.Location(static_cast<AActor*>(o)) - at).Size();
+        if (!(dist < 250.f)) continue;
+        if (eb.IsA(o, "WorldInfo") || eb.IsA(o, "Controller")) continue;
+        ++n;
+        AActor* owner = Field<AActor*>(o, Actor_Owner);
+        AActor* base = Field<AActor*>(o, Actor_Base);
+        const bool his = owner == him || base == him;
+        char b[200];
+        snprintf(b, sizeof b, " (%s) %.0f units from him, hidden %d%s%s", eb.Name(eb.ClassOf(o)), dist,
+                 (Field<uint32_t>(o, Actor_HiddenFlags) & Actor_bHidden) ? 1 : 0, o == me ? ", ours" : "", his ? ", his attachment" : "");
+        std::string t = eb.FullPath(o, 4) + b + ":";
+        const auto& comps = Field<TArray<UObject*>>(o, Actor_AllComponents);
+        for (int k = 0; k < comps.Count && k < 24 && comps.Data; ++k) {
+            UObject* c = comps.Data[k];
+            if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, prim)) continue;
+            uint32_t& f = Field<uint32_t>(c, Primitive_LightFlags);
+            snprintf(b, sizeof b, " %s[%08x%s%s]", eb.NameWithNumber(c).c_str(), f, (f & Primitive_bHiddenGame) ? " hiddengame" : "",
+                     (f & Primitive_ShadowBits) ? " casts" : "");
+            t += b;
+            if (unshade && o != me && !his && (f & Primitive_ShadowBits)) {
+                f &= ~Primitive_ShadowBits;
+                Parms::ComponentForceUpdate fu{ 0u };
+                if (eb.Call(c, "ForceUpdate", "ActorComponent", &fu)) ++changed;
+                t += "->off";
+            }
+        }
+        Log("Probe: shepcopy " + std::string(unshade ? "unshade" : "near") + ": " + t);
+    }
+    Log("Probe: shepcopy " + std::string(unshade ? "unshade" : "near") + ": " + std::to_string(n) + " actors within 250 units of him" +
+        (unshade ? "; " + std::to_string(changed) + " primitives no longer cast shadows (not undone); take stills at 2 s and 10 s" : std::string()));
+}
+
+// v0.21.210 (002517: unshade left him black; 002493: his body is in no collision hash node, Kaidan's and Jenkins' in one; PortSquad
+// turns the mirror's actor collision off). collide: his actor collision on (no blocking) and his parts back in the hash; not undone,
+// the next mirror change sets it again. hold <s>: Actor.ForceUpdateComponents on him every tick for s seconds (his component flags stay 9,
+// "needs a transform update", where Kaidan's body reads 1).
+APawn* s_holdPawn = nullptr;
+double s_holdUntilMs = 0;
+int s_holdCalls = 0;
+
+std::string OctreeText(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::string t;
+    std::vector<UObject*> parts{ Field<UObject*>(p, Pawn_Mesh) };
+    auto& arr = Field<TArray<UObject*>>(p, BioPawn_Meshes);
+    for (int i = 0; i < arr.Count && i < 16 && arr.Data; ++i) parts.push_back(arr.Data[i]);
+    for (UObject* c : parts) {
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "PrimitiveComponent")) continue;
+        t += " " + eb.NameWithNumber(c) + ":" + std::to_string(Field<TArrayRaw>(c, Primitive_OctreeNodes).Count) + "/" +
+             std::to_string(Field<uint32_t>(c, ActorComponent_Flags));
+    }
+    char b[80];
+    snprintf(b, sizeof b, "; actor collide flags %08x", Field<uint32_t>(p, Actor_CollideFlags));
+    return t + b;
+}
+
+void ShepHoldTick(double now) {
+    if (s_holdUntilMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!s_holdPawn || !eb.IsLiveObject(s_holdPawn) || eb.IsPendingKill(s_holdPawn) || now >= s_holdUntilMs) {
+        Log("Probe: shepcopy hold: done after " + std::to_string(s_holdCalls) + " calls; hash nodes/flags" +
+            (s_holdPawn && eb.IsLiveObject(s_holdPawn) ? OctreeText(s_holdPawn) : std::string(" (gone)")));
+        s_holdUntilMs = 0; s_holdPawn = nullptr;
+        return;
+    }
+    Parms::ForceUpdateComponents fc{ 0u, 0u };
+    if (eb.Call(s_holdPawn, "ForceUpdateComponents", "Actor", &fc)) ++s_holdCalls;
+}
+
+void ShepSwap(APawn* me, APawn* him) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* a = Field<UObject*>(me, Pawn_Mesh);
+    UObject* b = Field<UObject*>(him, Pawn_Mesh);
+    auto mat0 = [&](UObject* c) -> UObject* {
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "MeshComponent")) return nullptr;
+        auto& m = Field<TArray<UObject*>>(c, MeshComp_Materials);
+        return m.Count > 0 && m.Data && m.Data[0] && eb.IsLiveObject(m.Data[0]) ? m.Data[0] : nullptr;
+    };
+    UObject* ma = mat0(a);
+    UObject* mb = mat0(b);
+    if (!ma || !mb) { Log("Probe: shepcopy swap: a body without a material of its own; nothing done"); return; }
+    Parms::MeshSetMaterial sa{}, sb{};
+    sa.NewMaterial = mb; sb.NewMaterial = ma;
+    const bool ok = eb.Call(a, "SetMaterial", "MeshComponent", &sa);
+    const bool ok2 = eb.Call(b, "SetMaterial", "MeshComponent", &sb);
+    Log("Probe: shepcopy swap: our body now " + MaterialText(mat0(a)) + (ok ? "" : " (call FAILED)"));
+    Log("Probe: shepcopy swap: his body now " + MaterialText(mat0(b)) + (ok2 ? "" : " (call FAILED)") + "; take a screenshot, run it again to swap back");
+}
+// v0.21.217 (KNOWN_ISSUES: a co-op player's big health arc isn't that player's health): the HUD's native squad update
+// (BioSFHandler_HUD.UpdateSquadStatusWidgets, image 0xb14590) sends UpdateSquadStatus1 (the big arc) for squad member m_nShepardIndex
+// and 2/3 (the small bars) for m_nHench1Index/m_nHench2Index; SiftPlayerSquad (0xb0f940) sets them from the squad's own player
+// (Shepard, our hidden copy of the host's on a client).
+// v0.21.218 (me1-qa n58, 002647): swapping the fields in our tick was undone every frame (2326 swaps, 2325 undone in 55 s): the game
+// sifts before each update. `shepcopy hudswap on` now hooks UpdateSquadStatusWidgets itself (MinHook): only for that call
+// the member we play sits in the Shepard slot (Shepard in its old one), then the game's own numbers are put back, so the sift,
+// the command menu and the power columns never see the swap. Our tick only finds which squad index we play (no engine call in the hook).
+// v0.21.219 (me1-qa 002651: the hook sat on vtable slot 0x740, a bool getter on BioSFHandler_PCHUD, and never saw an update): the
+// function at image +0xb14590 is hooked, once the live HUD's vtable is seen to hold it (the slot is logged; not found = no hook).
+bool s_hudSwap = false, s_hudHooked = false;
+UObject* s_swapHud = nullptr;
+int32_t s_swapHudIndex = -1;
+double s_swapScanMs = 0, s_swapLogMs = 0;
+std::atomic<int32_t> s_swapMine{ -1 };   // the squad index of the member we play (-1: none)
+std::atomic<int> s_swapCalls{ 0 }, s_swapDone{ 0 }, s_swapOther{ 0 };
+UObject* s_swapHook = nullptr;           // the HUD object whose vtable we hooked (only that one is swapped)
+using HudFn = void (*)(UObject*);
+HudFn s_hudOrig = nullptr;
+void HudUpdateDetour(UObject* self) {
+    s_swapCalls.fetch_add(1, std::memory_order_relaxed);
+    const int32_t mine = s_swapMine.load(std::memory_order_relaxed);
+    if (!s_hudSwap || mine < 0 || self != s_swapHook) { s_hudOrig(self); return; }
+    int32_t* idx = &Field<int32_t>(self, Hud_ShepardIndex);   // Shepard, hench 1, hench 2
+    int k = idx[1] == mine ? 1 : idx[2] == mine ? 2 : 0;
+    if (k == 0) { if (idx[0] != mine) s_swapOther.fetch_add(1, std::memory_order_relaxed); s_hudOrig(self); return; }
+    const int32_t a = idx[0], b = idx[k];
+    idx[0] = b; idx[k] = a;
+    s_hudOrig(self);
+    if (idx[0] == b && idx[k] == a) { idx[0] = a; idx[k] = b; }   // the game's own numbers back (unless the update itself changed them)
+    s_swapDone.fetch_add(1, std::memory_order_relaxed);
+}
+UObject* SwapHud(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_swapHud && eb.IsLiveAt(s_swapHud, s_swapHudIndex) && !eb.IsPendingKill(s_swapHud)) return s_swapHud;
+    s_swapHud = nullptr;
+    if (now - s_swapScanMs < 2000.0) return nullptr;
+    s_swapScanMs = now;
+    UClass* cls = eb.FindClass("BioSFHandler_HUD");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data) return nullptr;
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.IsPendingKill(o) || !eb.IsA(o, cls) || eb.NameWithNumber(o).rfind("Default__", 0) == 0) continue;
+        UObject* panel = Field<UObject*>(o, SFHandler_Panel);
+        if (!panel || !eb.IsLiveObject(panel)) continue;
+        s_swapHud = o; s_swapHudIndex = i;
+    }
+    return s_swapHud;
+}
+void HudSwapTick(double now) {
+    if (!s_hudSwap) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* hud = SwapHud(now);
+    APawn* me = eb.PlayerPawn();
+    if (!hud || !me) { s_swapMine = -1; return; }
+    if (!s_hudHooked) {
+        s_hudHooked = true;   // one try per game run
+        const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        void* target = reinterpret_cast<void*>(exe + RVA_HudUpdateSquadStatusWidgets);
+        void* sift = reinterpret_cast<void*>(exe + RVA_HudSiftPlayerSquad);
+        void* const* vt = *reinterpret_cast<void* const* const*>(hud);
+        int slot = -1, siftSlot = -1;
+        for (int k = 0; k < 0x400; ++k) {   // the HUD classes' vtables hold well under 1024 slots
+            MEMORY_BASIC_INFORMATION mbi{};
+            if ((k & 63) == 0 && (!VirtualQuery(vt + k, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)) break;
+            if (vt[k] == target && slot < 0) slot = k;
+            if (vt[k] == sift && siftSlot < 0) siftSlot = k;
+        }
+        char line[260];
+        if (slot < 0) {
+            snprintf(line, sizeof line, "Probe: hudswap: %s's vtable doesn't hold UpdateSquadStatusWidgets (image +0x%llx; SiftPlayerSquad slot 0x%x, -1 = none): no hook",
+                     eb.NameWithNumber(hud).c_str(), static_cast<unsigned long long>(RVA_HudUpdateSquadStatusWidgets), siftSlot < 0 ? -1 : siftSlot * 8);
+            Log(line);
+            s_hudSwap = false;
+            return;
+        }
+        const MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&HudUpdateDetour), reinterpret_cast<void**>(&s_hudOrig));
+        const MH_STATUS en = st == MH_OK ? MH_EnableHook(target) : st;
+        snprintf(line, sizeof line, "Probe: hudswap: hook of %s's UpdateSquadStatusWidgets (image +0x%llx, vtable slot 0x%x, SiftPlayerSquad slot 0x%x, -1 = none): %s",
+                 eb.NameWithNumber(hud).c_str(), static_cast<unsigned long long>(RVA_HudUpdateSquadStatusWidgets), slot * 8, siftSlot < 0 ? -1 : siftSlot * 8,
+                 en == MH_OK ? "in place" : ("FAILED " + std::to_string(en)).c_str());
+        Log(line);
+        if (en != MH_OK) { s_hudSwap = false; s_hudOrig = nullptr; return; }
+    }
+    if (!s_hudOrig) return;
+    s_swapHook = hud;
+    UObject* squad = Field<UObject*>(hud, Hud_PlayerSquad);
+    if (!squad || !eb.IsLiveObject(squad)) { s_swapMine = -1; return; }
+    const int32_t* idx = &Field<int32_t>(hud, Hud_ShepardIndex);   // the game's own numbers here (the hook puts them back)
+    int32_t mine = -1;
+    for (int k = 0; k < 3 && mine < 0; ++k) {
+        if (idx[k] < 0) continue;
+        Parms::GetMember gm{ idx[k], nullptr };
+        if (eb.Call(squad, "GetMember", "BioBaseSquad", &gm) && gm.ReturnValue == me) mine = idx[k];
+    }
+    if (mine != s_swapMine.load()) {
+        Log("Probe: hudswap: we play squad member " + std::to_string(mine) + " (" + eb.NameWithNumber(me) + "); the HUD's slots " + std::to_string(idx[0]) + "/" +
+            std::to_string(idx[1]) + "/" + std::to_string(idx[2]) + (mine == idx[0] ? " (already the Shepard slot: nothing to swap)" : ""));
+        s_swapMine = mine;
+    }
+    if (now - s_swapLogMs > 5000.0) {
+        s_swapLogMs = now;
+        Log("Probe: hudswap: the HUD's squad update ran " + std::to_string(s_swapCalls.load()) + " time(s), " + std::to_string(s_swapDone.load()) +
+            " with the member we play in the Shepard slot, " + std::to_string(s_swapOther.load()) + " with it in no slot; slots now " + std::to_string(idx[0]) + "/" +
+            std::to_string(idx[1]) + "/" + std::to_string(idx[2]));
+    }
+}
+
+} // namespace
+
 // v0.20.33: shepcopy spawns a copy of our Shepard (our class, its archetype as the template since v0.20.34) 250 units ahead, collision off;
 // "follow [s]" moves it beside us every tick with ApplyPuppetTransform (our velocity), "remove" destroys it.
 void Stage1Probe::ShepCopy(const std::string& args) {
@@ -1234,6 +1608,98 @@ void Stage1Probe::ShepCopy(const std::string& args) {
         m_shepFollowUntilMs = EngineBridge::NowMs() + s * 1000.0;
         m_shepNextLogMs = 0;
         Log("Probe: shepcopy: " + eb.NameWithNumber(m_shepCopy) + " follows us for " + std::to_string(static_cast<int>(s)) + " s");
+        return;
+    }
+    // v0.21.215 (me1-qa n55, 002574, E2450-1): `touchlet <trigger name>|all|none`: that trigger's Touch/UnTouch by our copy of the host's
+    // Shepard runs here (LE1 EngineBridgeGame skips them all otherwise); with `collide off` / `collide` after it, which one lights him?
+    if (what == "hudswap") {   // v0.21.217
+        std::string how;
+        std::istringstream in4(args);
+        in4 >> how >> how;
+        s_hudSwap = how != "off";
+        s_swapCalls = 0; s_swapDone = 0; s_swapOther = 0; s_swapMine = -1;
+        Log(std::string("Probe: shepcopy hudswap ") + (s_hudSwap ? "on: during the HUD's squad update the member we play sits in the Shepard slot (the big arc)" : "off (the hook stays, it swaps nothing)"));
+        return;
+    }
+    if (what == "touchlet") {
+        std::string name;
+        std::istringstream in3(args);
+        in3 >> name >> name;   // "touchlet", then the name (`in` failed reading it as seconds)
+        g_mirrorTouchLet = (name == "none") ? std::string() : name;
+        Log("Probe: shepcopy touchlet: " + (g_mirrorTouchLet.empty() ? std::string("every touch by the mirror skipped again") : "touches of " + g_mirrorTouchLet + " by the mirror run"));
+        return;
+    }
+    // v0.21.204 (me1-qa 002450, E2450-1: the client's Shepard pure black at Eden Prime's start): `look|light [share|rebind|reset] of shepard|<tag>`
+    // compares that pawn with ours instead of a spawned copy; "fix" is refused there (it would give him our squadmate's mesh)
+    if (const size_t of = args.find(" of "); of != std::string::npos && (what == "look" || what == "light" || what == "raw" || what == "swap" || what == "redress" || what == "near" || what == "unshade" || what == "collide" || what == "hold" || what == "refresh")) {
+        const std::string who = args.substr(of + 4);
+        std::string how, opt, w2;
+        std::istringstream in2(args.substr(0, of));
+        in2 >> w2 >> opt;
+        AActor* a = Lower(who) == "shepard" ? PortSquad::Get().LocalShepard() : FindActor(who, &how);
+        APawn* me = eb.PlayerPawn();
+        if (!me || !a || a == me || !eb.IsA(a, "BioPawn")) { Log("Probe: shepcopy " + what + " of " + who + ": no such BioPawn (or it is ours)"); return; }
+        if (Lower(opt) == "fix") { Log("Probe: shepcopy look fix of " + who + ": not on a living pawn"); return; }
+        Log("Probe: shepcopy " + what + (opt.empty() ? "" : " " + opt) + ": 'the copy' below is " + eb.NameWithNumber(a));
+        if ((what == "swap" || what == "raw") && !eb.IsA(me, "BioPawn")) { Log("Probe: shepcopy " + what + ": we play no BioPawn"); return; }
+        if (what == "raw") ShepRaw(me, static_cast<APawn*>(a));
+        else if (what == "near" || what == "unshade") ShepNear(me, static_cast<APawn*>(a), what == "unshade");
+        else if (what == "collide") {
+            APawn* him = static_cast<APawn*>(a);
+            Log("Probe: shepcopy collide: before, hash nodes/flags" + OctreeText(him));
+            // v0.21.211 (002529: collide lit him in 2 s): "collide off" turns it off again, as the mirror code has it: does he stay lit?
+            const bool off = Lower(opt) == "off";
+            Parms::SetCollision sc{ off ? 0u : 1u, 0u, 0u };
+            const bool ok = eb.Call(him, "SetCollision", "Actor", &sc);
+            Parms::ForceUpdateComponents fc{ 1u, 0u };
+            eb.Call(him, "ForceUpdateComponents", "Actor", &fc);
+            Log(std::string("Probe: shepcopy collide: SetCollision(") + (off ? "off" : "on, no blocking") + ") " + (ok ? "called" : "FAILED") + "; now" +
+                OctreeText(him) + "; take stills at 2 s and 10 s");
+        } else if (what == "refresh") {
+            // v0.21.212 (002536: black again with collision off, lit after a walk with it off; 002493 k4b: his body back in the hash
+            // after a walk with collision off): which engine path puts his parts back while his collision stays off?
+            // coll = ForceUpdateComponents(collision update); move = Actor.Move up 1 and back; smooth = MoveSmooth the same
+            APawn* him = static_cast<APawn*>(a);
+            const std::string how = Lower(opt);
+            Log("Probe: shepcopy refresh " + how + ": before, hash nodes/flags" + OctreeText(him));
+            int ok = 0;
+            if (how == "coll") {
+                Parms::ForceUpdateComponents fc{ 1u, 0u };
+                if (eb.Call(him, "ForceUpdateComponents", "Actor", &fc)) ++ok;
+            } else if (how == "move" || how == "smooth") {
+                const char* fn = how == "move" ? "Move" : "MoveSmooth";
+                Parms::SetLocation up{ { 0.f, 0.f, 1.f }, 0 }, down{ { 0.f, 0.f, -1.f }, 0 };
+                if (eb.Call(him, fn, "Actor", &up) && up.ReturnValue) ++ok;
+                if (eb.Call(him, fn, "Actor", &down) && down.ReturnValue) ++ok;
+            } else if (how == "set" || how == "step") {
+                // v0.21.213 (002550: coll, move and smooth left him black): SetLocation, as the puppet code places him when the host walks.
+                // set = 20 units aside and back in one tick; step = 20 units aside only (the puppet code puts him back at the host's spot)
+                const FVector at = eb.Location(him);
+                Parms::SetLocation aside{ { at.X + 20.f, at.Y, at.Z }, 0 };
+                if (eb.Call(him, "SetLocation", "Actor", &aside) && aside.ReturnValue) ++ok;
+                if (how == "set") {
+                    Parms::SetLocation back{ { at.X, at.Y, at.Z }, 0 };
+                    if (eb.Call(him, "SetLocation", "Actor", &back) && back.ReturnValue) ++ok;
+                }
+            } else { Log("Probe: shepcopy refresh: coll|move|smooth|set|step"); return; }
+            Log("Probe: shepcopy refresh " + how + ": " + std::to_string(ok) + " call(s) took; now" + OctreeText(him) + "; take stills at 2 s and 10 s");
+        } else if (what == "hold") {
+            double sec = 10;
+            try { if (!opt.empty()) sec = std::stod(opt); } catch (...) {}
+            sec = std::max(1.0, std::min(sec, 60.0));
+            s_holdPawn = static_cast<APawn*>(a); s_holdCalls = 0;
+            s_holdUntilMs = EngineBridge::NowMs() + sec * 1000.0;
+            Log("Probe: shepcopy hold: ForceUpdateComponents on " + eb.NameWithNumber(a) + " every tick for " + std::to_string(static_cast<int>(sec)) +
+                " s; before, hash nodes/flags" + OctreeText(s_holdPawn) + "; take stills during it");
+        }
+        else if (what == "swap") ShepSwap(me, static_cast<APawn*>(a));
+        else if (what == "redress") {
+            UObject* beh = Field<UObject*>(a, BioPawn_Behavior);
+            const bool ok = beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioPawnBehavior") && eb.Call(beh, "ForceAppearanceUpdate", "BioPawnBehavior", nullptr);
+            Log(std::string("Probe: shepcopy redress: ForceAppearanceUpdate ") + (ok ? "called" : "not called") + "; take a screenshot in 2 s");
+        }
+        else if (what == "look") ShepLook(me, static_cast<APawn*>(a), false);
+        else ShepLight(me, static_cast<APawn*>(a), Lower(opt));
         return;
     }
     if (what == "look") {   // v0.20.39 (000671: the copy drew all black): its mesh parts against ours; "look fix" copies ours over
@@ -2460,7 +2926,7 @@ void Stage1Probe::Run(const std::string& line) {
     Log("Probe (ME1): command file: " + line);
     if (cmd == "help") {
         Log("Probe (ME1): globals | threads [s] | nativeinfo <Owner.Function> | mode | dumppawns | dumpsquad | streaming [filter] | "
-            "hp [tag] | tp [units] | pausewatch [on|off] | convinfo | functrace <s> [filter] | convwatch [on|off] | saveinfo | "
+            "hp [tag] | sethp|setsh <tag> <percent> | tp [units] | pausewatch [on|off] | convinfo | functrace <s> [filter] | convwatch [on|off] | saveinfo | "
             "loadrecent <career> | saverecords [career] | quit | v0.16.5: findname <s> | aioff <tag> | aion <tag> | nopause [on|off] | powers [tag] | "
             "cast <tag> <power|any> [target|nearest|none] | plot <id|scan> | keybinds [filter|=key] | v0.16.6: aiinfo <tag> | aipause <tag> | "
             "aiunpause <tag> | aiswap <tag> | airestore <tag> | watchpawn <tag> [s] | v0.16.7: possess <tag> | handback | leader <tag|shepard> | "
@@ -2487,11 +2953,13 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "dumppawns") eb.DumpPawnsToLog();
     else if (cmd == "dumpsquad") DumpSquad();
     else if (cmd == "streaming") Streaming(arg);
+    else if (cmd == "medigel") { if (arg.find("hud") != std::string::npos) MedigelLE1::LogHud(); else MedigelLE1::RequestHeal("probe"); }   // v0.21.204: client: ask the host for one; "hud" (v0.21.206): what the HUD holds
     else if (cmd == "store") StoreLE1::Probe(arg);   // v0.20.58 (QA after 000833)
     else if (cmd == "cover") CoverLE1::Probe(arg);   // v0.20.61 (review O3)
     else if (cmd == "native") NativeProbe(arg);   // v0.21.102 (D6/D7 research)
     else if (cmd == "galaxy") GalaxyLE1::Probe(arg);   // v0.20.115 (the galaxy-map line)
     else if (cmd == "hp") Health(arg);
+    else if (cmd == "sethp" || cmd == "setsh") SetPool(arg, cmd == "setsh");
     else if (cmd == "helmet") Helmet(arg);   // v0.21.148 (row I.2)
     else if (cmd == "actorinfo") {   // v0.21.63 (B7: the elevator car unseen on clients): `actorinfo <path filter>`, up to 12 live actors
         EngineBridge& eb = EngineBridge::Get();
@@ -2554,8 +3022,22 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "copydraw") {   // v0.21.178: `copydraw ready|noready`: a copy's draw with or without its AI's ReadyMode
         if (arg == "guard" || arg == "noguard") PortGame::SetCopyDrawGuardLE1(arg == "guard");   // v0.21.179
         else if (arg == "awayguard" || arg == "noawayguard") PortGame::SetCopyAwayGuardLE1(arg == "awayguard");   // v0.21.185
-        else if (arg != "ready" && arg != "noready") Log("Probe: copydraw ready|noready|guard|noguard|awayguard|noawayguard");
+        else if (arg == "squadtick" || arg == "nosquadtick") PortGame::SetCopySquadTickLE1(arg == "squadtick");   // v0.21.196
+        else if (arg != "ready" && arg != "noready") Log("Probe: copydraw ready|noready|guard|noguard|awayguard|noawayguard|squadtick|nosquadtick");
         else PortGame::SetCopyDrawModeLE1(arg == "noready");
+    }
+    else if (cmd == "stancetrace") {   // v0.21.195: `stancetrace on|off`: what sets a played copy's stance
+        if (arg == "on" || arg == "off") SetStanceTraceLE1(arg == "on");
+        else Log("Probe: stancetrace on|off");
+    }
+    else if (cmd == "doorinfo") DoorInfoLE1(arg);   // v0.21.199: `doorinfo [door name]`
+    else if (cmd == "doorset") {                    // v0.21.199: `doorset <door name> force|cycle`
+        const size_t sp = arg.find(' ');
+        DoorSetLE1(arg.substr(0, sp), sp == std::string::npos ? std::string() : arg.substr(sp + 1));
+    }
+    else if (cmd == "castaim") {   // v0.21.190 (E2269-3): `castaim on|off`: our own cast pointed at its order's target
+        if (arg == "on" || arg == "off") PortGame::SetOwnCastAimLE1(arg == "on");
+        else Log("Probe: castaim on|off");
     }
     else if (cmd == "holstermode") {   // v0.21.173: `holstermode game|ours`: a copy's put-away left to the game's holster select, or ours
         if (arg != "game" && arg != "ours") Log("Probe: holstermode game|ours");
@@ -2800,6 +3282,8 @@ void Stage1Probe::Run(const std::string& line) {
 void Stage1Probe::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
+    ShepHoldTick(now);   // v0.21.210
+    HudSwapTick(now);    // v0.21.217
     if (m_stormUntilMs > 0) {   // v0.21.32: probe storm
         UObject* pc = eb.PC();
         APawn* me = eb.PlayerPawn();

@@ -102,7 +102,14 @@ void ReportPawnState(const std::string& name, APawn* p, bool withWeapon) {
         // no locations at all while a scene plays here; the last value from before the scene stays until it goes stale
         if (!s_sceneHere && !matinee && !hidden && std::fabs(at.X) + std::fabs(at.Y) + std::fabs(at.Z) > 1.0f) StateNet::ReportLocation(name, at.X, at.Y, at.Z);
     }
-    if (eb.IsDead(p)) {
+    if (withWeapon && name == "player1" && NetManager::Get().IsClient()) {
+        // ME1 v0.21.200 (E2377-1): our copy of the host's Shepard keeps its own health; what we know of his is the last vitals
+        // packet (the co-op bar shows it), so that is compared
+        const PlayerVitalsEntry* v = PortSquad::Get().HostVitals();
+        if (v && v->healthMax > 0)
+            StateNet::Report(name, StateNet::Field::Health, static_cast<int32_t>(std::clamp(v->health / v->healthMax, 0.0f, 1.0f) * 1000.0f),
+                             v->shields >= 0 && v->shieldsMax > 0 ? static_cast<int32_t>(std::clamp(v->shields / v->shieldsMax, 0.0f, 1.0f) * 1000.0f) : -1);
+    } else if (eb.IsDead(p)) {
         StateNet::Report(name, StateNet::Field::Health, 0, -1);
     } else {
         float h = eb.GetHealth(p), hm = eb.GetMaxHealth(p);

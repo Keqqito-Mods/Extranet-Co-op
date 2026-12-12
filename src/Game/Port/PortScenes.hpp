@@ -76,7 +76,8 @@ private:
     };
     struct PendingStart { std::string path; uint32_t hash = 0; uint8_t kind = 0; uint8_t input = 0xFF; double arrivedMs = 0;
                           UObject* op = nullptr; int32_t countAtArrival = -1; bool ranJustBefore = false;
-                          bool waitLogged = false; bool feederLogged = false; };   // waitLogged: v0.19.91 (a host movie waiting for our chain)
+                          bool waitLogged = false; bool feederLogged = false;   // waitLogged: v0.19.91 (a host movie waiting for our chain)
+                          bool lendWaitLogged = false; };   // ME1 v0.21.205
     struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; };   // hostShown: v0.19.82
 
     bool Alive(const Op& o) const;
@@ -101,6 +102,7 @@ private:
     struct HubWatch { bool active = false; double startMs = 0, quietSinceMs = 0; APawn* shepard = nullptr; FVector pos; int32_t yaw = 0; uint64_t epoch = 0; };
     HubWatch m_hubWatch;
     double m_hubHoldMs = 0;   // v0.20.5: client: since when we hold our squadmate back for the host's hub talk (0 none)
+    double m_possessedSeenMs = -1e12;   // ME1 v0.21.205 (E2442-1): client: when we last played our squadmate, while a talk waited
     double m_oursSceneMs = 0;          // v0.19.93 (ME2 client): when our own chain last had a movie or a cutscene playing
     std::string m_oursSceneName;
     void ClientHubWatchTick(double now);

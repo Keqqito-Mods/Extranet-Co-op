@@ -82,6 +82,7 @@ void Initialize() {
 
 void PreTick() {
     SquadManager::Get().RefreshPawnCache();   // before any handler looks up pawns this frame
+    WalkBodies::Get().ForgetOldWorld();       // v0.21.64 (R2452-1): nor may one get a body of the last world
 }
 
 void Tick() {
@@ -228,6 +229,15 @@ void FillSnapshot(GameSnapshot& s) {
     {   // C6 (WORKLIST_2026-10-22b): GameMode_GUI 9, Movie 10, Galaxy 11, Orbital 12
         const int mode = EngineBridge::Get().CurrentGameMode();
         s.fullScreenGui = mode >= Sdk::kGameModeGUI && mode <= 12;
+        // v0.21.66 (me3-qa 002524 n17: 'Just A Teqqito - Shepard' floated mid-screen over a black screen and a full fade): the
+        // game's black screen up (WorldSync::BlackScreenUp) or the camera faded out (FadeAmount > 0.9, as StateReport counts it)
+        // hides nothing of the world but the mod's own drawing, so it counts as a full-screen screen for the overlay too
+        if (!s.fullScreenGui && EngineBridge::Get().InGame()) {
+            UObject* pc = EngineBridge::Get().PC();
+            UObject* cam = pc && EngineBridge::Get().IsLiveObject(pc) ? Field<UObject*>(pc, Sdk::PC_PlayerCamera) : nullptr;
+            const float fade = cam && EngineBridge::Get().IsLiveObject(cam) ? Field<float>(cam, Sdk::Camera_FadeAmount) : 0.0f;
+            s.fullScreenGui = world.BlackScreenShown() || fade > 0.9f;
+        }
     }
 
     for (uint8_t i = 0; i < kMaxPlayers; ++i) s.claims[i] = squad.ClaimOf(i);

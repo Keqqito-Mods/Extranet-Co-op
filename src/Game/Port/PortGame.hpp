@@ -388,6 +388,18 @@ bool OnFootInSpecial(uint8_t slot);
 using EndStaleConversationFn = bool (*)(UObject* conv, std::string& how);
 void RegisterEndStaleConversation(EndStaleConversationFn fn);
 bool EndStaleConversation(UObject* conv, std::string& how);
+// ME2 v0.21.82 (me2-qa 002432, R2432-1: the host loaded an older save, died and pressed Resume; its game loaded the older save again, the
+// clients were sent the newest file on disk): the save the game itself goes back to when it reloads the world we play: its career folder
+// and file name ("Save_0003.pcsav"). Asked once the new world has settled. False, or none registered = the newest career save on
+// disk, as before (logged). Both games resume the save they last loaded or wrote: ME2 by SFXEngine's current save descriptor, ME1 by its
+// profile's m_sLastSaveGame (BioSFHandler_GameOver -> BioSaveGame.LoadMostRecentSaveRecord, 002440).
+// holdIfUnknown (ME1 v0.21.203, as ME3 v0.21.63): when the function names no save, announce nothing (the clients stay where they are) and
+// ask the host to load one, instead of sending the clients to the newest on disk.
+using ReloadedSaveFn = bool (*)(std::string& career, std::string& file);
+void RegisterReloadedSave(ReloadedSaveFn fn, bool holdIfUnknown = false);
+bool HasReloadedSave();
+bool HoldIfReloadUnknown();
+bool ReloadedSave(std::string& career, std::string& file);
 // ME2 v0.21.37 (me2-qa 001945: ReadConversation reads only the world's current conversation; our copy of the host's 492 was pushed
 // out of that slot by an ambient 494 and stayed on its wheel, drawn, unread): a given conversation object's state. None registered
 // (ME1) = false.

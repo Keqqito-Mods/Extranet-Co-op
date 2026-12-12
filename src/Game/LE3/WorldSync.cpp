@@ -18,6 +18,7 @@
 #include "WalkBodies.hpp"
 #include "MissionIntro.hpp"
 #include "CutsceneWatch.hpp"
+#include "CombatSync.hpp"
 
 namespace ME3Coop {
 
@@ -156,6 +157,7 @@ void WorldSync::Tick() {
         m_placeables.clear();          // v0.18.90
         m_placeScanMs = -1e9;
         m_placeLogs = 0;
+        m_placeHudPath.clear();        // v0.21.67
         ReleaseBoundaryHold("new world");
         m_localStreamingBaselined = false;
         m_localStreamLogsThisWorld = 0;
@@ -1737,6 +1739,12 @@ void WorldSync::PlaceableTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     if (!eb.InMission() || !eb.WorldSettled() || now - m_placeTickMs < 250.0) return;
+    if (!m_placeHudPath.empty() && now >= m_placeHudAtMs) {   // v0.21.67 (V2165-1): the second look, 1.5 s on
+        const std::string path = m_placeHudPath;
+        m_placeHudPath.clear();
+        UObject* pl = eb.FindObjectByPath(path, "SFXPlaceableBase");
+        if (pl && !eb.IsPendingKill(pl)) CombatSync::Get().DropHudTargetOf(pl, "1.5 s after the placeable was destroyed on another's word");
+    }
     const bool host = net.IsHost();
     if (host ? net.ConnectedClientCount() == 0 : !(net.IsClient() && net.IsHandshaken())) return;
     // a client's own kill counts only on the host's map (our world is the host's)
@@ -1772,6 +1780,11 @@ bool WorldSync::DestroyPlaceableHere(UObject* pl, bool authority) {
     EngineBridge& eb = EngineBridge::Get();
     // as a simulated proxy (Role 1) PlaceableDestroyed plays its effects and fires its Kismet event but skips the egg's area
     // damage and swarmer (ROLE_Authority only); SetDestroyed (not simulated, skipped as a proxy) runs after, with our Role back
+    // v0.21.65 (R2518-1, me3-qa 002518: the host's 'Webbing / Armor' target bar stayed up after the client burnt the web): the game's
+    // own kill comes from TakeDamage at health 0 (BioD_KroGru_500Grunt.txt #650); PlaceableDestroyed alone leaves the health full, and
+    // the HUD hides a target's bar only at ~0 health (SFXGame.txt #45040 UpdateTargetStatusVisibility). ResetPlaceable refills it.
+    const bool zeroed = eb.SetHealth(reinterpret_cast<APawn*>(pl), 0.0f);
+    if (!zeroed && m_placeLogs < 60) Log("WorldSync: placeable " + eb.NameWithNumber(pl) + ": its health could not be set to 0 (no damage module)");
     const uint8_t oldRole = Field<uint8_t>(pl, Actor_Role);
     if (!authority) Field<uint8_t>(pl, Actor_Role) = kRoleSimulatedProxy;
     bool ok = eb.Call(pl, "PlaceableDestroyed", "SFXPlaceableBase", nullptr);
@@ -1797,6 +1810,12 @@ void WorldSync::HandlePlaceable(const FractureHitPacket& p, uint8_t fromSlot) {
     }
     // host: the game's own way (the egg's blast damage and swarmer happen here, the truth); PlaceableTick sends it to everyone
     const bool ok = DestroyPlaceableHere(pl, fromSlot != 0);
+    // v0.21.67 (V2165-1, 002538: the host's bar stayed up, full, after the client burnt the web; health 0 alone didn't hide
+    // it): a target the game picked before the kill may stay selected (the bar hides only with no target, or no name and ~0
+    // health, SFXGame.txt #45040). Drop it now and look again 1.5 s on; the log says which target the HUD held.
+    CombatSync::Get().DropHudTargetOf(pl, "placeable destroyed on another's word");
+    m_placeHudPath = path;
+    m_placeHudAtMs = EngineBridge::NowMs() + 1500.0;
     if (m_placeLogs++ < 60)
         Log("WorldSync: destroyed " + std::string(eb.Name(eb.ClassOf(pl))) + " " + eb.NameWithNumber(pl) + " as " + who + " was" +
             (fromSlot ? " (with authority: its own damage and spawns)" : " (as a proxy: effects only)") + ": " + (ok ? "OK" : "FAILED"));

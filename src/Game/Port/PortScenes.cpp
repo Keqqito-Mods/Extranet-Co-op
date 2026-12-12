@@ -58,6 +58,8 @@ constexpr double kHubStartDelayMs = 200.0;  // v0.19.9 (D1): a hub talk's trigge
 constexpr float kHubNearUnits = 1500.0f;    // v0.20.5 (item 1): players this close to the host's Shepard watch its hub talks
 constexpr double kHubPosMaxAgeMs = 3000.0;  // v0.20.5: a player's position counts while its last transform is this fresh
 constexpr double kHubLendGraceMs = 1000.0;  // v0.20.5: a client waits this long for a lend before playing a hub talk
+constexpr double kMissionLendWaitMs = 1500.0;   // ME1 v0.21.205 (E2442-1): after kOpStartDelayMs, how much longer a mission's talk waits for our lend
+constexpr double kLendSettleMs = 60.0;          // and how long after the hand-back it starts
 constexpr uint8_t kKindMatinee = static_cast<uint8_t>(KismetOpKind::Matinee);
 constexpr uint8_t kKindConv = static_cast<uint8_t>(KismetOpKind::Conversation);
 constexpr uint8_t kKindOp = static_cast<uint8_t>(KismetOpKind::Op);
@@ -480,6 +482,22 @@ void PortScenes::ClientApplyOpStarts(double now) {
         if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) continue;   // ours ran it
         if (now - ps.arrivedMs < (hub ? kHubStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
 #if ME_GAME == 1
+        // v0.21.205 (E2442-1, 002442/002464: a wall instead of the talk in 3 of 6): the host lends our squadmate 1.5 s into its talk, as
+        // long as we wait to start ours, so either came first; started while we still played the squadmate, the talk's camera stayed wrong.
+        // A talk of a mission waits for the lend (no longer than kMissionLendWaitMs: lending can be off)
+        if (!hub && ps.kind == kKindConv) {
+            if (PortSquad::Get().PossessedPawn()) m_possessedSeenMs = now;
+            const bool held = now - m_possessedSeenMs < kLendSettleMs;
+            if (held && now - ps.arrivedMs < kOpStartDelayMs + kMissionLendWaitMs) {
+                if (!ps.lendWaitLogged) {
+                    ps.lendWaitLogged = true;
+                    Log("PortScenes: the host's conversation op " + ps.path + " waits for our squadmate to be lent");
+                }
+                keep.push_back(ps);
+                continue;
+            }
+            if (held) Log("PortScenes: the host's conversation op " + ps.path + ": no lend came; started while we play our squadmate");
+        }
         // v0.20.104: a host cutscene waits while our own movie plays and 2 s after (60 s cap); dropped above if our chain runs it
         if (ps.kind != kKindConv && now - ps.arrivedMs < 60000.0 && m_oursSceneMs > 0 && now - m_oursSceneMs < 2000.0) {
             if (!ps.waitLogged) {

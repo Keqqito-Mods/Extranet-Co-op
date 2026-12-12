@@ -2847,7 +2847,8 @@ void SquadManager::BroadcastVitals() {
         }
     }
     // v0.6.0: the squad's medi-gel and the downed host's bleed-out time.
-    m_hostMedigel = eb.GetMedigel(eb.PlayerPawn());
+    // v0.21.61 (me3-qa 002401): a dead Shepard's inventory reads 0 medi-gel; the squad's count stays the last one until the reload.
+    if (m_hostDowned || m_hostMedigel < 0 || !eb.IsDownOrDead(eb.PlayerPawn())) m_hostMedigel = eb.GetMedigel(eb.PlayerPawn());
     p.hostMedigel = static_cast<int16_t>(std::max(-1, std::min(m_hostMedigel, 32767)));
     const float bleed = BleedOutSeconds();
     p.bleedOutTenths = bleed < 0.0f ? 0 : static_cast<uint16_t>(std::min(65535.0f, std::max(1.0f, bleed * 10.0f)));
@@ -2865,9 +2866,15 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
         const PlayerVitalsEntry& e = p.entries[i];
         if (e.playerIndex < kMaxPlayers) { m_allVitals[e.playerIndex] = e; m_haveVitals[e.playerIndex] = true; }
         if (e.playerIndex == 0) {
-            if (e.downed && !m_hostVitals.downed) GameState::Get().SetStatus("Shepard is down! Use Unity (medi-gel) from your power wheel.");
-            else if (!e.downed && m_hostVitals.downed) GameState::Get().SetStatus("Shepard is back up.");
+            const bool wasDown = m_hostVitals.downed != 0, wasDead = HostShepardDead();
             m_hostVitals = e;
+            if (HostShepardDead()) {                 // v0.21.61: no revive any more; the host is on its mission failure screen
+                if (!wasDead) {
+                    GameState::Get().SetStatus("Shepard has died. Waiting for the host to load a save...");
+                    Log("SquadManager: the host's Shepard died; no revive until the host loads a save");
+                }
+            } else if (e.downed && !wasDown) GameState::Get().SetStatus("Shepard is down! Use Unity (medi-gel) from your power wheel.");
+            else if (!e.downed && wasDown && !wasDead) GameState::Get().SetStatus("Shepard is back up.");
         }
         if (e.playerIndex != me) continue;
         const bool wasDowned = m_myVitals.downed != 0;

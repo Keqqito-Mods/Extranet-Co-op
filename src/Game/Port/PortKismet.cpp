@@ -116,6 +116,7 @@ void PortKismet::OnSessionEnded() {
         if (restored) Log("PortKismet: " + std::to_string(restored) + " slowed touch event(s) back to their own retrigger delay");
     }
     m_pending.clear();
+    m_hostAsks.clear();
     m_hubPrompt = HubPromptState{};
     m_hubWaiting = false;
     m_hubWaitLine.clear();
@@ -126,6 +127,7 @@ void PortKismet::ResetWorld() {
     m_byPtr.clear();
     m_byHash.clear();
     m_pending.clear();
+    m_hostAsks.clear();
     m_cursor = 0;
     m_fullPass = false;
     m_logged = m_problemLogs = m_dupLogs = 0;
@@ -239,6 +241,18 @@ void PortKismet::ScanSlice() {
             e.localOnly = true;
             Log("PortKismet: " + e.path + " (re_henchSpawnComplete) fires on every screen after its own squad spawns: never sent");
         }
+        // v0.21.89 (me2-qa 002299, 002416, 002481: the client's opening ran 49 s early behind our cover, then again with the host's, its
+        // screen black twice). ME2 dump BioP_BlbGtl.txt, Sequence_1 (the squad setup every mission map carries): re_SpawnHenchmenFinished
+        // -> FinishSequence -> SeqCond_CompareBool_0: the first one shows Powers and Squad Weapons and clears the bool, a second one ends the
+        // setup (the mission's opening starts). BioP_Global fires it on every screen once its own squad has spawned; in those three runs the
+        // host's came first and ours was the second. The client waits for its own (ClientApplyPending). Only the setup's own copy: OmgGrA,
+        // SunTlA and ShpCr2 (Breathers) use the same event for their story.
+        const size_t dot = e.path.rfind('.');
+        const size_t up = dot == std::string::npos || dot == 0 ? std::string::npos : e.path.rfind('.', dot - 1);
+        if (up != std::string::npos && e.path.rfind("BioP_", 0) == 0 && eb.IsA(o, "SeqEvent_RemoteEvent") &&
+            (e.path.compare(up + 1, 9, "Sequence_") == 0 || e.path.compare(up + 1, 13, "REF_Henchmen_") == 0) &&
+            eb.FNameToString(Field<FNameRaw>(o, SeqEvtRemote_EventName)).rfind("re_SpawnHenchmenFinished", 0) == 0)
+            e.squadSpawned = true;
 #endif
         e.hash = Fnv1a32(e.path.c_str());
         Snapshot(e);
@@ -403,6 +417,7 @@ void PortKismet::Tick() {
         OwnUseTick(now);
     } else {
         HostPoll(now);
+        HostRetryAsks(now);
         OwnUseTick(now);
     }
 #if ME_GAME == 1
@@ -641,6 +656,20 @@ void PortKismet::ClientApplyPending(double now) {
             keep.push_back(pd);
             continue;
         }
+#if ME_GAME == 2
+        // v0.21.89: our own squad's spawn fires this one; the host's only when ours hasn't come after 30 s
+        if (e->squadSpawned) {
+            const bool ours = Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= pd.pkt.triggerCount;
+            if (!ours && now - pd.firstMs < 30000.0) {
+                if (!pd.waited) Log("PortKismet: host event " + path + " (re_SpawnHenchmenFinished): our own squad hasn't spawned yet; waiting for our own event (30 s at most)");
+                pd.waited = true;
+                keep.push_back(pd);
+                continue;
+            }
+            if (pd.waited && ours) Log("PortKismet: our own re_SpawnHenchmenFinished came " + std::to_string(static_cast<int>(now - pd.firstMs)) + " ms after the host's");
+            COOP_EXPECT_MSG(ours, "V289.squadspawn", "our own re_SpawnHenchmenFinished didn't come within 30 s of the host's; the host's is used: " + path);
+        }
+#endif
         if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= pd.pkt.triggerCount) {   // our Kismet fired it already
             // v0.20.80 (ME1 QA's 000942: an op-net flag on a host touch the client never logged): say so, capped per world
             if (m_logged < kMaxLogged) {
@@ -887,14 +916,57 @@ void PortKismet::AskHostOwnFire(Entry& e, uint32_t mask) {
     }
 }
 
+// ME2 v0.21.72 (me2-qa 002308, D2: Player 2 shot an Omega barrel in 202Warzone while the host had that level loaded but hidden):
+// SeqAct_AttachToEvent makes a level's attached copies only once the level is shown, so the host had no such event yet and dropped
+// the client's fire; its barrel stayed whole for good. A client's damage event waits until the level is visible here, then 3 s more
+// (every copy made and scanned), as the host's events wait on a client (ClientApplyPending). Damage only: the other fires are
+// checked against where the player stands now.
+static constexpr double kAskSettleMs = 3000.0;
+static constexpr size_t kMaxHostAsks = 64;
+static bool StreamingLevelHidden(const std::string& objectPath) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    const std::string pkg = objectPath.substr(0, objectPath.find('.'));
+    if (!wi || pkg.empty()) return false;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i) {
+        UObject* ls = levels.Data[i];
+        if (!ls || _stricmp(eb.FNameToString(Field<FNameRaw>(ls, LevelStreaming_PackageName)).c_str(), pkg.c_str()) != 0) continue;
+        return !Field<UObject*>(ls, LevelStreaming_LoadedLevel) || !(Field<uint32_t>(ls, LevelStreaming_Flags) & LevelStreaming_bIsVisible);
+    }
+    return false;   // not a streaming level of this world
+}
+
+void PortKismet::HostRetryAsks(double now) {
+    if (m_hostAsks.empty() || now < m_hostAskNextMs) return;
+    m_hostAskNextMs = now + kRetryMs;
+    std::vector<PendingAsk> due, keep;
+    for (PendingAsk& a : m_hostAsks) {
+        if (StreamingLevelHidden(a.pkt.path)) { a.visibleMs = 0; keep.push_back(a); continue; }
+        if (a.visibleMs <= 0) a.visibleMs = now;
+        (now - a.visibleMs >= kAskSettleMs ? due : keep).push_back(a);
+    }
+    m_hostAsks.swap(keep);
+    for (const PendingAsk& a : due) {
+        Log("PortKismet: Player " + std::to_string(a.slot + 1) + "'s own fire of " + std::string(a.pkt.path) + ": its level is shown here now");
+        HostOwnFire(a.slot, a.pkt);
+    }
+}
+
 void PortKismet::HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     const std::string who = "Player " + std::to_string(slot + 1);
     const std::string path = p.path;
     Entry* e = FindOrDup(p.pathHash, path, std::string(p.originator));   // v0.21.27 (D2: the geth hubs' TakeDamage copies)
+    const bool hiddenHere = !e && StreamingLevelHidden(path);   // v0.21.72
+    if (hiddenHere && path.find("TakeDamage") != std::string::npos && m_hostAsks.size() < kMaxHostAsks) {
+        m_hostAsks.push_back({ slot, p, 0.0 });
+        Log("PortKismet: " + who + "'s own fire of " + path + ": its level isn't shown here yet; it waits until it is");
+        return;
+    }
     if (!e || !e->ownAsk) {
         Log("PortKismet: " + who + "'s own fire of " + path + ": " + (e ? "not an event a client's action fires here" : "no such event here"));
-        COOP_EXPECT_MSG(e || path.find("_AttachDup_") == std::string::npos, "D2.attachdup", who + "'s own fire of " + path + " (originator " + std::string(p.originator) + ")");   // v0.21.45
+        COOP_EXPECT_MSG(e || hiddenHere || path.find("_AttachDup_") == std::string::npos, "D2.attachdup", who + "'s own fire of " + path + " (originator " + std::string(p.originator) + ")");   // v0.21.45
         return;
     }
     if (IsElevatorUse(*e)) { Log("PortKismet: " + who + "'s own fire of " + path + ": an elevator, ours to run (refused)"); return; }   // v0.20.89

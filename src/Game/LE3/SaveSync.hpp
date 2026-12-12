@@ -74,6 +74,7 @@ public:
     std::wstring LastAnnouncedPath() const { return m_lastAnnouncedPath; }
     double LastAnnouncedMs() const { return m_lastAnnounceMs; }
 
+    void ProbeManualSave(int32_t index); // v0.21.64: a new Save_<index> in the current career, never over a file
     static std::wstring SaveRoot();      // ...\Documents\BioWare\Mass Effect Legendary Edition\Save\ME3
     // v0.6.0 (item 14): the folder a downloaded host save lives in here: "Coop_<career>" when the
     // setting "Keep co-op saves apart" is on, else the host's own career folder name.
@@ -89,6 +90,8 @@ private:
     bool AnnounceHostSave(bool allowFallback);
     bool AnnounceSave(const HostSaveInfo& info, uint8_t kind);   // kind: SaveChangeKind
     HostSaveInfo EngineSaveInfo();       // SFXEngine.CurrentSaveGame's file, else the newest on disk
+    HostSaveInfo ResumedSaveInfo();      // v0.21.63 (R2431-1): the save the game resumes: the one it last loaded or wrote
+    bool SaveFromDescriptor(const std::string& career, uint8_t type, int32_t index, HostSaveInfo& info, std::string& why);
     HostSaveInfo NewestSaveOnDisk();     // newest .pcsav across careers (fromEngine = false)
     bool LocalCopyMatches(const std::string& career, const std::string& file, uint32_t size, uint32_t crc);
     void FetchAndLoad(const std::string& career, const std::string& file, const std::string& why);

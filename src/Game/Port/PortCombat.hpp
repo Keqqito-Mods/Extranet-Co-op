@@ -37,6 +37,7 @@ public:
     struct Stats { int tracked = 0, unmatched = 0, orphaned = 0; uint32_t reportsSent = 0, reportsApplied = 0; };
     Stats GetStats() const { return m_stats; }
     void ProbeList();                          // "enemies": what the host sends / what we matched
+    std::string NetHealthLine(APawn* pawn);    // ME1 v0.21.192: the pawn's id, the host's last health/shields for it, what we applied
     bool IsAuthorityPawn(APawn* pawn);         // a host-authoritative pawn (enemies, NPCs, unclaimed squadmates)
     APawn* PawnByNetId(uint32_t id) const;     // our pawn with that id (as last indexed), nullptr if none
     // ME1 v0.21.147 (automation item 1, PortStateNet): our pawns and their ids as last indexed (a client's matched copies carry the host's)
@@ -140,6 +141,8 @@ private:
     bool KeepVisible(APawn* pawn, uint32_t id, double missingMs, std::string& why);
     void KeepFightLevelsShown(double now);                         // host: rooms the players' squadmates fight in
     void LogLeftSnapshot(const std::unordered_map<uint32_t, APawn*>& index);
+    void FillEntry(uint32_t id, APawn* pawn, EnemySnapshotEntry& e) const;
+    void NoteDeaths(const std::unordered_map<uint32_t, APawn*>& index, double now);   // v0.21.198
     std::vector<UObject*> m_allPawns;                              // host: every BioPawn object of this world (GObjects)
     double m_allPawnsMs = 0, m_lastFightLevelMs = 0;
     struct LevelShows { int total = 0, inWindow = 0; double windowMs = 0; bool gaveUp = false; };
@@ -155,6 +158,8 @@ private:
     void KeepFightRooms(double now);
     std::unordered_map<APawn*, uint32_t> m_lastSent;                 // host: the pawns of the last snapshot
     std::unordered_set<APawn*> m_leftLogged;
+    struct RecentDeath { EnemySnapshotEntry entry{}; double untilMs = 0; };
+    std::unordered_map<uint32_t, RecentDeath> m_recentDeaths;        // host, v0.21.198: dead pawns that left the pawn list
     std::unordered_map<std::string, int> m_factoryByPoint;         // "factory|class" keyed by spawn point (first 3 logged)
     struct FactoryPending { int n = 0; double untilMs = 0; };
     std::unordered_map<UObject*, FactoryPending> m_factoryPending; // factory -> spawns not keyed yet (by spawn point)

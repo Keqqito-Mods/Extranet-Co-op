@@ -99,6 +99,7 @@ private:
     bool AnnounceSave(const HostSaveInfo& info, uint8_t kind);   // kind: SaveChangeKind
     HostSaveInfo EngineSaveInfo();       // SFXEngine.CurrentSaveGame's file, else the newest on disk
     HostSaveInfo NewestSaveOnDisk();     // newest .pcsav across careers (fromEngine = false)
+    HostSaveInfo ReloadedSave();         // v0.21.82 (ME2): the save the game went back to (PortGame::ReloadedSave), else the newest on disk
     bool LocalCopyMatches(const std::string& career, const std::string& file, uint32_t size, uint32_t crc);
     void FetchAndLoad(const std::string& career, const std::string& file, const std::string& why);
     void LoadNow(const std::string& career, const std::string& file, const std::string& why, int tries = 0);

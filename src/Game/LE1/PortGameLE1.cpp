@@ -19,6 +19,7 @@
 #include "PortSquad.hpp"
 #include "Stage1Probe.hpp"
 #include "StoreLE1.hpp"
+#include "MedigelLE1.hpp"
 #include "MakoGunnerLE1.hpp"
 #include "FallGuardLE1.hpp"
 #include "GalaxyLE1.hpp"
@@ -889,6 +890,14 @@ void NoteOrderTargetLE1(APawn* caster, AActor* target) {
     if (s_orderTargets.size() >= 8) s_orderTargets.erase(s_orderTargets.begin());
     s_orderTargets.push_back({ caster, target, EngineBridge::NowMs() });
 }
+// v0.21.190 (E2269-3, me1-qa 002115/002263: our own cast's look flew at the camera's spot 3908/5908 units out, not at the ordered
+// enemy): on our possessed squadmate's cast with an order target and no target in its BioActivePower, the power is pointed at the
+// target (BioActivePower.SetTargetActor/SetTargetLocation, natives) at its StartPhase. Probe `castaim on|off`.
+static bool s_ownCastAim = true;
+void SetOwnCastAimLE1(bool on) {
+    s_ownCastAim = on;
+    Log(std::string("PortGame (ME1): castaim ") + (on ? "on: our own cast with an order target is pointed at it" : "off: our own cast keeps the game's aim"));
+}
 static AActor* RecentOrderTarget(APawn* caster, double* agoMs) {
     EngineBridge& eb = EngineBridge::Get();
     for (const OrderTarget& o : s_orderTargets) {
@@ -1004,10 +1013,12 @@ static bool ReadCastEventLE1(UObject* script, void* parms, APawn*& caster, FName
     }
     if (!target && !selfBuff && (who == eb.PlayerPawn() || Identify(who))) {
         UClass* apClass = eb.FindClass("BioActivePower");
+        UObject* apObj = nullptr;   // v0.21.190
         TArray<UObject*>* objs = eb.GObjects();
         for (int32_t i = 0; apClass && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
             if (!o || !eb.IsA(o, apClass) || Field<UObject*>(o, ActivePower_PowerScript) != script) continue;
+            apObj = o;
             AActor* t = Field<AActor*>(o, ActivePower_TargetToAimAt);
             if (t && t != who && eb.IsLiveObject(t) && !eb.IsPendingKill(t)) { target = t; aim = eb.Location(t); from = "the cast"; }
             else {
@@ -1026,6 +1037,21 @@ static bool ReadCastEventLE1(UObject* script, void* parms, APawn*& caster, FName
             target = t;
             aim = eb.Location(t);
             from += (from == "none" ? std::string() : "; ") + "the order's target (" + std::to_string(static_cast<int>(ago)) + " ms ago)";
+            // v0.21.190 (E2269-3): our possessed squadmate's own cast (a client; the host's player pawn is Shepard) is pointed at it
+            if (s_ownCastAim && apObj && eb.IsLiveObject(apObj) && who == eb.PlayerPawn() && Identify(who) &&
+                !Field<AActor*>(apObj, ActivePower_TargetToAimAt)) {
+                struct { AActor* oTarget; } st{ t };
+                struct { FVector vLocation; } sl{ eb.Location(t) };
+                const bool c1 = eb.Call(apObj, "SetTargetActor", "BioActivePower", &st);
+                const bool c2 = eb.Call(apObj, "SetTargetLocation", "BioActivePower", &sl);
+                AActor* now = Field<AActor*>(apObj, ActivePower_TargetToAimAt);
+                const FVector l = Field<FVector>(apObj, ActivePower_LocationToAimAt), c = eb.Location(who);
+                char b[200];
+                snprintf(b, sizeof(b), "; pointed at it (SetTargetActor %s, SetTargetLocation %s: target %s, spot %.0f units from the caster)",
+                         c1 ? "ok" : "FAILED", c2 ? "ok" : "FAILED", now == t ? "set" : (now ? "another" : "none"),
+                         std::sqrt((l.X - c.X) * (l.X - c.X) + (l.Y - c.Y) * (l.Y - c.Y) + (l.Z - c.Z) * (l.Z - c.Z)));
+                from += b;
+            }
         }
         // v0.20.16 (000530 E34-2: Shepard's EMP at BioPawn_20 came as a spot; the client's copy, given no target, never cast):
         // the pawn nearest the spot is sent as the target (v0.20.20: within 1000 units, was 400; a spot with X or Y set)
@@ -2117,7 +2143,65 @@ void OrphanConversationModeTick() {
             (ok ? std::string("DisableMode called, game mode now ") + ModeName(eb.CurrentGameMode()) : std::string("DisableMode NOT called (no game mode manager)")));
 }
 
-void ProbeTick() { OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+// v0.21.203 (R2432-1/E2440-1, me1-qa 002440): the save the failure screen's Resume went back to. BioSFHandler_GameOver.HandleEvent case 3
+// (ME1 dump SFXGame.txt #20704) calls CurrentGame.LoadMostRecentSaveRecord, and that native (exe 0xb6e250 -> 0xadb560) loads the record whose
+// file name is the profile's m_sLastSaveGame (the career's first record only when none has that name). The game writes the field in two
+// places, after a load (0xcc81c0) and after a finished save (0xae2d13), so once the new world has settled it names the save it came from.
+static bool ReloadedSaveLE1(std::string& career, std::string& file) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsA(wi, "BioWorldInfo")) return false;
+    Parms::GetBioGamerProfile p{};
+    if (!eb.Call(wi, "GetBioGamerProfile", "BioWorldInfo", &p)) { Log("PortGame (ME1): reloaded save: no GetBioGamerProfile"); return false; }
+    UObject* profile = static_cast<UObject*>(p.ReturnValue);
+    if (!profile || !eb.IsLiveObject(profile) || !eb.IsA(profile, "BioGamerProfile")) { Log("PortGame (ME1): reloaded save: no gamer profile"); return false; }
+    const std::string last = EngineBridge::FStringToUtf8(Field<FStringRaw>(profile, BioGamerProfile_LastSaveGame));
+    UObject* game = Field<UObject*>(wi, BioWorldInfo_CurrentGame);
+    const std::string id = game && eb.IsLiveObject(game) ? EngineBridge::FStringToUtf8(Field<FStringRaw>(game, BioSaveGame_CharacterID)) : std::string();
+    Log("PortGame (ME1): the save the game went back to: the profile's last save '" + last + "', career '" + id +
+        "'; the engine's current save '" + eb.CurrentSaveFilename() + "'");
+    // "John03_QuickSave", with or without a folder and an extension.
+    const size_t cut = last.find_last_of("\\/");
+    std::string name = cut == std::string::npos ? last : last.substr(cut + 1);
+    const size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos) name.resize(dot);
+    if (id.empty() || name.size() <= id.size() + 1 || name[id.size()] != '_' || _strnicmp(name.c_str(), id.c_str(), id.size()) != 0) return false;
+    career = id;
+    file = name + ".pcsav";
+    return true;
+}
+static const bool s_reloadedSaveRegistered = (RegisterReloadedSave(&ReloadedSaveLE1, true), true);
+
+// v0.21.204 (MedigelLE1: one medi-gel pool): UseFirstAid casts the pawn to SFXPawn_Player, so the first-aid key does nothing for a squadmate.
+// The keys bound to PC_FirstAid are polled as the swap key's are; a press in Default mode asks the host.
+static void PossessedFirstAidTick() {
+    static std::vector<uint32_t> s_keys;
+    static std::string s_names;
+    static double s_readMs = -1e12;
+    static bool s_wasDown = false;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (now - s_readMs > 5000.0) {
+        std::vector<uint32_t> keys;
+        std::string names;
+        if (ReadAliasKeys("PC_FirstAid", keys, names)) {
+            s_readMs = now;
+            if (!keys.empty() && names != s_names) Log("PortGameLE1: the game's first-aid key (PC_FirstAid) is " + names + "; a co-op player's press asks the host for a medi-gel");
+            if (!keys.empty()) { s_keys = keys; s_names = names; }
+        }
+    }
+    bool down = false;
+    for (uint32_t k : s_keys) if (Gamepad::KeyDown(k)) down = true;
+    const bool pressed = down && !s_wasDown;
+    s_wasDown = down;
+    if (!pressed) return;
+    APawn* pawn = eb.PlayerPawn();
+    if (!pawn || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) return;   // Shepard: the game's own key
+    if (ModeName(eb.CurrentGameMode()) != "Default") return;
+    MedigelLE1::RequestHeal("first-aid key");
+}
+
+void ProbeTick() { OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

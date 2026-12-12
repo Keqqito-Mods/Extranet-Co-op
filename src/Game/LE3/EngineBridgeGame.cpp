@@ -65,6 +65,10 @@ struct EngineBridge::HookState {
     std::atomic<UFunction*> regenFullFn{ nullptr };           // v0.18.6 (D-b): SFXModule_DamageParty.RegenFullHealth (a timer)
     std::atomic<UFunction*> dotDamageFn{ nullptr };           // v0.18.10 (B6): SFXGameEffect_DamageOverTime.DoDamage (a timer)
     std::atomic<UFunction*> loadFromCbFn{ nullptr };          // v0.18.21 (S4): SFXEngine.LoadSaveFromCallback (the Load menu's delegate)
+    // v0.21.62 (R2412-1): SFXGame.SpawnPlayerForResume, an event only SFXEngine.FastResumeGame's native calls, and the world epoch
+    // it last ran in (0 = none waiting)
+    std::atomic<UFunction*> resumeSpawnFn{ nullptr };
+    std::atomic<uint64_t> resumedInEpoch{ 0 };
     std::atomic<UFunction*> turretSpawnFn{ nullptr };         // v0.18.38 (L2): SFXPowerCustomAction_SentryTurret.DelayedSpawn (a timer)
     // v0.18.47 (000578, W46-1): BioPawn.Tick, and the pawn whose Tick is dropped (SquadManager::FireBlockTick)
     std::atomic<UFunction*> bioPawnTickFn{ nullptr };
@@ -131,6 +135,8 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             const auto* a = static_cast<const Parms::LoadSaveFromCallback*>(parms);   // v0.18.21 (S4): a load starts now
             if (a->Flags & Parms::SaveCommandArgs_bSuccess)
                 SaveSync::Get().OnLoadStarting(EngineBridge::FStringToUtf8(a->Descriptor.Career), a->Descriptor.Type, a->Descriptor.Index);
+        } else if (function == g_hook.resumeSpawnFn.load(std::memory_order_relaxed)) {
+            if (EngineBridge::Get().IsOnGameThread()) g_hook.resumedInEpoch.store(EngineBridge::Get().WorldEpoch());   // v0.21.62
         } else if (function == g_hook.turretSpawnFn.load(std::memory_order_relaxed)) {
             PowerPets::Get().OnTurretDelayedSpawn(object);                // v0.18.38 (L2)
         } else if (function == g_hook.dotDamageFn.load(std::memory_order_relaxed)) {
@@ -169,6 +175,21 @@ void BlockFireInput(UObject* pawn) { g_hook.noFireInputPawn.store(g_hook.bioPawn
 // the FName indices / functions it watches (resolved once).
 void EngineBridge::RefreshGameHooks() {
     g_hook.observedPC.store(m_pc);
+    // v0.21.62 (R2412-1, the failure screen's Resume left the clients behind): BioPlayerController.ResumeGame goes through
+    // SFXEngine.FastResumeGame, which puts the last save back inside the running world: new pawns and levels, but the same
+    // WorldInfo, GRI, clock and map, so RefreshContext saw no new world. It is one for the mod (every pawn pointer is stale, and
+    // SaveSync has to send the clients along). If the epoch has moved since the event, RefreshContext saw the new world itself.
+    if (!g_hook.resumeSpawnFn.load()) g_hook.resumeSpawnFn.store(FindFunction("SpawnPlayerForResume", "SFXGame"));
+    if (const uint64_t in = g_hook.resumedInEpoch.exchange(0); in != 0 && in == m_worldEpoch) {
+        ++m_worldEpoch;
+        m_lastMapQueryMs = 0.0;
+        m_mapName = "None";
+        m_inMission = false;
+        m_worldStartMs = NowMs();
+        m_settlePawn = nullptr;
+        m_settled = false;
+        Log("EngineBridge: new world (the game resumed its last save inside this one; epoch " + std::to_string(m_worldEpoch) + ")");
+    }
     if (g_hook.startFireName.load() == 0xFFFFFFFFu) {
         if (UFunction* f = FindFunction("StartFire", "PlayerController")) g_hook.startFireName.store(Field<FNameRaw>(f, Object_Name).Index);
         if (UFunction* f = FindFunction("StopFire", "PlayerController")) g_hook.stopFireName.store(Field<FNameRaw>(f, Object_Name).Index);

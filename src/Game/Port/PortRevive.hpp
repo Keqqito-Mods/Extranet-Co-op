@@ -34,6 +34,8 @@ public:
     int MedigelForVitals() const;
     uint16_t BleedTenths() const;
     void OnHostVitals(bool downed, int16_t medigel, uint16_t bleedTenths, float health = -1.0f);   // health: the host's number (v0.21.64)
+    // ME1 v0.21.204 (one medi-gel pool): client: the host's medi-gel from its vitals; -1 unknown or older than 3 s
+    int HostMedigelSeen(double nowMs) const { return nowMs - m_hostVitalsMs < 3000.0 ? m_hostMedigel : -1; }
     void RequestRevive(const char* how);      // client (game thread)
     void FillSnapshot(GameSnapshot& s) const;
     void ProbeDown();                          // host / sim host: down our Shepard as a lethal hit would
@@ -49,6 +51,7 @@ private:
     void Die(const char* why);
     void SetFloor(bool on);
     bool AnyHelperUp() const;
+    double LeftMs(double now) const;           // host, down: ms until he dies, -1 = no limit
 
     // host
     bool m_floor = false, m_downed = false;

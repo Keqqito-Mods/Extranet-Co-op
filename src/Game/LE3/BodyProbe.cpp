@@ -403,6 +403,7 @@ static UObject* FindActorArg(const std::string& arg, int* matches) {
     // v0.18.69 (000767): "body<n>" = Player n's walk body here
     if (arg.size() == 5 && arg.rfind("body", 0) == 0 && arg[4] >= '1' && arg[4] <= '4') {
         AActor* b = WalkBodies::Get().BodyActor(static_cast<uint8_t>(arg[4] - '1'));
+        if (b && (!eb.IsLiveObject(b) || eb.IsPendingKill(b))) b = nullptr;   // v0.21.64 (R2452-1)
         if (b && matches) *matches = 1;
         return b;
     }
@@ -1068,9 +1069,9 @@ UObject* OutfitTargetFor(const std::string& tag, int slot) {
     if (!target) for (APawn* p : eb.CollectPawns()) if (tagged(p)) { target = p; break; }
     if (!target && slot >= 0 && slot < kMaxPlayers) {   // a hub body: a squadmate's stunt copy only, never a Shepard copy
         AActor* body = WalkBodies::Get().BodyActor(static_cast<uint8_t>(slot));
-        if (body && eb.IsA(body, "SFXStuntActor")) target = body;
+        if (body && eb.IsLiveObject(body) && eb.IsA(body, "SFXStuntActor")) target = body;   // v0.21.64 (R2452-1): liveness first
     }
-    if (!target) { AActor* body = WalkBodies::Get().OwnSquadBody(); if (tagged(body)) target = body; }
+    if (!target) { AActor* body = WalkBodies::Get().OwnSquadBody(); if (body && eb.IsLiveObject(body) && tagged(body)) target = body; }
     return target;
 }
 
@@ -2511,6 +2512,10 @@ void BodyProbe::RunCommand(const std::string& line) {
         const bool can = EngineBridge::Get().CanSave(&why);
         if (!can) Log("BodyProbe: QuickSave not called: the game's CanSave says no" + (why.empty() ? std::string() : " (" + why + ")"));
         else Log(std::string("BodyProbe: QuickSave -> ") + (EngineBridge::Get().QuickSave() ? "called (CanSave yes)" : "FAILED"));
+    }
+    else if (cmd == "manualsave") {              // v0.21.64 (me3-qa: Resume with a save made by hand as the newest): manualsave <n>
+        const bool number = !arg.empty() && arg.size() <= 4 && arg.find_first_not_of("0123456789") == std::string::npos;
+        SaveSync::Get().ProbeManualSave(number ? std::atoi(arg.c_str()) : 0);
     }
     else if (cmd == "panelwidth") {             // v0.16.8: "panelwidth <px>" (0 = off): styled boxes as in a window that wide
         const float px = static_cast<float>(std::atof(arg.c_str()));

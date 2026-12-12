@@ -14,7 +14,8 @@
 //     pawn's current target when it is a pawn, else the crosshair's; the local order is swallowed (the host's cast reaches
 //     us through the snapshots, and no local cast hits the host's copies);
 //   * a pick for any other column (our hidden Shepard, the host's squadmates) is swallowed: those pawns are the host's;
-//   * grenades, medi-gel and the other special tokens, and quick-key mappings, run as before.
+//   * medi-gel is asked of the host (v0.21.204, MedigelLE1: one pool, the host's), the HUD's own first-aid command (20) too;
+//   * grenades and the other special tokens, and quick-key mappings, run as before.
 
 #include "CommandMenuLE1.hpp"
 
@@ -27,6 +28,7 @@
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "GameState.hpp"
+#include "MedigelLE1.hpp"
 #include "PortCombat.hpp"
 #include "PortSquad.hpp"
 #include "SdkLayout.hpp"
@@ -79,9 +81,11 @@ int PowerIndex(const std::string& name) {
 
 bool AllowHudEvent(UObject* handler, const void* parms) {
     const auto* p = static_cast<const Parms::HudHandleEvent*>(parms);
-    if (!p || p->nCommand != 3) return true;
+    if (!p || (p->nCommand != 3 && p->nCommand != 20)) return true;
+    if (p->nCommand == 20) return !MedigelLE1::RequestHeal("the HUD's first aid");   // v0.21.204: a client asks the host
     NetManager& net = NetManager::Get();
-    if (!net.IsClient() || !net.IsHandshaken() || !GameState::Get().Settings().powerHotkeys.load()) return true;
+    if (!net.IsClient() || !net.IsHandshaken()) return true;
+    const bool routePowers = GameState::Get().Settings().powerHotkeys.load();   // off: only medi-gel is ours (v0.21.204)
     APawn* me = PortSquad::Get().PossessedPawn();
     if (!me) return true;   // we play our own Shepard: the game's menu as it is
     EngineBridge& eb = EngineBridge::Get();
@@ -101,12 +105,14 @@ bool AllowHudEvent(UObject* handler, const void* parms) {
         return true;
     }
     const int token = list.Data[slot];
+    if (token == -2) return !MedigelLE1::RequestHeal("a medi-gel pick in the command menu");   // v0.21.204: it heals the squad, whoever's column it is
+    if (!routePowers) return true;
     if (pawn != me) {
         LogCapped("a pick for " + eb.NameWithNumber(pawn) + " (column " + std::to_string(column) + "): the host plays that pawn, not ordered here");
         return false;
     }
     if (token < 0) {
-        LogCapped(eb.NameWithNumber(me) + "'s pick of special token " + std::to_string(token) + " (-1 grenade, -2 medi-gel, -3/-4 gear powers): run here as before");
+        LogCapped(eb.NameWithNumber(me) + "'s pick of special token " + std::to_string(token) + " (-1 grenade, -3/-4 gear powers): run here as before");
         return true;
     }
     std::string power;

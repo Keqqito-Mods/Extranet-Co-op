@@ -12,6 +12,7 @@
 #include "PortGame.hpp"
 #include "PortSquad.hpp"
 #include "HammerLE2.hpp"
+#include "LevelKeep.hpp"
 #include "SdkLayout.hpp"
 #include "StateNetLE2.hpp"
 
@@ -288,20 +289,93 @@ void Tick() {
         static APawn* s_emptyPawn = nullptr;
         static double s_emptySinceMs = 0;
         static int s_emptyLogs = 0;
+        static double s_sceneMs = 0;   // v0.21.68: the last tick in a conversation or cinematic mode
+        // v0.21.79 (me2-qa 002381: V263.armed 3 s after the join's claim of Miranda, who held nothing when we took her): a squadmate taken less
+        // than 5 s ago is armed after 1 s, and that is no fault when it works
+        static APawn* s_takenPawn = nullptr;
+        static double s_takenMs = 0;
         APawn* mine = PortSquad::Get().PossessedPawn();
+        if (mine != s_takenPawn) { s_takenPawn = mine; s_takenMs = now; }
         const int mode = eb.CurrentGameMode();
+        if (PortGame::IsCinematicMode(mode) || PortGame::IsConversationMode(mode)) s_sceneMs = now;
+        // v0.21.71 (me2-qa 002299: V263.armed at 15:13:02, 3 s after the launch's arrival matinee let our Garrus go with the game mode
+        // never Cinematic): a matinee holding our pawn (PHYS_Interpolating) is a scene too; its weapon tracks
+        // (SFXInterpTrackSetWeaponInstant) and anim control can leave it empty-handed
+        if (mine && eb.IsLiveObject(mine) && Field<uint8_t>(mine, Actor_Physics) == Physics_Interpolating) s_sceneMs = now;
         const bool watch = mine && mine == eb.PlayerPawn() && !s_dead && !s_arm && eb.IsLiveObject(mine) && !eb.IsPendingKill(mine) &&
                            !eb.IsA(mine, "Vehicle") && !eb.IsDownOrDead(mine) && Field<UObject*>(mine, Pawn_InvManager) &&
+                           Field<uint8_t>(mine, Actor_Physics) != Physics_Interpolating &&   // v0.21.71: not while a matinee holds it
                            !PortGame::IsCinematicMode(mode) && !PortGame::IsConversationMode(mode) && eb.InGame() && eb.InMission();   // hubs carry none
         if (!watch || Field<UObject*>(mine, Pawn_Weapon)) { s_emptyPawn = nullptr; s_emptySinceMs = 0; }
-        else if (mine != s_emptyPawn) { s_emptyPawn = mine; s_emptySinceMs = now; }
-        else if (s_emptySinceMs > 0 && now - s_emptySinceMs >= 3000.0) {
+        else if (mine != s_emptyPawn) {
+            s_emptyPawn = mine; s_emptySinceMs = now;
+            // v0.21.68 (me2-qa 002208/002269: V263.armed 3 s after each host conversation that borrowed our squadmate): ME2's
+            // conversations put their participants' weapons away (BioConversation.m_bRemoveWeapons, native; SFXGame.txt #6654), and the
+            // client's copy of the host's talk ends without the game's own end (it is given back and cleared), so nothing draws it
+            // again. Empty-handed within 5 s of a scene's end is that case: armed at once, not a fault. Otherwise the 3 s net below.
+            if (s_sceneMs > 0 && now - s_sceneMs < 5000.0) {
+                std::string how;
+                const bool armed = ArmNow(mine, how);
+                if (s_emptyLogs < 10) { ++s_emptyLogs; Log("ClientDeathLE2: our " + Nm(mine) + " holds no weapon as a scene ends (the conversation put it away): " + how + (armed ? "" : " (NOT armed; the 3 s net follows)")); }
+            }
+        }
+        else if (s_emptySinceMs > 0 && now - s_emptySinceMs >= (s_emptySinceMs - s_takenMs < 5000.0 ? 1000.0 : 3000.0)) {
+            const bool justTaken = s_emptySinceMs - s_takenMs < 5000.0;
+            const std::string spell = justTaken ? "1 s after we took control" : "3 s in a mission";
             s_emptySinceMs = 0;   // once per empty spell
             std::string how;
             const bool armed = ArmNow(mine, how);
             const bool none = how.find("no weapon among them") != std::string::npos;   // nothing to hold: not this fault
-            COOP_EXPECT_MSG(none, "V263.armed", Nm(mine) + " (ours) held no weapon for 3 s in a mission: " + how);
-            if (s_emptyLogs < 10) { ++s_emptyLogs; Log("ClientDeathLE2: our " + Nm(mine) + " held no weapon for 3 s in a mission: " + how + (armed ? "" : " (NOT armed)")); }
+            COOP_EXPECT_MSG(none || (justTaken && armed), "V263.armed", Nm(mine) + " (ours) held no weapon for " + spell + ": " + how);
+            if (s_emptyLogs < 10) { ++s_emptyLogs; Log("ClientDeathLE2: our " + Nm(mine) + " held no weapon for " + spell + ": " + how + (armed ? "" : " (NOT armed)")); }
+        }
+    }
+    {   // v0.21.75 (me2-qa 002337: our Miranda fell to z -172,000 for 50 s; the floor's level was never shown, its stream trigger being held
+        // back for a scene): our squadmate, falling fast and 1000 units down, out of scenes, is put beside the host and no trigger is
+        // held for 15 s. The floor there may still be loading: it falls again and is put back again, 5 times; then every 10 s.
+        static APawn* s_fallPawn = nullptr;
+        static double s_groundMs = 0, s_nextPutMs = 0;
+        static float s_topZ = 0;
+        static int s_puts = 0, s_putLogs = 0;
+        APawn* mine = PortSquad::Get().PossessedPawn();
+        const int mode = eb.CurrentGameMode();
+        const bool falling = mine && mine == eb.PlayerPawn() && !s_dead && eb.IsLiveObject(mine) && !eb.IsPendingKill(mine) && !eb.IsA(mine, "Vehicle") &&
+                             Field<uint8_t>(mine, Actor_Physics) == Parms::PHYS_Falling && eb.InMission() && eb.WorldSettled() &&
+                             !PortGame::IsCinematicMode(mode) && !PortGame::IsConversationMode(mode);
+        if (!falling) {
+            s_fallPawn = nullptr;
+            if (s_groundMs <= 0) s_groundMs = now;
+            if (now - s_groundMs > 3000.0) { s_puts = 0; s_nextPutMs = 0; }
+        } else {
+            s_groundMs = 0;
+            const float z = eb.Location(mine).Z;
+            if (mine != s_fallPawn || z > s_topZ) { s_fallPawn = mine; s_topZ = z; }
+            TransformSample hs;
+            APawn* host = PortSquad::Get().LocalShepard();
+            if (s_topZ - z > 1000.0f && eb.Velocity(mine).Z < -800.0f && now >= s_nextPutMs && host && host != mine && eb.IsLiveObject(host) &&
+                PortSquad::Get().RemoteSample(0, now, hs) && hs.vel[2] > -500.0f) {   // not while the host falls too
+                LevelKeepLE2::StopHolding("our squadmate falls out of the level");
+                const float fell = s_topZ - z;
+                const double yaw = (hs.yaw & 0xFFFF) * (6.283185307179586 / 65536.0);
+                const double back = (hs.flags & MovementFlags::HostVehicle) ? 450.0 : 150.0;
+                Parms::SetLocation loc{ { hs.pos[0] - static_cast<float>(std::cos(yaw) * back - std::sin(yaw) * 120.0),
+                                          hs.pos[1] - static_cast<float>(std::sin(yaw) * back + std::cos(yaw) * 120.0), hs.pos[2] + 20.0f }, 0 };
+                bool ok = eb.Call(mine, "SetLocation", "Actor", &loc) && loc.ReturnValue;
+                if (!ok) {   // no room there: the host's own spot
+                    loc = Parms::SetLocation{ { hs.pos[0], hs.pos[1], hs.pos[2] + 20.0f }, 0 };
+                    ok = eb.Call(mine, "SetLocation", "Actor", &loc) && loc.ReturnValue;
+                }
+                if (ok) Field<FVector>(mine, Actor_Velocity) = FVector(0, 0, 0);
+                s_fallPawn = nullptr;
+                ++s_puts;
+                s_nextPutMs = now + (!ok ? 1000.0 : s_puts >= 5 ? 10000.0 : 0.0);
+                COOP_EXPECT_MSG(false, "V275.fell", "our " + Nm(mine) + " fell " + std::to_string(static_cast<int>(fell)) + " units out of the level");
+                if (s_putLogs < 20) {
+                    ++s_putLogs;
+                    Log("ClientDeathLE2: our " + Nm(mine) + " fell " + std::to_string(static_cast<int>(fell)) + " units (z " + std::to_string(static_cast<int>(z)) +
+                        "): put beside the host: " + (ok ? "OK" : "REFUSED") + " (" + std::to_string(s_puts) + ")");
+                }
+            }
         }
     }
     {   // v0.21.64 (me2-qa 002165: the probe's shoot read 'controller state PlayerFalling' while our possessed Garrus stood on the floor;
@@ -315,16 +389,28 @@ void Tick() {
             s_nextMs = now + 500.0;
             const bool walking = mine && mine == eb.PlayerPawn() && pc && eb.IsLiveObject(mine) && !eb.IsA(mine, "Vehicle") &&
                                  Field<uint8_t>(mine, Actor_Physics) == Physics_Walking;
-            if (!walking || StateOf(pc) != "PlayerFalling") s_fallSinceMs = 0;
-            else if (s_fallSinceMs == 0) s_fallSinceMs = now;
-            else if (now - s_fallSinceMs >= 2000.0) {
+            // v0.21.70 (me2-qa 002282: 'its state BioPawn' 3 s after a room move): BioPawn.FallingState.BeginState calls
+            // BioPlayerController.PawnFalling, and only LandingState.EndState calls PawnLanded (SFXGame.txt #8200, #8208). A pawn that
+            // leaves FallingState straight for its default state (the room move's teleport) never lands for us. A walking pawn in
+            // neither FallingState nor LandingState under a PlayerFalling controller is that missed landing: walked at once, logged,
+            // not a fault. The 2 s net (V264.pcstate) stays for a pawn still in one of those states.
+            const std::string pcState = walking ? StateOf(pc) : std::string();
+            const std::string pawnState = pcState == "PlayerFalling" ? StateOf(mine) : std::string();
+            const bool missedLanding = pcState == "PlayerFalling" && pawnState != "FallingState" && pawnState != "LandingState";
+            if (pcState != "PlayerFalling") s_fallSinceMs = 0;
+            else if (!missedLanding && s_fallSinceMs == 0) s_fallSinceMs = now;
+            else if (missedLanding || now - s_fallSinceMs >= 2000.0) {
                 s_fallSinceMs = 0;
                 GotoStateParms g{};
                 FNameRaw walk{};
                 const bool ok = eb.FindName("PlayerWalking", walk) && (g.NewState = walk, eb.Call(pc, "GotoState", "Object", &g));
                 const std::string after = StateOf(pc);
-                COOP_EXPECT_MSG(false, "V264.pcstate", "our PlayerController stayed in PlayerFalling 2 s while " + Nm(mine) + " walked; now " + after);
-                if (s_pcLogs < 10) { ++s_pcLogs; Log("ClientDeathLE2: our PlayerController was in PlayerFalling for 2 s while " + Nm(mine) + " walked: GotoState PlayerWalking " + (ok ? "called, now " + after : std::string("FAILED"))); }
+                if (missedLanding) {
+                    if (s_pcLogs < 10) { ++s_pcLogs; Log("ClientDeathLE2: our PlayerController was left in PlayerFalling while " + Nm(mine) + " walks in state " + pawnState + " (it left FallingState without landing for us): GotoState PlayerWalking " + (ok ? "called, now " + after : std::string("FAILED"))); }
+                } else {
+                    COOP_EXPECT_MSG(false, "V264.pcstate", "our PlayerController stayed in PlayerFalling 2 s while " + Nm(mine) + " walked (its state " + pawnState + "); now " + after);
+                    if (s_pcLogs < 10) { ++s_pcLogs; Log("ClientDeathLE2: our PlayerController was in PlayerFalling for 2 s while " + Nm(mine) + " walked (its state " + pawnState + "): GotoState PlayerWalking " + (ok ? "called, now " + after : std::string("FAILED"))); }
+                }
             }
         }
     }

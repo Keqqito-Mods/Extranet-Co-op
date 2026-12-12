@@ -31,6 +31,8 @@
 #include "PortGame.hpp"
 #include "SdkLayout.hpp"
 
+namespace ME3Coop { void StanceTraceTick(); }   // v0.21.195 (StanceTraceLE1.cpp)
+
 namespace ME3Coop {
 namespace PortGame {
 
@@ -581,6 +583,7 @@ struct Tries { std::string want; int n = 0; double lastMs = 0; bool hidden = fal
                uint64_t epoch = 0; double busySinceMs = 0; int busyLogs = 0; int rounds = 0; bool gaveUpLogged = false;   // v0.21.124: rounds
                bool undrawLogged = false; double drawnSeenMs = 0; double lastAskMs = 0;
                double winStartMs = 0; int winTries = 0;
+               int rearms = 0; double rearmMs = 0;   // v0.21.194/197: cancelled draws in a row under 5 s apart (0-2), and the last one
                int redrawLogs = 0; double awaySeenMs = 0; };   // v0.21.170/171: what draws a put-away copy's gun again (CopyHolsterTick)   // v0.21.166: tries in the current minute (K3's check; never reset by a new wanted state)   // v0.21.126: lastAskMs   // v0.21.125: what undid a draw (CopyHolsterTick)
 // v0.21.124 (the 25 Nov session's K3/J3 holster/draw loop: P3's copy on P2's screen drew "slot:0" three times every 5 s for minutes,
 // and the client copies' switches to slot 0 were turned to slot 2/3 every 4 s, P3's log 22:42): slot 0 held no ranged weapon on the
@@ -598,6 +601,7 @@ std::unordered_map<APawn*, Tries> s_tries;
 // the copy's modal active, and SetActionState(0) doesn't override it): such an active is cancelled first (BioPawnBehavior.CancelActive,
 // SFXGame.txt #5325, as the game's TryHolster #26514 does for a grenade); logged with its target slot
 bool s_drawnGuard = true;   // v0.21.179: probe `copydraw guard|noguard`
+bool s_squadTickHold = true;   // v0.21.196: probe `copydraw nosquadtick|squadtick`
 bool s_awayGuard = true;    // v0.21.185: probe `copydraw awayguard|noawayguard`
 bool s_copyDrawNoReady = false;   // v0.21.178: probe `copydraw ready|noready`
 bool s_gameHolster = true;    // v0.21.173: probe `holstermode game|ours`; v0.21.175: game by default (me1-qa 002154: no drawn DIVERGE, no redraw loop)
@@ -719,7 +723,7 @@ bool TakeLE1(APawn* pawn, const std::string& weapon) {
         if (t.want == weapon && t.n > 0 && t.lastAskMs > 0 && nowAsk - t.lastAskMs > 3000.0) { t.n = 0; t.rounds = 0; t.gaveUpLogged = false; t.undrawLogged = false; }
         t.lastAskMs = nowAsk;
     }
-    if (t.want != weapon || t.epoch != eb.WorldEpoch()) { t.want = weapon; t.n = 0; t.hidden = false; t.loggedHeld = false; t.heldTries = 0; t.heldMs = 0; t.epoch = eb.WorldEpoch(); t.busySinceMs = 0; t.busyLogs = 0; t.rounds = 0; t.gaveUpLogged = false; t.undrawLogged = false; t.drawnSeenMs = 0; t.redrawLogs = 0; t.awaySeenMs = 0; }
+    if (t.want != weapon || t.epoch != eb.WorldEpoch()) { t.want = weapon; t.n = 0; t.hidden = false; t.loggedHeld = false; t.heldTries = 0; t.heldMs = 0; t.epoch = eb.WorldEpoch(); t.busySinceMs = 0; t.busyLogs = 0; t.rounds = 0; t.gaveUpLogged = false; t.undrawLogged = false; t.drawnSeenMs = 0; t.redrawLogs = 0; t.awaySeenMs = 0; t.rearms = 0; t.rearmMs = 0; }
     if (drawn == !away) return true;
     // v0.21.90 (me1-qa 001683: the try hid the copy's gun, but its action state went back to combat 0.6 s later, so every 5 s
     // budget would play the holster again: B3's repeated holster): once a try has hidden the gun for this wanted state, the copy
@@ -864,8 +868,46 @@ bool TakeLE1(APawn* pawn, const std::string& weapon) {
 // whose gun we hid and whose action state is still combat gets SetActionState(0) (the game's TryHolster, #26514) and ExploreMode
 // again: 2 s after the last try at the soonest, then every 3 s, 3 times per holster, never while it switches weapons, is in an
 // animated transition or in a matinee.
+// v0.21.196 (me1-qa 002325/002334/002339; `stancetrace` named the caller): what starts the selects the guards below cancel.
+// BioSquadPlayer.Tick (SFXStrategicAI.txt #1325) counts m_fSquadTickTimer to 2.0 s and then goes through the squad's AI controllers,
+// leaving out every BioAI_Henchman (that class does the same for itself): PushFollowSquadLeader, ReadyMode / ExploreMode until the member's
+// action state equals Shepard's, DoBestAction. So it only reaches members whose AI we swapped for BioAI_Inactive: the copy of a squadmate a
+// player plays followed Shepard's stance, not its player's (002339's still: Kaidan aiming with empty hands). While the squad holds such a
+// copy the timer is kept at 0; the rest of the squad's tick runs. A copy nobody plays, with no AI of its own (a client's), keeps the check:
+// it is what draws and holsters that one with Shepard (no three-player squad has both kinds).
+void HoldSquadTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    static uint64_t s_loggedEpoch = 0;
+    static int s_logs = 0;
+    if (!s_squadTickHold) return;
+    PortSquad& sq = PortSquad::Get();
+    auto inactive = [&](APawn* p) {
+        AController* c = eb.ControllerOf(p);
+        return c && eb.IsLiveObject(c) && eb.IsA(c, "BioAI_Inactive");
+    };
+    std::vector<APawn*> played;
+    for (uint8_t slot = 1; slot < kMaxPlayers; ++slot) {
+        if (!sq.ClaimOf(slot)) continue;
+        APawn* p = sq.PawnForSlot(slot);
+        if (p && p != eb.PlayerPawn() && sq.IsPuppet(p) && eb.IsLiveObject(p) && !eb.IsPendingKill(p) && eb.IsA(p, "BioPawn") && inactive(p)) played.push_back(p);
+    }
+    if (played.empty()) return;
+    UObject* beh = Behavior(played[0]);
+    UObject* squad = beh ? Field<UObject*>(beh, EpicBehavior_Squad) : nullptr;
+    if (!squad || !eb.IsLiveObject(squad) || !eb.IsA(squad, "BioSquadPlayer")) return;
+    for (APawn* m : PortGame::SquadMembers())
+        if (m != eb.PlayerPawn() && std::find(played.begin(), played.end(), m) == played.end() && inactive(m)) return;
+    Field<float>(squad, SquadPlayer_TickTimer) = 0.0f;
+    if (s_loggedEpoch != eb.WorldEpoch() + 1 && s_logs < 20) {
+        s_loggedEpoch = eb.WorldEpoch() + 1;
+        ++s_logs;
+        Log("PortGame (ME1): the squad's 2 s stance check (" + eb.NameWithNumber(squad) + ") is held while a player plays " + eb.NameWithNumber(played[0]));
+    }
+}
+
 void CopyHolsterTickImpl() {
     EngineBridge& eb = EngineBridge::Get();
+    HoldSquadTick();   // v0.21.196
     if (s_tries.empty()) return;
     const double nowMs = EngineBridge::NowMs();
     static int s_logs = 0;
@@ -928,6 +970,19 @@ void CopyHolsterTickImpl() {
                         if (s_awayHides < 30 && ++s_awayHides)
                             Log("PortGame (ME1): " + eb.NameWithNumber(pawn) + "'s away guard put it away again at once: " + (WeaponDrawn(e) ? "still out" : "away") +
                                 ", action state " + std::to_string(Field<uint8_t>(beh, PawnBehavior_ActionState)));
+                    }
+                    // v0.21.194 (002325): the retries below end for good once the copy is seen out of combat, and this draw came 0.13 s
+                    // later: its stance gets them back
+                    // v0.21.197 (me1-qa 002344: each time the host draws, SquadPlayer.OnPlayerSwitchStance -> SquadEnterCombatMode runs
+                    // ReadyMode on the copy once; it then aimed with empty hands for 3 s): the retry comes 0.3 s after the cancel. Every
+                    // cancelled draw gets one (me1-qa: v0.21.194's cap of 3 would have left the copy in combat after a 4th, and with the state
+                    // already combat nothing draws, so nothing would bring it back). Draws under 5 s apart (an enemy near: ReadyMode every
+                    // ~0.5 s) wait 3 s, then 5 s, so the copy doesn't flip all through a fight
+                    if (t.heldTries >= 3) {
+                        t.rearms = nowMs - t.rearmMs < 5000.0 ? std::min(t.rearms + 1, 2) : 0;
+                        t.rearmMs = nowMs;
+                        t.heldTries = 0;
+                        t.heldMs = nowMs - 3000.0 + (t.rearms == 0 ? 300.0 : t.rearms == 1 ? 3000.0 : 5000.0);
                     }
                 }
             }
@@ -1025,6 +1080,10 @@ const bool s_weaponRegistered = (RegisterWeaponSupport(&kWeaponSupportLE1), true
 void SetCopyAwayGuardLE1(bool on) {   // v0.21.185
     s_awayGuard = on;
     Log(std::string("Probe: copydraw ") + (on ? "awayguard: a draw select on a copy whose player's gun is away is cancelled (default)" : "noawayguard: it isn't"));
+}
+void SetCopySquadTickLE1(bool run) {   // v0.21.196
+    s_squadTickHold = !run;
+    Log(std::string("Probe: copydraw ") + (run ? "squadtick: the squad's 2 s stance check runs on played copies (as before v0.21.196)" : "nosquadtick: it is held while a player plays a squadmate (default)"));
 }
 void SetCopyDrawGuardLE1(bool on) {   // v0.21.179
     s_drawnGuard = on;
@@ -1158,7 +1217,7 @@ void ApplyLook(APawn* pawn, const char* what) {
 }
 } // namespace
 
-void CopyHolsterTick() { CopyHolsterTickImpl(); }   // v0.21.99 (PortGameLE1's ProbeTick)
+void CopyHolsterTick() { StanceTraceTick(); CopyHolsterTickImpl(); }   // v0.21.99 (PortGameLE1's ProbeTick)
 
 void ShepLookTick() {
     NetManager& net = NetManager::Get();

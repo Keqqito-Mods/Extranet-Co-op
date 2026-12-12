@@ -229,6 +229,8 @@ private:
     bool m_talkGuardIgnoreMode = false;
     int32_t m_hostTalkResRef = 0;   // v0.18.82: the host's last conversation (resref) and when it was last seen running
     double m_hostTalkSeenMs = 0;
+    double m_talkEndedMs = 0;      // v0.21.65: when LocalTalkGuard ended a talk here (the HUD check 3 s later); 0 = none
+    void TalkEndHudCheck(double now);
     int m_regateLogs = 0;          // v0.18.79
     double m_hubWhyMs = 0;         // v0.18.79: the last 'no request' reason line
     bool HubClientUsePress(double now, UObject* forced = nullptr);

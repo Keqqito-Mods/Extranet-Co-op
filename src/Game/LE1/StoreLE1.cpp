@@ -32,6 +32,7 @@
 #include "SdkLayout.hpp"
 #include "PortSquad.hpp"
 #include "PortKismet.hpp"
+#include "MedigelLE1.hpp"
 #include "PortGame.hpp"
 #include <algorithm>
 
@@ -77,6 +78,10 @@ uint64_t s_quasarEpoch = 0;
 double s_quasarScanMs = 0, s_quasarOffMs = 0;
 bool s_quasarOn = false;
 int32_t s_seenCredits = -1;
+// v0.21.202 (me1-qa 002405, 002351: after a kill a client's credits read 30 too high for about 10 s: the host's new count came first,
+// then our own copy of the kill added its reward): client: the host's last count; a change our own game makes goes back to it at once
+int32_t s_hostCredits = -1;
+int s_hostCreditLogs = 0;
 int32_t s_sentCredits = -1;
 double s_lastCreditsCheckMs = 0, s_lastCreditsSendMs = 0;
 int s_syncLogs = 0;
@@ -286,6 +291,7 @@ void HostRequest(uint8_t slot, const PurchaseRequestPacket& q) {
 void ClientResult(const PurchaseResultPacket& r) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* inv = PartyInventory();
+    if (r.creditsAfter >= 0) s_hostCredits = r.creditsAfter;   // v0.21.202
     if (r.ok == kResultCredits) {
         if (s_pending.active || !inv || r.creditsAfter < 0) return;
         if (Credits(inv) != r.creditsAfter) {
@@ -397,6 +403,13 @@ void QuasarTick(double now) {
     }
     const int32_t have = Credits(inv);
     const bool watching = s_quasarOn || now < s_quasarOffMs;
+    if (!watching && s_seenCredits >= 0 && have != s_seenCredits && s_hostCredits >= 0 && have != s_hostCredits && !s_pending.active) {   // v0.21.202
+        SetCredits(inv, s_hostCredits);
+        RedrawCash();
+        if (s_hostCreditLogs++ < 20) Log("StoreLE1: our own game changed our credits " + std::to_string(s_seenCredits) + " -> " + std::to_string(have) + "; back to the host's " + std::to_string(s_hostCredits));
+        s_seenCredits = Credits(inv);
+        return;
+    }
     if (!watching || s_seenCredits < 0) { s_seenCredits = have; return; }
     if (have == s_seenCredits) return;
     const int32_t delta = have - s_seenCredits;
@@ -418,11 +431,13 @@ void Register() {
     net.RegisterHandler(PacketType::PurchaseRequest, [](uint8_t slot, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsHost() || slot == 0 || slot >= kMaxPlayers) return;
         PurchaseRequestPacket q; memcpy(&q, d, sizeof(q));
+        if (q.itemType == MedigelLE1::kMedigelUse) { MedigelLE1::HostRequest(slot); return; }   // v0.21.204
         HostRequest(slot, q);
     });
     net.RegisterHandler(PacketType::PurchaseResult, [](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient()) return;
         PurchaseResultPacket r; memcpy(&r, d, sizeof(r));
+        if (r.ok != kResultCredits && r.itemType == MedigelLE1::kMedigelUse) { MedigelLE1::ClientResult(r); return; }   // v0.21.204
         ClientResult(r);
     });
     Log("StoreLE1: stores go through the host (buy and sell requests, the host's credits for everyone)");
@@ -434,7 +449,7 @@ void Tick() {
     if (!s_registered) { s_registered = true; Register(); }
     NetManager& net = NetManager::Get();
     const double now = EngineBridge::NowMs();
-    if (!net.IsActive()) { s_pending = Pending{}; s_sentCredits = -1; return; }
+    if (!net.IsActive()) { s_pending = Pending{}; s_sentCredits = -1; s_hostCredits = -1; s_seenCredits = -1; return; }
     if (net.IsClient()) {
         QuasarTick(now);   // v0.21.26
         if (s_pending.active && now - s_pending.sentMs > 8000.0) {

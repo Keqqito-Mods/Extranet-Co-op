@@ -103,6 +103,7 @@ public:
     void HandleVote(uint8_t slot, const DialogueVotePacket& p);
     // v0.21.58 (me3-qa 002221): lifts the game's black screen (Hide with a fade) if it is up; true if it was up
     bool LiftBlackScreen(bool* lifted = nullptr);
+    bool BlackScreenShown() { return BlackScreenUp(); }   // v0.21.66 (R2524-1): the overlay hides under it
 private:
     friend class StateReport;   // v0.21.36: StuckWatch's OrphanFade reads BlackScreenUp
     WorldSync() = default;
@@ -242,6 +243,8 @@ private:
     void ScanPlaceables();
     bool PlaceableDestroyedNow(const UObject* pl) const;
     bool DestroyPlaceableHere(UObject* pl, bool authority);
+    std::string m_placeHudPath;        // v0.21.67 (V2165-1): checked again 1.5 s after a placeable is destroyed on another's word
+    double m_placeHudAtMs = 0;
     PlaceRef* PlaceRefOf(UObject* pl);
     std::unordered_map<uint32_t, UObject*> m_fractureCache;     // client: path hash -> our actor
     bool m_applyingFracture = false;   // v0.18.73 (O3): the host breaks a client's glass (not sent again by HostFractureHit)

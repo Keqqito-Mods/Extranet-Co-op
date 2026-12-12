@@ -68,6 +68,11 @@ private:
     double m_shootStopMs = 0;
     UObject* m_shootWeapon = nullptr;             // v0.21.62: the weapon held at StartFire and its AmmoUsedCount then
     float m_shootUsed0 = 0;                       // v0.21.63: AmmoUsedCount is a float (SDK LE2 ASFXWeapon 0x90C)
+    // v0.21.68 (me2-qa 002269: 'rounds used -12' when a reload fell inside the shoot): AmmoUsedCount sampled every tick; a drop is a
+    // reload, and the rounds after it count from 0
+    float m_shootUsedLast = 0, m_shootUsedSum = 0;
+    int m_shootReloads = 0;
+    void SampleShootAmmo(UObject* w);
     std::string ShootWeaponState(UObject* w);
     UObject* m_shootDirect = nullptr;             // v0.21.63: a weapon started directly (Weapon.StartFire), stopped with StopFire
     void Weapon(const std::string& arg);          // v0.21.62: weapon [class part]: list the inventory or take a weapon

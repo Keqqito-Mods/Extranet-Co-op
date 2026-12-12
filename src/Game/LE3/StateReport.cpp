@@ -104,9 +104,17 @@ void StateReport::ReportOne(const Target& t) {
                            (NetManager::Get().IsClient() && ws.HostInCinematic()) || Field<uint8_t>(p, Actor_Physics) == PHYS_Interpolating;
     if (still && !sceneHere) StateNet::ReportLocation(n, at.X, at.Y, at.Z);
     StateNet::Report(n, StateNet::Field::Hidden, (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden) ? 1 : 0);
-    StateNet::Report(n, StateNet::Field::Health, dead ? 0 : PerMille(eb.GetHealth(p), eb.GetMaxHealth(p)),
-                     PerMille(eb.GetShields(p), eb.GetMaxShields(p)));
+    // v0.21.60 (me3-qa 002393: "DIVERGE player0 health host=2/0 client=2/1000"; 11 Dec 01:09 host=200/1000 client=1000/1000): a
+    // client's copy of the host's Shepard keeps its own health and shields by design. What its player sees is the list, which
+    // shows the host's vitals: compare those.
+    const PlayerVitalsEntry* hv = (NetManager::Get().IsClient() && t.kind == 0 && n == "player0") ? SquadManager::Get().HostShepardVitals() : nullptr;
+    if (hv) StateNet::Report(n, StateNet::Field::Health, PerMille(hv->health, hv->healthMax), PerMille(hv->shields, hv->shieldsMax));
+    else StateNet::Report(n, StateNet::Field::Health, dead ? 0 : PerMille(eb.GetHealth(p), eb.GetMaxHealth(p)),
+                          PerMille(eb.GetShields(p), eb.GetMaxShields(p)));
     if (t.kind != 0) return;
+    // v0.21.61 (me3-qa 002401: "DIVERGE player0 weapon host=none client=shotgun" on the mission failure screen): the game takes a
+    // dead Shepard's weapon; a client's copy only lies there with its own. No stance or weapon compare for a dead Shepard.
+    if (n == "player0" && (NetManager::Get().IsClient() ? SquadManager::Get().HostShepardDead() : (dead && !SquadManager::Get().HostDowned()))) return;
     StateNet::Report(n, StateNet::Field::Crouch, (Field<uint32_t>(p, Pawn_Flags574) & Pawn_bIsCrouched) ? 1 : 0);
     // v0.21.42 (me3-qa 002025: "DIVERGE player0 cover host=1,8,0 client=1,0,0" for the whole stay in cover): b was the exact
     // ECoverAction (Engine.txt #9620), but a copy on the other screen gets only "aiming/firing" and takes LeanRight or PopUp from

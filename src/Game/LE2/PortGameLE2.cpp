@@ -29,6 +29,11 @@
 #include "HeavyLE2.hpp"
 #include "GalaxyLE2.hpp"
 #include "HammerLE2.hpp"
+#include "WheelLE2.hpp"
+#include "RankHelperLE2.hpp"
+#include "MedigelLE2.hpp"
+#include "HudWatchLE2.hpp"
+#include "MissionComputerLE2.hpp"
 #include "ClientDeathLE2.hpp"
 #include "CoverLE2.hpp"
 
@@ -188,6 +193,7 @@ static UObject* LevelUpHelper() {
         else if (fallback < 0) fallback = i;
     }
     if (!s_helper && fallback >= 0) { s_helper = objs->Data[fallback]; s_slot = fallback; }
+    RankHelperLE2::OnLooked(s_helper != nullptr);   // v0.21.81
     static int s_logs = 0;
     if (s_helper && s_logs < 20) { ++s_logs; Log("PortGame (ME2): squad ranks use the level-up helper " + eb.FullPath(s_helper, 6)); }
     return s_helper;
@@ -261,7 +267,7 @@ static void FillRankText(UObject* pw, RankRow& r) {
     // Default__SFXPower_Pull_Heavy_Hench, superclass SFXPower_Pull_Heavy, then SFXPower_Pull, whose default names Pull_Heavy and
     // Pull_Radius): the nearest ancestor class whose default object names evolutions gives them
     for (UClass* c = mine ? Field<UClass*>(mine, Field_SuperField) : nullptr; !e1 && !e2 && c && eb.IsLiveObject(c); c = Field<UClass*>(c, Field_SuperField)) {
-        if (eb.Name(c) == "SFXPower") break;
+        if (strcmp(eb.Name(c), "SFXPower") == 0) break;
         UObject* def = eb.FindDefaultObject(c);
         if (!def || !eb.IsA(def, "SFXPower")) break;
         e1 = Field<UObject*>(def, Power_EvolvedPowerClass1);
@@ -1366,7 +1372,7 @@ static FNameRaw EvolvedBaseName(UObject* pw) {
     const FNameRaw own = Field<FNameRaw>(pw, Power_PowerName);
     FNameRaw base = none;
     for (UClass* c = Field<UClass*>(cls, Field_SuperField); c && eb.IsLiveObject(c); c = Field<UClass*>(c, Field_SuperField)) {
-        if (eb.Name(c) == "SFXPower") break;
+        if (strcmp(eb.Name(c), "SFXPower") == 0) break;
         UObject* def = eb.FindDefaultObject(c);
         if (!def || !eb.IsA(def, "SFXPower")) break;
         const FNameRaw n = Field<FNameRaw>(def, Power_PowerName);
@@ -1893,6 +1899,28 @@ static bool ClearConversationLeftoversLE2(std::string& how) {
               ? "HideConversationGui" : "no conversation GUI hidden";
     // v0.21.44 (me2-qa 001983-001985): v0.21.40/42's rebuild of the conversation panel's options (UpdateConversationOptions, from the
     // current conversation or None) is gone: it drew an empty wheel ring and switched the HUD to its conversation layout (no weapon panel).
+    // v0.21.87 (me2-qa 002471; 002370, 002404, 002423): the scene's end that never came here is BioPlayerController.SetCinematicMode(false) (#14234),
+    // which also gives back what its start took: the whole game HUD (myHUD.bShowHUD: weapon and ammo, labels, crosshair), the move and look
+    // input, motion blur, the squad's AI. DisableMode(Cinematic) alone left the HUD off for the rest of the mission. So the game's own end
+    // runs first; it shows the pawn too, so a pawn that was hidden is hidden again.
+    {
+        auto hudShown = [&]() {
+            UObject* hud = Field<UObject*>(pc, PC_MyHUD);
+            return hud && eb.IsLiveObject(hud) && eb.IsA(hud, "HUD") ? ((Field<uint32_t>(hud, HUD_Flags) & HUD_bShowHUD) != 0 ? 1 : 0) : -1;
+        };
+        const int before = hudShown();
+        const bool flag = (Field<uint32_t>(pc, PC_CinematicFlags) & PC_bCinematicMode) != 0;
+        APawn* own = eb.PlayerPawn();
+        const bool hidden = own && (Field<uint32_t>(own, Actor_HiddenFlags) & Actor_bHidden) != 0;
+        Parms::SetCinematicMode c{};
+        c.bAffectsHUD = c.bAffectsMovement = c.bAffectsTurning = c.bAffectsButtons = 1;
+        const bool ok = eb.Call(pc, "SetCinematicMode", "BioPlayerController", &c);
+        if (hidden && own == eb.PlayerPawn()) { Parms::SetHidden h{ 1u }; eb.Call(own, "SetHidden", "Actor", &h); }
+        const int after = hudShown();
+        how += std::string(" + SetCinematicMode(false)") + (ok ? "" : " FAILED") + " (cinematic flag " + (flag ? "on" : "off") + ", the game's HUD " +
+               (before == 1 ? "shown" : before == 0 ? "HIDDEN" : "none") + " before, " + (after == 1 ? "shown" : after == 0 ? "HIDDEN" : "none") + " after)";
+        COOP_EXPECT(after != 0, "V287.hud");
+    }
     UObject* mgr = Field<UObject*>(pc, BioPC_GameModeManager2);
     bool any = false;
     if (mgr && eb.IsLiveObject(mgr)) {
@@ -1905,6 +1933,32 @@ static bool ClearConversationLeftoversLE2(std::string& how) {
     return any;
 }
 static const bool s_leftoversRegistered = (PortGame::RegisterClearConversationLeftovers(&ClearConversationLeftoversLE2), true);
+
+// v0.21.82 (me2-qa 002432, R2432-1): the failure screen's Resume (BioSFHandler_GameOver -> SFXEngine.ResumeGame, ME2 dump SFXGame.txt #4757)
+// loads GetCurrentSaveDescriptor(), which follows the host's loads as well as its saves: the same call names the save here.
+static bool ReloadedSaveLE2(std::string& career, std::string& file) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* engine = eb.SfxEngine();
+    if (!engine) return false;
+    Parms::GetCurrentSaveDescriptor d{};
+    if (!eb.Call(engine, "GetCurrentSaveDescriptor", "SFXEngine", &d)) return false;
+    career = EngineBridge::FStringToUtf8(d.ReturnValue.Career);
+    if (career.empty()) return false;
+    switch (d.ReturnValue.Type) {
+        case SaveGameType_Manual: {
+            if (d.ReturnValue.Index <= 0) return false;
+            char name[32];
+            snprintf(name, sizeof(name), "Save_%04d.pcsav", static_cast<int>(d.ReturnValue.Index));
+            file = name;
+            return true;
+        }
+        case SaveGameType_Quick: file = "QuickSave.pcsav"; return true;
+        case SaveGameType_Auto: file = "AutoSave.pcsav"; return true;
+        case SaveGameType_Chapter: file = "ChapterSave.pcsav"; return true;
+        default: return false;
+    }
+}
+static const bool s_reloadedSaveRegistered = (PortGame::RegisterReloadedSave(&ReloadedSaveLE2), true);
 
 // ---- Plot (G6: m_oGlobalVariables 0xA34; plain arrays; SetBool has a third, optional parameter) ----------------------
 UObject* PlotTable() {
@@ -2145,12 +2199,43 @@ static std::vector<HeldEvent> s_held;
 static uint64_t s_heldEpoch = 0;
 static int s_holdLogs = 0;
 static double s_firstHeldMs = 0;   // v0.19.135: a hold lasts 30 s at most
+static double s_noHoldUntilMs = 0;   // v0.21.75: StopHolding
+
+// v0.21.75 (me2-qa 002337: our pawn fell through a floor its held trigger would have shown): the levels a held trigger's states show
+// that aren't shown here now, for the log (which state the trigger would pick isn't worked out here)
+static std::string NotShownHere(UObject* trigger) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi) return {};
+    std::vector<std::string> shown;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i)
+        if (UObject* ls = levels.Data[i]; ls && (Field<uint32_t>(ls, LevelStreaming_Flags) & LevelStreaming_bIsVisible))
+            shown.push_back(eb.FNameToString(Field<FNameRaw>(ls, LevelStreaming_PackageName)));
+    std::string out;
+    auto& states = Field<TArray<uint8_t>>(trigger, BioTriggerStream_StreamingStates);
+    for (int i = 0; states.Data && i < states.Count && i < 16 && out.size() < 400; ++i) {
+        uint8_t* st = states.Data + static_cast<size_t>(i) * BioStreamingState_Size;
+        auto& names = *reinterpret_cast<TArray<FNameRaw>*>(st + BioStreamingState_VisibleChunkNames);
+        std::string miss;
+        for (int k = 0; names.Data && k < names.Count && k < 64; ++k) {
+            const std::string n = eb.FNameToString(names.Data[k]);
+            if (n.empty() || n == "None") continue;
+            bool have = false;
+            for (const std::string& s : shown) have = have || _stricmp(s.c_str(), n.c_str()) == 0;
+            if (!have) miss += (miss.empty() ? "" : " ") + n;
+        }
+        if (!miss.empty()) out += (out.empty() ? "" : "; ") + std::string("state ") + eb.FNameToString(*reinterpret_cast<FNameRaw*>(st + BioStreamingState_StateName)) + ": " + miss;
+    }
+    return out;
+}
 
 bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
     if (!parms || Field<void*>(object, Object_Class) != g_triggerClass.load(std::memory_order_relaxed)) return false;
     if (!NetManager::Get().IsClient()) return false;
     APawn* me = PortSquad::Get().PossessedPawn();
     if (!me || *static_cast<UObject**>(parms) != me || !PortScenes::Get().KeepingSceneLevels()) return false;
+    if (EngineBridge::NowMs() < s_noHoldUntilMs) return false;   // v0.21.75
     EngineBridge& eb = EngineBridge::Get();
     if (s_heldEpoch != eb.WorldEpoch()) { s_heldEpoch = eb.WorldEpoch(); s_held.clear(); s_holdLogs = 0; }
     const bool touch = fname.Index == g_touchName.load(std::memory_order_relaxed);
@@ -2168,6 +2253,9 @@ bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
         ++s_holdLogs;
         Log("PortGame (ME2): our " + eb.NameWithNumber(me) + (touch ? " entered " : " left ") + eb.NameWithNumber(object) +
             " while a level is kept for a scene here: held back, run when the scene is over");
+        if (touch)
+            if (const std::string miss = NotShownHere(object); !miss.empty())
+                Log("PortGame (ME2): " + eb.NameWithNumber(object) + " would show levels that aren't shown here: " + miss);
     }
     return true;
 }
@@ -2177,8 +2265,9 @@ void ReplayTick() {
     // over, or 30 s after the first one was held, whichever comes first
     if (s_held.empty()) return;
     const bool keeping = PortScenes::Get().KeepingSceneLevels();
-    if (keeping && EngineBridge::NowMs() - s_firstHeldMs < 30000.0) return;
-    if (keeping) Log("PortGame (ME2): our held stream-trigger events have waited 30 s; run now although a level is still kept");
+    const bool stopped = EngineBridge::NowMs() < s_noHoldUntilMs;   // v0.21.75
+    if (keeping && !stopped && EngineBridge::NowMs() - s_firstHeldMs < 30000.0) return;
+    if (keeping && !stopped) Log("PortGame (ME2): our held stream-trigger events have waited 30 s; run now although a level is still kept");
     EngineBridge& eb = EngineBridge::Get();
     std::vector<HeldEvent> held;
     held.swap(s_held);
@@ -2198,9 +2287,15 @@ void ReplayTick() {
         bool ok = false;
         if (h.lastTouch) { h.touch.Other = me; ok = eb.Call(h.trigger, "Touch", "Actor", &h.touch); }
         else { Parms::UnTouchEvent u{ me }; ok = eb.Call(h.trigger, "UnTouch", "Actor", &u); }
-        Log("PortGame (ME2): " + std::string(keeping ? "after 30 s" : "the scene is over") + ": our " + eb.NameWithNumber(me) +
+        Log("PortGame (ME2): " + std::string(stopped ? "no longer held" : keeping ? "after 30 s" : "the scene is over") + ": our " + eb.NameWithNumber(me) +
             (h.lastTouch ? " entering " : " leaving ") + eb.NameWithNumber(h.trigger) + " run now: " + (ok ? "OK" : "FAILED"));
     }
+}
+
+void StopHolding(const char* why) {
+    s_noHoldUntilMs = EngineBridge::NowMs() + 15000.0;
+    if (!s_held.empty()) Log("PortGame (ME2): " + std::to_string(s_held.size()) + " held stream trigger(s) run now and none held for 15 s: " + why);
+    ReplayTick();
 }
 
 static void Resolve() {
@@ -2747,7 +2842,7 @@ void FireBlockLE2::Tick() {
 }
 
 namespace PortGame {
-void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

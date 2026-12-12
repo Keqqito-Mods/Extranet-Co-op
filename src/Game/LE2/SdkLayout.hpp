@@ -209,6 +209,29 @@ constexpr size_t GalaxyCam_CameraObject      = 0x0438;
 constexpr size_t GalaxyCam_SelectedObject    = 0x0448;
 constexpr size_t GalaxyCam_SelectedPlanet    = 0x0460;
 static_assert(GalaxyCam_SelectedPlanet - GalaxyCam_CenterObject == 0x38, "BioCameraBehaviorGalaxy selection (LE2)");
+// v0.21.69 (B3, probe galaxy buyfuel; SDK LE2 SFXGame_classes.h): BioCameraBehaviorGalaxy.m_pDepotObject (AActor*, transient), the
+// system's fuel depot; SFXInventoryManager.CurrentFuel (float). SFXGameModeGalaxy.BuyFuel needs m_nCurrentState 3 and the depot selected
+constexpr size_t GalaxyCam_DepotObject       = 0x0488;
+static_assert(GalaxyCam_DepotObject - GalaxyCam_SelectedObject == 0x40, "BioCameraBehaviorGalaxy depot (LE2)");
+constexpr size_t SFXInventoryManager_CurrentFuel = 0x0320;
+// v0.21.69 (D2, StateNetLE2 obj.*; SDK LE2 Engine_classes.h AActor, SFXGame_classes.h): AActor.ActorType (UBioBaseComponent*),
+// ABioArtPlaceable.m_oBehavior (UBioArtPlaceableBehavior*), UBioArtPlaceableType.m_nmDestroyedState (FName),
+// UBioArtPlaceableBehavior.m_nmLastState (FName, transient). BioArtPlaceable.IsDestroyed (SFXGame.txt #2660) compares the last two.
+constexpr size_t Actor_ActorType                 = 0x0190;
+constexpr size_t BioArtPlaceable_Behavior        = 0x032C;
+constexpr size_t BioArtPlaceableType_DestroyedState = 0x00C0;
+constexpr size_t BioArtPlaceableBehavior_LastState  = 0x01D4;
+static_assert(BioArtPlaceable_Behavior == 0x032C && Actor_ActorType == 0x0190, "BioArtPlaceable (LE2)");
+// v0.21.70 (D2, me2-qa 002289: Omega's exploding barrels are BioPhysicsActors from the BioDpl_Dyn explosive prefabs, not
+// BioArtPlaceables; Legion's hubs too): ABioPhysicsActor.m_fHealth / m_fCurrentHealth (floats, SDK LE2 SFXGame_classes.h);
+// BioPhysicsActor.TakeDamage lowers the current one while above 0 (SFXGame.txt #11866)
+constexpr size_t BioPhysicsActor_Health        = 0x03C8;
+constexpr size_t BioPhysicsActor_CurrentHealth = 0x03CC;
+static_assert(BioPhysicsActor_CurrentHealth - BioPhysicsActor_Health == 4, "BioPhysicsActor (LE2)");
+// v0.21.71 (D2, me2-qa 002300): USeqEvent_TakeDamage.DamageThreshold (float; SDK LE2 Engine_classes.h: DamageTypes 0x0128,
+// IgnoreDamageTypes 0x0138, oDamagedActor 0x0154, MinDamageAmount 0x015C, DamageThreshold 0x0160, CurrentDamage 0x0164)
+constexpr size_t SeqEventTakeDamage_DamageThreshold = 0x0160;
+static_assert(SeqEventTakeDamage_DamageThreshold == 0x015C + 4, "SeqEvent_TakeDamage (LE2)");
 constexpr size_t PlanetFeature_Amount        = 0x00D4;   // float
 constexpr size_t PlanetFeature_ScaledAmount  = 0x00E0;   // int (transient)
 constexpr size_t PlanetFeature_FeatureType   = 0x00E4;   // byte EFeatureType
@@ -240,6 +263,9 @@ constexpr uint32_t LevelStreaming_bHasLoadRequestPending = 0x00000020;   // LE3 
 constexpr uint32_t LevelStreaming_bShouldBeLoaded        = 0x00000800;   // LE3 0x200
 constexpr uint32_t LevelStreaming_bShouldBeVisible       = 0x00001000;   // LE3 0x400
 constexpr size_t BioWorldInfo_PlayerSquad = 0x0A24;          // ABioPlayerSquad* m_playerSquad
+// v0.21.95: ABioPlayerSquad.m_bCombatEnabled (SDK LE2 SFXGame_classes.h: 0x03F4 bit 0x2; BioSeqAct_NonCombatArea writes it)
+constexpr size_t PlayerSquad_CombatFlags = 0x03F4;
+constexpr uint32_t PlayerSquad_bCombatEnabled = 0x00000002;
 constexpr size_t BioWorldInfo_GlobalVariables = 0x0A34;      // UBioGlobalVariableTable*
 // v0.19.71 (the squad menu's outfits): UBioSFHandler_PartySelection (SDK LE2 SFXGame_classes.h / _structs.h): its config lists
 // lstMemberInfo (FPartySelectMemberInfo, 0x58: Tag 0x00, AppearanceLabel 0x38) and lstAppearances (FAdditionalAppearanceInfo,
@@ -254,6 +280,13 @@ constexpr size_t BioWorldInfo_FlagsB0C = 0x0B0C;
 constexpr uint32_t BioWorldInfo_bPausedByFocusLoss = 0x00000400;
 constexpr size_t BioPawn_Squad = 0x0834;                     // ABioBaseSquad*
 constexpr size_t BioPawn_Behavior = 0x083C;                  // UBioPawnBehavior* m_oBehavior
+// v0.21.73 (C2, `cover key`): UBioEpicPawnBehavior.m_eCurrentActionState (EActionStateVariable: 0 explore, 1 combat), SDK LE2
+// SFXGame_classes.h; ABioPlayerController's flag word (CoverRespectsRotation 0x40)
+constexpr size_t BioPawnBehavior_ActionState = 0x01B0;
+constexpr size_t BioPlayerController_FlagsB7C = 0x0B7C;
+constexpr size_t BioPC_CurrentOrder = 0x09A0, PlayerOrder_Power = 0x0024;   // v0.21.90: FPlayerOrder m_currentOrder, its nmPower (SDK LE2)
+constexpr size_t PlayerOrder_Target = 0x002C;                 // v0.21.92: AActor* oTarget
+constexpr uint32_t BioPC_CoverRespectsRotation = 0x00000040;
 constexpr size_t BioPawn_PowerManager = 0x090C;              // USFXPowerManager*
 constexpr size_t BioPawn_FlagsA94 = 0x0A94;
 constexpr uint32_t BioPawn_bIsDead = 0x20000000;
@@ -262,6 +295,8 @@ constexpr size_t MemberData_SquadMember = 0x0018;            // APawn*
 constexpr size_t MemberData_Size = 0x003C;                   // array stride (confirmed in game 2026-10-17: 0x40 reads garbage)
 constexpr size_t SFXAI_EnabledFlags = 0x0644;                // int m_nEnabledFlags (SFXAI_NativeBase)
 constexpr int32_t AIRequester_Coop = 64;                     // LE2 bits 1-16 are the game's (SFXGame_classes.h CONST_ENABLE_AI_*)
+constexpr size_t ModuleDamage_Flags128 = 0x0128;             // v0.21.88: USFXModule_Damage flag word; bIsDead 0x8 (002476: health 0 without it, and Pawn.IsDead said no)
+constexpr uint32_t ModuleDamage_bIsDead = 0x00000008;
 constexpr size_t ModuleDamage_CurrentHealth = 0x0118;        // float (USFXModule_Damage)
 constexpr size_t Shield_CurrentShields = 0x03E0;             // float (ASFXShield_Base)
 // v0.19.94 (3 Nov C2): the regen delay ApplyDamage restarts (SFXGame.txt #31513: ShieldRegenTimer = GetShieldRegenDelay())
@@ -381,6 +416,7 @@ constexpr size_t WorldStreamingState_Flags = 0x0008;
 constexpr size_t WorldStreamingState_Size  = 0x000C;
 constexpr size_t BioTriggerStream_StreamingStates = 0x02CC;
 constexpr size_t BioStreamingState_StateName = 0x0040;
+constexpr size_t BioStreamingState_VisibleChunkNames = 0x0010;   // v0.21.75: TArray<FName> (SFXGame_structs.h LE2 FBioStreamingState)
 constexpr size_t BioStreamingState_Size      = 0x005C;
 static_assert(BioWorldInfo_WorldStreamingStates == 0x840 && BioTriggerStream_StreamingStates == 0x2CC && BioStreamingState_Size == 0x5C,
               "SDK LE2 BioWorldInfo / BioTriggerStream streaming states");
@@ -496,6 +532,7 @@ constexpr size_t Actor_Flags27C     = 0x027C;
 constexpr uint32_t Actor_bCollideActors = 0x10000000;
 constexpr uint32_t Actor_bBlockActors   = 0x80000000;
 constexpr uint32_t Actor_bCollideWorld  = 0x20000000;   // v0.19.67: AActor.bCollideWorld (0x27C, Engine_classes.h LE2)
+constexpr uint32_t Actor_bCollideWhenPlacing = 0x08000000;   // v0.21.74: AActor.bCollideWhenPlacing (0x27C, Engine_classes.h LE2)
 constexpr size_t Actor_Flags280     = 0x0280;
 constexpr uint32_t Actor_bJustTeleported = 0x00000400;
 constexpr size_t Actor_Physics      = 0x0284;              // byte EPhysics
@@ -584,7 +621,20 @@ constexpr size_t GuiManager_PowerWheelHandler = 0x0144;
 // OnPanelRemoved's CleanupReferences) and reads its GameModeManager2 without a check; BioPlayerController.Destroyed sets it
 // to None (SFXGame.txt #13501), RegisterOnlineDelegates to Self (only at the PC's start).
 constexpr size_t GuiManager_Player            = 0x01BC;
+// v0.21.78 (WheelLE2): MassEffectGuiManager.m_oConversationHandler and UBioSFHandler_Conversation's flag word (SFXGame_classes.h LE2)
+constexpr size_t GuiManager_ConversationHandler = 0x016C;
+constexpr size_t ConvHandler_Flags = 0x012C;
+constexpr uint32_t ConvHandler_bInvestigateSubMenu = 0x00000001;   // m_bDisplayInvestigateSubMenu
+constexpr uint32_t ConvHandler_bDisplayingWheel = 0x00000002;      // m_bDisplayingWheel
+static_assert(GuiManager_ConversationHandler == 0x016C && ConvHandler_Flags == 0x012C, "SDK LE2 m_oConversationHandler / BioSFHandler_Conversation");
 static_assert(GuiManager_Player % 4 == 0 && GuiManager_Player > GuiManager_PowerWheelHandler, "MassEffectGuiManager.Player (LE2)");
+// v0.21.84 (HudWatchLE2): the mission HUD (SDK LE2 SFXGame_classes.h, UMassEffectGuiManager / USFXSFHandler_HUD)
+constexpr size_t GuiManager_SFHudHandler      = 0x0134;   // USFXSFHandler_HUD* m_oSFHudHandler
+constexpr size_t HudHandler_PlayerController  = 0x04C8;   // ABioPlayerController* m_pPlayerController
+constexpr size_t HudHandler_Flags             = 0x057C;   // m_bInteractive 0x1, m_bInRange 0x2, m_bTargetStatusVisible 0x4, then:
+constexpr uint32_t HudHandler_bInSquadCommandMode = 0x8;
+constexpr uint32_t HudHandler_bWeaponVisible      = 0x10;
+static_assert(GuiManager_SFHudHandler + 0x10 == GuiManager_PowerWheelHandler && HudHandler_PlayerController < HudHandler_Flags, "SDK LE2 m_oSFHudHandler / SFXSFHandler_HUD");
 constexpr size_t PowerWheel_PowerIcons        = 0x0234;  // TArray<SFXPowerWheelIconPower>
 constexpr size_t PowerWheel_PlayerController  = 0x0420;
 constexpr size_t PowerWheel_PlayerSquad       = 0x0428;
@@ -687,6 +737,7 @@ struct RemoveFromInventory { void* ItemToRemove; uint8_t pad[0x10]; };
 static_assert(offsetof(PlotGetIntByName, ReturnValue) == 0x08 && sizeof(PlotSetIntByName) == 0x0C, "BioGlobalVariableTable Get/SetIntByName layout (LE2)");
 struct FSaveDescriptorRaw { FStringRaw Career; FStringRaw SaveName; int32_t Index; uint8_t Type; uint8_t pad[3]; };   // FSFXSaveDescriptor
 static_assert(sizeof(FSaveDescriptorRaw) == 0x28, "FSFXSaveDescriptor size");
+struct GetCurrentSaveDescriptor { FSaveDescriptorRaw ReturnValue; };   // v0.21.82: USFXEngine_execGetCurrentSaveDescriptor_Parms (native)
 struct ScriptDelegate { void* Object; FNameRaw FunctionName; };
 // USFXEngine_execQueueSaveGameCommand_Parms: Action (1 = load), descriptor at +4, callback at +0x2C. LE2's load menu
 // passes its own UI callback; the load itself happens in the native command (SFXSFHandler_Load.Callback_ConfirmLoadGame).
@@ -701,6 +752,8 @@ static_assert(offsetof(IsInCombat, ReturnValue) == 0x04, "IsInCombat layout (LE2
 struct GetSimpleString { int32_t StrRef; uint32_t bParse; FStringRaw ReturnValue; };
 static_assert(offsetof(GetSimpleString, ReturnValue) == 0x08, "GetSimpleString parms (LE2)");
 struct BoolReturn { uint32_t ReturnValue; };                                        // Pawn.IsDead
+struct CanStartPower { void* oCaster; uint32_t ReturnValue; };                      // v0.21.90: BioPowerScript.CanStartPower
+static_assert(offsetof(CanStartPower, ReturnValue) == 0x08, "CanStartPower layout (LE2)");
 struct ObjectReturn { void* ReturnValue; };                                         // BioAiController.GetTarget, BioPawn.GetShields
 struct ConvReply { int32_t nReply; uint32_t ReturnValue; };                          // UBioConversation_execQueueReply/SelectReply_Parms
 // ABioBaseSquad_eventAddMember_Parms (v0.19.0: a squadmate handed back by a client's PlayerController left the squad)
@@ -775,6 +828,13 @@ static_assert(offsetof(SphereToPlanePos, SphereRadius) == 0x0C && offsetof(Spher
 struct SetActiveChild { int32_t ChildIndex; float BlendTime; };                    // UAnimNodeBlendList_execSetActiveChild_Parms (Engine_f_structs.h LE2)
 struct SaveProbeImpact { FVectorRaw vImpact; uint32_t pad; };
 struct LoadProbeImpacts { TArrayRaw vImpacts; };                                   // UBioPlanet_execLoadProbeImpacts_Parms (out array<Vector>)                       // UBioPlanet_execSaveProbeImpact_Parms
+// v0.21.73: FCovPosInfo (Engine_structs.h LE2, 0x38, packed pointer at 0x24) and BioPlayerController.FindPlayerCover / TryAcquireCover
+// (the script function's locals follow its return value: 0x50 in all)
+struct FindPlayerCover { float Location[3], Normal[3], Tangent[3]; uint32_t Link[2]; int32_t LtSlotIdx, RtSlotIdx; float LtToRtPct;
+                         uint32_t bUseRotation; uint32_t ReturnValue; };
+static_assert(offsetof(FindPlayerCover, Link) == 0x24 && offsetof(FindPlayerCover, LtSlotIdx) == 0x2C && offsetof(FindPlayerCover, LtToRtPct) == 0x34 &&
+              offsetof(FindPlayerCover, bUseRotation) == 0x38 && offsetof(FindPlayerCover, ReturnValue) == 0x3C, "BioPlayerController.FindPlayerCover (LE2)");
+struct TryAcquireCover { uint32_t ReturnValue; uint8_t locals[0x5C]; };
 struct GetSlotRotation { int32_t SlotIdx; uint32_t bForceUseOffset; FRotatorRaw ReturnValue; };   // ACoverLink_execGetSlotRotation_Parms
 static_assert(offsetof(GetSlotRotation, ReturnValue) == 0x08, "CoverLink.GetSlotRotation layout (LE2)");
 struct GetSlotLocation { int32_t SlotIdx; uint32_t bForceUseOffset; FVectorRaw ReturnValue; };
@@ -844,6 +904,8 @@ static_assert(sizeof(MoveTowardLocation) == 0x10, "MoveTowardLocation layout (LE
 struct ActorTrace { FVectorRaw HitLocation; FVectorRaw HitNormal; FVectorRaw TraceEnd; FVectorRaw TraceStart; uint32_t bTraceActors;
                     FVectorRaw Extent; FTraceHitInfoRaw HitInfo; int32_t ExtraTraceFlags; int32_t ExtraProgrammerFlags; void* ReturnValue; };
 static_assert(offsetof(ActorTrace, bTraceActors) == 0x30 && offsetof(ActorTrace, HitInfo) == 0x40 && offsetof(ActorTrace, ReturnValue) == 0x70, "Trace layout (LE2)");
+struct InvokeMethod { FStringRaw sMethodName; };            // v0.21.78: UBioSFPanel_execInvokeMethod_Parms (native)
+static_assert(sizeof(InvokeMethod) == 0x10, "InvokeMethod layout (LE2)");
 struct BlackScreenHide { uint32_t bWithFade; };   // v0.19.11: UBioSFHandler_BlackScreen_execHide_Parms (native)
 static_assert(sizeof(BlackScreenHide) == 0x04, "BlackScreen Hide layout (LE2)");
 struct DoCustomAction { uint8_t NewAction; };      // v0.19.11: ASFXAI_Core_eventDoCustomAction_Parms
@@ -867,6 +929,10 @@ static_assert(offsetof(FinalizeParty, nContext) == 0x04 && offsetof(FinalizePart
 struct ShowPartySelect { FNameRaw nmForcedHenchman; void* ReturnValue; uint8_t locals[0x40]; };
 static_assert(offsetof(ShowPartySelect, ReturnValue) == 0x08, "ShowPartySelect layout (LE2)");
 struct GetPanelByTag { FNameRaw nmMovieTag; void* ReturnValue; };
+struct ToggleCombatOverride { uint32_t bCombatOverride; uint32_t bWasInCombat; uint32_t bNowInCombat; };   // v0.21.86: ASFXGame_execToggleCombatOverride_Parms (+ locals)
+// v0.21.87: ABioPlayerController_execSetCinematicMode_Parms (+ locals Cnt, pPawn, pAI, pBWI and Engine's bAdjust*)
+struct SetCinematicMode { uint32_t bInCinematicMode, bHidePlayer, bAffectsHUD, bAffectsMovement, bAffectsTurning, bAffectsButtons; uint8_t locals[0x28]; };
+static_assert(offsetof(SetCinematicMode, bAffectsButtons) == 0x14, "SetCinematicMode layout (LE2)");
 static_assert(offsetof(GetPanelByTag, ReturnValue) == 0x08, "GetPanelByTag layout (LE2)");
 // v0.19.13 (WORKLIST_0400 Q4): UMassEffectGuiManager_execShowBlackScreen_Parms (+ room for locals)
 struct GuiShowBlackScreen { uint32_t bWithFade; uint8_t locals[0x30]; };
@@ -932,10 +998,22 @@ constexpr uint8_t GameMode_PowerWheel = 1;   // the EGameModes value EnterPowerW
 // v0.19.58 (B3, user decision 4 Nov: store credits shared): the credits a store charges (SFXPlotTreasure.ChargeForTreasure ->
 // the local PlayerController's Pawn.InvManager), the store's buy op and the treasure object (SFXGame_classes.h LE2).
 constexpr size_t SFXInvManager_Credits = 0x0304;            // int Credits (ASFXInventoryManager)
+constexpr size_t SFXInvManager_Medigel = 0x0308;            // int Medigel (ASFXInventoryManager; v0.21.83)
+// v0.21.87: APlayerController.myHUD, its flag word with bCinematicMode, AHUD.bShowHUD (Engine_classes.h LE2)
+constexpr size_t PC_MyHUD = 0x06D0;
+constexpr size_t PC_CinematicFlags = 0x07A0;
+constexpr uint32_t PC_bCinematicMode = 0x00020000;
+constexpr size_t HUD_Flags = 0x05C0;
+constexpr uint32_t HUD_bShowHUD = 0x00000002;
+constexpr size_t SFXInvManager_Eezo = 0x030C;               // v0.21.85 (MissionComputerLE2): int Eezo, Iridium, Palladium, Platinum
+constexpr size_t SFXInvManager_Iridium = 0x0310;
+constexpr size_t SFXInvManager_Palladium = 0x0314;
+constexpr size_t SFXInvManager_Platinum = 0x0318;
+static_assert(SFXInvManager_Medigel + 4 == SFXInvManager_Eezo && SFXInvManager_Platinum == 0x318, "SDK LE2 ASFXInventoryManager minerals");
 constexpr size_t AwardTreasure_State = 0x0100;              // int nState (UBioSeqAct_AwardTreasure): the treasure id
 constexpr size_t AwardTreasure_Flags = 0x0104;              // bDiscount 0x1
 constexpr size_t BioWorldInfo_Treasure = 0x0AA4;            // USFXPlotTreasure* m_oTreasure (ABioWorldInfo)
-static_assert(SFXInvManager_Credits == 0x304 && AwardTreasure_State == 0x100 && AwardTreasure_Flags == 0x104 && BioWorldInfo_Treasure == 0xAA4,
+static_assert(SFXInvManager_Credits == 0x304 && SFXInvManager_Medigel == 0x308 && AwardTreasure_State == 0x100 && AwardTreasure_Flags == 0x104 && BioWorldInfo_Treasure == 0xAA4,
               "SDK LE2 credits / BioSeqAct_AwardTreasure / m_oTreasure");
 // v0.19.64 (000682): the kiosks' upgrades charge through SFXSeqAct_AwardResource (CREDITS, a negative amount) inside the item's
 // SequenceReference, whose "ItemPurchased" output runs a BioSeqAct_PMExecuteTransition that grants the upgrade.

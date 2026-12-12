@@ -142,6 +142,7 @@ private:
     int m_votes[kMaxPlayers] = {};
     int m_myVote = -1;
     int32_t m_myVoteResRef = 0, m_myVoteEntry = -1;
+    uint16_t m_myVoteMask = 0;                // ME1 v0.21.204 (E2447-1): the wheel level our vote was for
     uint32_t m_voteKeysDown = 0;
     int m_armedVote = -1;                     // v0.20.8: the probe's armed vote (0-based), sent at the next open vote
     // v0.20.134 (ME1, 8 Nov session B1): the host's wheel handler, for its Investigate submenu state; the vote follows the wheel's level

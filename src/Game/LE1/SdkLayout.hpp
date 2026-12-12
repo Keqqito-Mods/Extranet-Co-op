@@ -45,6 +45,11 @@ constexpr size_t Pawn_Controller    = 0x0400;      // APawn (LE3 0x374)
 constexpr size_t Pawn_NextPawn      = 0x0408;
 constexpr size_t Pawn_InvManager    = 0x04A0;
 constexpr size_t Pawn_Weapon        = 0x04A8;
+// v0.21.194: the squad AI behind a copy's BioAI_Inactive (SFXGame_classes.h LE1)
+constexpr size_t AiController_OldController = 0x0564;   // ABioAiController* OldController (ChangeAI's cached controller)
+constexpr size_t AiController_MyBP = 0x054C;            // ABioPawn* MyBP (set by Possess, cleared by UnPossess; SFXGame.txt #4061/#4062)
+constexpr size_t SquadPlayer_TickTimer = 0x0608;        // float m_fSquadTickTimer (ABioSquadPlayer, SFXStrategicAI_classes.h LE1; v0.21.196)
+constexpr size_t Henchman_TickTimer = 0x064C;           // float m_fTickTimer (ABioAI_Henchman; its Tick's squad part runs at 2 s)
 constexpr size_t Controller_Pawn    = 0x03DC;      // AController (LE3 0x3BC)
 constexpr size_t PC_PlayerCamera    = 0x06B0;      // APlayerController
 constexpr size_t Camera_CameraCachePOV = 0x045C;   // ACamera.CameraCache (FTCameraCache: POV at +0, Engine_structs.h)
@@ -86,6 +91,8 @@ constexpr size_t BioWorldInfo_PlayerSquad = 0x0ADC;         // ABioPlayerSquad* 
 constexpr size_t BioWorldInfo_CurrentGame = 0x0AE4;         // UBioSaveGame* (ME1's save/load object)
 constexpr size_t BioSaveGame_CharacterID = 0x00E8;          // v0.21.182: FString m_sCharacterID (the career folder; SDK LE1 SFXGame_classes.h UBioSaveGame)
 static_assert(BioSaveGame_CharacterID == 0xE8, "LE1 UBioSaveGame.m_sCharacterID");
+constexpr size_t BioGamerProfile_LastSaveGame = 0x0140;     // v0.21.203: FString m_sLastSaveGame (SDK LE1 SFXGame_classes.h UBioGamerProfile; read at exe 0xadb5dd)
+static_assert(BioGamerProfile_LastSaveGame == 0x140, "LE1 UBioGamerProfile.m_sLastSaveGame");
 constexpr size_t BioWorldInfo_GlobalVariables = 0x0AFC;     // UBioGlobalVariableTable*
 constexpr size_t BioWorldInfo_CurrentConversation = 0x0B1C; // UBioConversation* m_oCurrentConversation
 constexpr size_t BioWorldInfo_FlagsC88 = 0x0C88;
@@ -337,6 +344,14 @@ constexpr size_t BioPawn_HeadMesh = 0x07EC;                 // m_oHeadMesh, then
 constexpr size_t BioPawn_LightEnv = 0x0864;                 // ULightEnvironmentComponent* m_pLightEnvComponent
 constexpr size_t Primitive_LightEnvironment = 0x013C;       // ULightEnvironmentComponent* (UPrimitiveComponent)
 constexpr size_t Primitive_LightingChannels = 0x0188;       // FLightingChannelContainer (4 bytes)
+constexpr size_t Struct_PropertySize = 0x0078;              // int PropertySize (UStruct, LExSDK LE1 Core_classes.h; v0.21.207, probe)
+constexpr size_t Primitive_OctreeNodes = 0x0170;            // TArray<int> (UPrimitiveComponent; its Count = collision hash nodes; v0.21.210, probe)
+constexpr size_t Actor_AllComponents = 0x0080;             // TArray<UActorComponent*> (AActor, LExSDK LE1 Engine_classes.h; v0.21.209, probe)
+constexpr uint32_t Primitive_ShadowBits = 0x00940000;      // CastShadow 0x40000, bCastDynamicShadow 0x100000, bCastHiddenShadow 0x800000 (in +0x168)
+constexpr uint32_t Primitive_bHiddenGame = 0x00000004;     // HiddenGame (in +0x168)
+constexpr size_t MIC_Parent = 0x00EC;                       // UMaterialInterface* Parent (UMaterialInstance)
+constexpr size_t MIC_VectorParams = 0x0108;                 // TArray<FVectorParameterValue> (0x28 each: value +0x00, name +0x20)
+constexpr size_t MIC_ScalarParams = 0x0118;                 // TArray<FScalarParameterValue> (0x1C each: name +0x10, value +0x18)
 constexpr size_t MeshComp_Materials = 0x0220;               // TArray<UMaterialInterface*> (UMeshComponent)
 constexpr size_t SkelMeshComp_SkeletalMesh = 0x0254;        // USkeletalMesh* (USkeletalMeshComponent)
 constexpr size_t LightEnv_Flags = 0x00A0;                   // ULightEnvironmentComponent bitfield
@@ -507,6 +522,13 @@ constexpr size_t SaveGame_Filename  = 0x03EC;              // FString (USFXSaveG
 constexpr size_t GlobalVars_IntVariables = 0x0070;         // TArray<int> (UBioGlobalVariableTable)
 constexpr size_t GlobalVars_FloatVariables = 0x0080;       // TArray<float>
 constexpr size_t ArtPlaceable_Behavior = 0x0364;           // UBioArtPlaceableBehavior* m_oBehavior (ABioArtPlaceable; doors)
+// v0.21.199 (probe doorinfo; LExSDK LE1 SFXGame_classes.h)
+constexpr size_t ArtPlaceable_PlaceableMesh = 0x037C;      // UMeshComponent* (ABioArtPlaceable)
+constexpr size_t ArtPlaceable_FSM = 0x03B4;                // UBioFSMComponent*
+constexpr size_t ArtPlaceableBehavior_LastState = 0x0310;  // FName m_nmLastState (UBioArtPlaceableBehavior)
+constexpr size_t FSMComp_PendingState = 0x0090;            // UBioState* (UBioFSMComponent; CurrentState 0x88)
+constexpr size_t FSMComp_PendingChange = 0x00A0;           // uint8 PendingStateChange
+constexpr size_t BioState_StateName = 0x0070;              // FName (UBioState)
 constexpr size_t BioDoor_PlayerWithinProximity = 0x0408;  // APawn* m_oPlayerWithinDoorProximity (ABioDoor; v0.20.56)
 constexpr size_t BioDoor_FarCloseDistance = 0x0410;       // float m_fFarCloseDistance (ABioDoor; default 1000)
 constexpr size_t SeqObj_ParentSequence = 0x0070;           // USequence* (USequenceObject)
@@ -663,10 +685,19 @@ constexpr size_t PawnBehavior_ActionState = 0x0344;         // byte m_eCurrentAc
 constexpr size_t Hud_MappablePowersPawn0 = 0x00AC;          // TArray<int> m_lstMappablePowersPawn0 (Shepard's column)
 constexpr size_t Hud_MappablePowersPawn1 = 0x00BC;          // TArray<int> (column 1: m_nHench1Index)
 constexpr size_t Hud_MappablePowersPawn2 = 0x00CC;          // TArray<int> (column 2: m_nHench2Index)
+constexpr size_t Hud_MappedPowers = 0x009C;                 // TArray<FCustomMappingDisplayInfo> m_lstMappedPowers (v0.21.206)
+constexpr size_t BioWorldInfo_PowerManager = 0x0BBC;        // UBioPowerManager* m_oPowerManager (ABioWorldInfo)
 constexpr size_t Hud_PlayerSquad = 0x00E8;                  // ABioPlayerSquad* m_oPlayerSquad
 constexpr size_t Hud_ShepardIndex = 0x010C;                 // int m_nShepardIndex
 constexpr size_t Hud_Hench1Index = 0x0110;                  // int m_nHench1Index
 constexpr size_t Hud_Hench2Index = 0x0114;                  // int m_nHench2Index
+// v0.21.219: BioSFHandler_HUD's natives by image RVA (MassEffect1.exe 2.0.0.48602, the dumped image): UpdateSquadStatusWidgets
+// reads the three indices above straight from the object (+0xb14711/+0xb14a3a/+0xb150a5); SiftPlayerSquad writes them. Neither is
+// called directly (no E8/E9 to them in .text): only through vtables (two copies of each pointer, Sift's 8 bytes before Update's).
+// v0.21.218 took the slot as 0x740; on the live BioSFHandler_PCHUD that slot is a bool getter (+0x1a64e0, me1-qa 002651), so the
+// probe finds the slot by the pointer and hooks the function itself.
+constexpr uintptr_t RVA_HudSiftPlayerSquad = 0xB0F940;
+constexpr uintptr_t RVA_HudUpdateSquadStatusWidgets = 0xB14590;
 static_assert(Hud_MappablePowersPawn1 == Hud_MappablePowersPawn0 + 0x10 && Hud_MappablePowersPawn2 == Hud_MappablePowersPawn0 + 0x20 &&
               Hud_Hench1Index == Hud_ShepardIndex + 4 && Hud_Hench2Index == Hud_ShepardIndex + 8, "SDK LE1 UBioSFHandler_HUD");
 
@@ -741,6 +772,8 @@ static_assert(GalaxyCam_SelectedPlanet + 0x10 == GalaxyCam_ClusterTable && Galax
 namespace Parms {
 struct GetMapName { uint32_t bIncludePrefix; FStringRaw ReturnValue; };            // AWorldInfo_execGetMapName_Parms
 static_assert(offsetof(GetMapName, ReturnValue) == 0x04, "GetMapName layout");
+struct GetBioGamerProfile { void* ReturnValue; };                                   // ABioWorldInfo_execGetBioGamerProfile_Parms
+static_assert(sizeof(GetBioGamerProfile) == 0x08, "GetBioGamerProfile layout");
 struct ConsoleCommand { FStringRaw Command; uint32_t bWriteToLog; FStringRaw ReturnValue; };   // APlayerController_execConsoleCommand_Parms
 static_assert(offsetof(ConsoleCommand, ReturnValue) == 0x14, "ConsoleCommand layout");
 struct BoolParm { uint32_t bValue; };                                               // IgnoreMoveInput / IgnoreLookInput
@@ -827,6 +860,8 @@ static_assert(offsetof(MeshSetMaterial, NewMaterial) == 4 && sizeof(SetSkeletalM
 struct SetLightEnvironment { void* NewLightEnvironment; };                                                      // v0.20.40, PrimitiveComponent
 struct ComponentForceUpdate { uint32_t bTransformOnly; };                                                       // ActorComponent.ForceUpdate
 struct ForceUpdateComponents { uint32_t bCollisionUpdate; uint32_t bTransformOnly; };                           // Actor
+struct DoStasis { void* Touched; uint32_t bTouched; };                                                         // v0.21.216, BioTriggerStream (SFXGame_f_structs.h)
+static_assert(sizeof(DoStasis) == 0xC, "LE1 BioTriggerStream.DoStasis parms");
 struct ActorComponentParm { void* Component; };                                                                 // v0.20.42, Actor.Attach/Detach/ReattachComponent
 struct FTraceHitInfoRaw { uint8_t bytes[0x28]; };                                  // Engine.Actor.TraceHitInfo (0x28)
 // APawn_eventTakeDamage_Parms (LE1 adds pDamage at 0x5C; ME1 skips TakeDamage in game mode 6)
@@ -880,6 +915,8 @@ struct ActorSpawn {
 };
 static_assert(offsetof(ActorSpawn, SpawnLocation) == 0x18 && offsetof(ActorSpawn, ActorTemplate) == 0x30 &&
               offsetof(ActorSpawn, bNoCollisionFail) == 0x40 && offsetof(ActorSpawn, ReturnValue) == 0x48, "Actor.Spawn layout (LE1)");
+struct GetMember { int32_t nIndex; void* ReturnValue; };                                  // v0.21.217, BioBaseSquad.GetMember (pack 4, SFXGame_f_structs.h)
+static_assert(offsetof(GetMember, ReturnValue) == 4, "LE1 BioBaseSquad.GetMember parms");
 struct IntReturn { int32_t ReturnValue; };                                          // BioPlayerSquad.GetPlayerSquadExperience
 struct MedigelGet { float ReturnValue; };                                          // UBioPawnBehavior_eventGetMediGel_Parms (v0.19.1 R5)
 struct MedigelAdjust { float fAmt; };                                              // UBioPawnBehavior_eventAdjustMediGel_Parms
@@ -916,6 +953,19 @@ static_assert(offsetof(ActorTrace, bTraceActors) == 0x30 && offsetof(ActorTrace,
 struct BlackScreenHide { uint32_t bWithFade; uint8_t locals[0x30]; };
 struct InvokeMethod { FStringRaw sMethodName; };            // UBioSFPanel_execInvokeMethod_Parms (native; v0.20.57)
 static_assert(sizeof(InvokeMethod) == 0x10, "InvokeMethod layout (LE1)");
+// v0.21.206 (E2469-1): Engine_structs.h FASParams (Type: 0 int, 1 float, 2 string, 3 bool),
+// SFXGame_structs.h FCustomMappingDisplayInfo, and the HUD's own helpers (SFXGame_f_structs.h LE1)
+struct ASParam { FStringRaw sVar; int32_t nVar; float fVar; uint32_t bVar; uint8_t Type; uint8_t pad[3]; };
+static_assert(sizeof(ASParam) == 0x20 && offsetof(ASParam, nVar) == 0x10 && offsetof(ASParam, Type) == 0x1C, "ASParams layout (LE1)");
+struct HudMappedPower { FStringRaw sTitle; int32_t nActivatable; int32_t nIconRef; int32_t nBarBehaviorType; int32_t nBarPercentage; int32_t nQtyConsumable; uint8_t eMapSlot; uint8_t pad[3]; };
+static_assert(sizeof(HudMappedPower) == 0x28 && offsetof(HudMappedPower, nActivatable) == 0x10 && offsetof(HudMappedPower, eMapSlot) == 0x24, "CustomMappingDisplayInfo layout (LE1)");
+struct GetCurrentHealPower { void* oBehavior; void* oPower; int32_t nIndexInPowerArray; uint32_t ReturnValue; };
+static_assert(offsetof(GetCurrentHealPower, ReturnValue) == 0x14, "GetCurrentHealPower layout (LE1)");
+struct DeriveBarType { void* oPower; uint8_t ReturnValue; uint8_t pad[7]; };
+#pragma pack(push, 4)
+struct DeriveBarPercentage { uint8_t eBehaviorType; uint8_t pad[3]; void* oPower; int32_t ReturnValue; };
+#pragma pack(pop)
+static_assert(offsetof(DeriveBarPercentage, oPower) == 0x04 && offsetof(DeriveBarPercentage, ReturnValue) == 0x0C, "DerivePowerBarPercentage layout (LE1)");
 static_assert(offsetof(BlackScreenHide, locals) == 0x04, "BlackScreen Hide layout (LE1)");
 // v0.19.13 (Track 3 item 4): UBioSFHandler_PartySelection_execFinalizeParty_Parms (+ the local oGV at 0x0C; room to spare),
 // UMassEffectGuiManager_execShowPartySelect_Parms (no return value in ME1; + locals), UBioSFManager_execGetPanelByTag_Parms

@@ -16,8 +16,11 @@
 #include "EngineHook.hpp"
 #include "GameState.hpp"
 #include "PortHooks.hpp"
+#include "PortSquad.hpp"
+#include "Network/NetManager.hpp"
 #include "PowerWheelRoute.hpp"
 #include "LevelKeep.hpp"
+#include "RankHelperLE2.hpp"
 #include "FireBlock.hpp"
 
 namespace ME3Coop {
@@ -37,6 +40,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         if (FireBlockLE2::Drop(object, function)) return;      // v0.19.67 (ME3 v0.18.47): the host's Shepard copy fires on our input
         if (ClientEndGameLE2::Drop(object, function)) return;  // v0.19.67 (ME3 v0.18.21 S2): a client's own game over
         if (LevelKeepLE2::IsWatched(fname) && LevelKeepLE2::HoldTriggerEvent(object, fname, parms)) return;   // v0.19.133
+        if (RankHelperLE2::HoldDeactivated(object, fname)) return;   // v0.21.81 (002404): the level-up helper stays after the Powers screen
         const bool wheelRoute = PowerWheelRoute::IsWatched(fname);    // v0.19.25 (item 7): power orders, casts, the wheel
         g_origProcessEvent(object, function, parms, result);
         PortHooks::After(object, fname, parms);                        // v0.19.11: the host's cutscene camera on a client
@@ -157,6 +161,35 @@ int s_derivedLogs = 0;
 
 static UObject* LocomotionModuleOf(EngineBridge& eb, APawn* p);   // v0.19.124 (O2), below
 
+// v0.21.84 (me2-qa 002432, 002449: after the host loaded an older save the client's own Miranda stood where the host's Jacob stood, and the
+// client's Jacob a few steps off; both games refused the other's move, as the spot was taken, until the player walked): once a world, in the
+// first 5 s of its puppets, when a copy's spot is taken by the squadmate we play and it hasn't moved, the two change places here: the copy is
+// lifted off its spot, ours goes there, the copy goes to its own. Our new position then goes to the host as always.
+static uint64_t s_swapEpoch = 0;
+static double s_swapFromMs = 0;
+static bool s_swapped = false;
+static bool SwapPlaces(APawn* copy, const FVector& spot, const FVector& at) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_swapped || !NetManager::Get().IsClient() || EngineBridge::NowMs() - s_swapFromMs > 5000.0) return false;
+    APawn* me = PortSquad::Get().PossessedPawn();
+    if (!me || me == copy || me != eb.PlayerPawn() || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_Henchman") || !eb.IsA(copy, "SFXPawn_Henchman")) return false;
+    const FVector mine = eb.Location(me);
+    const FVector d = mine - spot;
+    if (d.Size2D() > 90.0f || std::fabs(d.Z) > 120.0f || (spot - at).Size() > 800.0f || Field<FVector>(me, Actor_Velocity).Size2D() > 5.0f) return false;
+    s_swapped = true;   // one try a world
+    auto put = [&eb](APawn* p, float x, float y, float z) {
+        Parms::SetLocation l{ { x, y, z }, 0 };
+        return eb.Call(p, "SetLocation", "Actor", &l) && l.ReturnValue;
+    };
+    std::string how;
+    if (!put(copy, at.X, at.Y, at.Z + 300.0f) && !put(copy, at.X, at.Y, at.Z + 150.0f)) how = "no room above the copy";
+    else if (!put(me, at.X, at.Y, at.Z)) { how = "ours can't stand there"; put(copy, at.X, at.Y, at.Z); }
+    else if (!put(copy, spot.X, spot.Y, spot.Z)) { put(me, mine.X, mine.Y, mine.Z); put(copy, at.X, at.Y, at.Z); how = "the copy still can't stand at its spot"; }
+    COOP_EXPECT_MSG(how.empty(), "V284.swap", "our " + eb.NameWithNumber(me) + " and " + eb.NameWithNumber(copy) + " stay swapped: " + how);
+    if (how.empty()) Log("Puppet: our " + eb.NameWithNumber(me) + " stood on " + eb.NameWithNumber(copy) + "'s spot after the load: they changed places");
+    return how.empty();
+}
+
 bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const FRotator& rot, const FVector& velIn) {
     if (!pawn) return false;
     FVector vel = velIn;
@@ -239,6 +272,9 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
         }
     }
     if (m_puppetMode & 1) Field<uint8_t>(pawn, Actor_Physics) = Physics_Walking;
+    {   // v0.21.84 (SwapPlaces): when this world's first puppet was placed
+        if (WorldEpoch() != s_swapEpoch) { s_swapEpoch = WorldEpoch(); s_swapFromMs = NowMs(); s_swapped = false; }
+    }
     Parms::SetLocation loc{ { pos.X, pos.Y, pos.Z }, 0 };
     Call(pawn, "SetLocation", "Actor", &loc);
     // v0.21.61 (me2-qa 002124: after the host's goto teleported its Shepard 4146 units, the client's copy stopped 1132 units short and
@@ -254,7 +290,8 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
         const float off = (pos - at).Size();
         bool placed = false;
         float up = 0.0f;
-        if (off > 100.0f) {
+        const bool swapped = off > 100.0f && SwapPlaces(pawn, pos, at);
+        if (off > 100.0f && !swapped) {
             for (float dz : { 50.0f, 120.0f }) {
                 Parms::SetLocation l2{ { pos.X, pos.Y, pos.Z + dz }, 0 };
                 if (Call(pawn, "SetLocation", "Actor", &l2) && l2.ReturnValue) { placed = true; up = dz; break; }
@@ -262,7 +299,7 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
         }
         static std::unordered_map<APawn*, int> s_refusals;
         if (s_refusals.size() > 64) s_refusals.clear();
-        if (off > 100.0f && s_refusals[pawn] < 5) {
+        if (off > 100.0f && !swapped && s_refusals[pawn] < 5) {
             ++s_refusals[pawn];
             char line[200];
             snprintf(line, sizeof line, ": SetLocation refused at (%.0f %.0f %.0f), %.0f units from where it stands: %s", pos.X, pos.Y, pos.Z, off,

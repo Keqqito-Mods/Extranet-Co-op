@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Core/Log.hpp"
 #include "GameState.hpp"
@@ -321,6 +323,103 @@ bool ShaftCatch(APawn* me, double now) {
 }
 } // namespace
 
+// v0.21.191 (me1-qa 002273, n29 G.4: after the host left the Mako our Wrex was put beside the host's Shepard, but the host's other
+// squadmate Tali stayed hidden here for the rest of the run, 'DIVERGE ... hidden host=0 client=1'): our Mako is a mirror, so the game's
+// SquadExit never runs for any squad copy here; OutOfVehicle undid it only for the one we possess. From 1.5 s to 30 s after the host's
+// last Mako seat state, every other squad copy still in the vehicle's state (hidden, no physics, no world collision) within 3000 units
+// of the host's Shepard is shown with its world collision and walking physics back; its place comes from the host's snapshots.
+namespace {
+uint64_t s_unloadEpoch = 0;
+double s_unloadLastMs = 0;
+int s_unloadLogs = 0;
+// v0.21.203 (E2424-1, me1-qa 002424: the host got out and back in; Tali, whom UnloadOthers had shown, went back inside, but Wrex, whom this
+// client plays, stayed outside): our Mako is a mirror, so the game's SquadEnter never runs here. When the host's section starts, every
+// squad copy still visible goes into our Mako once, ours too (PortSquad hands it back in the same tick), as ClientFootBackIn does after
+// L; not one whose player is on foot. Waits (10 s at most) until our Shepard is the Mako and our squadmate is handed back.
+uint8_t s_sectionWas = 0;
+double s_boardUntilMs = 0;
+void SquadIntoMako() {
+    EngineBridge& eb = EngineBridge::Get();
+    PortSquad& squad = PortSquad::Get();
+    APawn* mako = squad.LocalShepard();
+    if (!mako || !eb.IsLiveObject(mako) || !eb.IsA(mako, "BioVehicleBase")) return;
+    const uint8_t me = NetManager::Get().MySlot();
+    if (squad.PossessedPawn() && !PortGame::OnFootInSpecial(me)) return;   // handed back first
+    s_boardUntilMs = 0;
+    const FVector at = eb.Location(mako);
+    const uint32_t footMask = MakoGunnerLE1::HostFootMask();
+    for (APawn* p : PortGame::SquadMembers()) {   // the squad only: a squadmate who just stands in the level stays
+        if (!p || p == mako || p == squad.PossessedPawn() || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !eb.IsA(p, "BioPawn")) continue;
+        const uint8_t id = PortGame::Identify(p);
+        if (!id || eb.IsA(p, "SFXPawn_Player") || eb.IsA(p, "BioVehicleBase")) continue;
+        if (Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden) continue;   // inside already, or parked
+        bool onFoot = false;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) onFoot = onFoot || (squad.ClaimOf(s) == id && (((footMask >> s) & 1u) || PortGame::OnFootInSpecial(s)));
+        if (onFoot) continue;
+        Parms::SetPhysics ph{ 0, {} };
+        eb.Call(p, "SetPhysics", "Actor", &ph);
+        Field<uint32_t>(p, Actor_CollideFlags) &= ~kCollideWorld;
+        Parms::SetCollision c{ 0, 0, 0 };
+        eb.Call(p, "SetCollision", "Actor", &c);
+        Parms::SetLocation sl{ { at.X, at.Y, at.Z }, 0 };
+        eb.Call(p, "SetLocation", "Actor", &sl);
+        Parms::SetBase sb{};
+        sb.NewBase = mako;
+        eb.Call(p, "SetBase", "Actor", &sb);
+        Parms::SetHidden h{ 1 };
+        eb.Call(p, "SetHidden", "Actor", &h);
+        const bool in = (Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden) != 0;
+        Log("FallGuardLE1: the host got in the Mako: " + eb.NameWithNumber(p) + " (" + eb.FNameToString(eb.TagOf(p)) + ") goes inside here too" + (in ? "" : " (SetHidden FAILED)"));
+    }
+}
+}
+static void UnloadOthers(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || !eb.InMission()) return;
+    const double since = MakoGunnerLE1::MsSinceHostInMako();
+    if (s_unloadEpoch != eb.WorldEpoch()) { s_unloadEpoch = eb.WorldEpoch(); s_unloadLogs = 0; s_sectionWas = 0; s_boardUntilMs = 0; }
+    // v0.21.202 (E2407-1, me1-qa 002407: the host's return-to-Normandy box is game mode GUI, so its seat state stopped and Tali and Wrex
+    // were put out of the Mako it still sat in): the host's section keeps "the Mako" through a menu or a box (PortSquad::HostTick), so
+    // nobody is unloaded before it ends
+    const uint8_t section = PortSquad::Get().HostSpecialMode();
+    if (section != s_sectionWas) { s_boardUntilMs = section ? now + 10000.0 : 0; s_sectionWas = section; }
+    if (section != 0) {
+        if (now < s_boardUntilMs && since < 1500.0) SquadIntoMako();
+        return;
+    }
+    if (since < 1500.0 || since > 30000.0 || now - s_unloadLastMs < 500.0) return;
+    s_unloadLastMs = now;
+    APawn* host = PortSquad::Get().LocalShepard();
+    if (!host || !eb.IsLiveObject(host)) return;
+    const FVector hostAt = eb.Location(host);
+    APawn* mine = PortSquad::Get().PossessedPawn();
+    for (APawn* p : eb.CollectPawns()) {
+        if (!p || p == mine || p == host || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !PortGame::Identify(p)) continue;
+        if (eb.IsA(p, "SFXPawn_Player") || eb.IsA(p, "BioVehicleBase")) continue;
+        const bool hidden = (Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden) != 0;
+        const uint8_t phys = Field<uint8_t>(p, Actor_Physics);
+        const uint32_t col = Field<uint32_t>(p, Actor_CollideFlags);
+        if (!hidden || phys != 0 || (col & kCollideWorld)) continue;
+        if ((eb.Location(p) - hostAt).Size() > 3000.0f) continue;
+        AActor* base = Field<AActor*>(p, Actor_Base);
+        if (base) { Parms::SetBase sb{}; eb.Call(p, "SetBase", "Actor", &sb); }
+        Field<uint32_t>(p, Actor_CollideFlags) |= kCollideWorld;
+        Parms::SetHidden h{ 0 };
+        eb.Call(p, "SetHidden", "Actor", &h);
+        Parms::SetPhysics ph{ Physics_Walking, {} };
+        eb.Call(p, "SetPhysics", "Actor", &ph);
+        const bool shown = !(Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden);
+        Parms::SetCollision sc{ 1, 1, 0 };
+        eb.Call(p, "SetCollision", "Actor", &sc);   // v0.21.203: SquadIntoMako turned it off
+        if (s_unloadLogs < 12) {
+            ++s_unloadLogs;
+            Log("FallGuardLE1: the host's " + eb.NameWithNumber(p) + " (" + eb.FNameToString(eb.TagOf(p)) + ") still had the Mako's state here " +
+                std::to_string(static_cast<int>(since)) + " ms after the host left it: " + (shown ? "shown" : "SetHidden FAILED") +
+                ", world collision and walking physics back" + (base ? ", off its base" : ""));
+        }
+    }
+}
+
 void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
@@ -336,6 +435,7 @@ void Tick() {
         }
     }
     CaughtCheck(now);   // v0.21.166 (B7)
+    UnloadOthers(now);  // v0.21.191 (G.4)
     APawn* me = PortSquad::Get().PossessedPawn();
     if (!me || !NetManager::Get().IsClient() || !eb.InMission() || !eb.IsLiveObject(me) || now < s_cooldownUntilMs) { s_lostSinceMs = 0; return; }
     if (ShaftCatch(me, now)) return;   // v0.21.127 (B7)

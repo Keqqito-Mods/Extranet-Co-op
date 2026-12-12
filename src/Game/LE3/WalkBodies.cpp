@@ -817,9 +817,10 @@ void WalkBodies::OnSessionEnded() {
     m_feedSlot = -1;
 }
 
-void WalkBodies::Tick() {
+// v0.21.64 (me3-qa 002452, R2452-1: a crash reading the old world's body in the first tick of a new world): from PreTick, before
+// the packet handlers, the queued tasks and the modules that tick before this one (the probes) can ask for a body
+void WalkBodies::ForgetOldWorld() {
     EngineBridge& eb = EngineBridge::Get();
-    const double now = EngineBridge::NowMs();
     if (eb.WorldEpoch() != m_epoch) {               // a new world destroyed every actor we held
         m_epoch = eb.WorldEpoch();
         m_followHold = false;                        // v0.18.63
@@ -834,6 +835,12 @@ void WalkBodies::Tick() {
         m_femaleSetTried = false;                    // v0.18.2: the loaded set may have gone with the world
         m_femaleSetFound = false;
     }
+}
+
+void WalkBodies::Tick() {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    ForgetOldWorld();
     const bool active = ComputeActive();
     if (active != m_active) {
         m_active = active;

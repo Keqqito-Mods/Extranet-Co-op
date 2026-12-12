@@ -50,10 +50,20 @@ int PortRevive::MedigelForVitals() const {
     return m < 0 ? -1 : static_cast<int>(std::floor(m + 0.001f));
 }
 
+// Host: how long he has left, -1 = no limit. ME1 v0.21.200 (me1-qa 002377: 'SHEPARD IS DOWN 43 S' over 'No medi-gel left', and he died
+// 3 s after going down): with no medi-gel the short grace counts, not the bleed-out.
+double PortRevive::LeftMs(double now) const {
+    double left = m_deadlineMs > 0 ? std::max(0.0, m_deadlineMs - now) : -1.0;
+    if (m_noMedigelSinceMs > 0) {
+        const double grace = std::max(0.0, m_noMedigelSinceMs + kNoMedigelGraceMs - now);
+        left = left < 0 ? grace : std::min(left, grace);
+    }
+    return left;
+}
+
 uint16_t PortRevive::BleedTenths() const {
-    if (!m_downed || m_deadlineMs <= 0) return 0;
-    const double left = (m_deadlineMs - EngineBridge::NowMs()) / 100.0;
-    return static_cast<uint16_t>(std::max(1.0, std::min(65535.0, left)));
+    const double left = m_downed ? LeftMs(EngineBridge::NowMs()) : -1.0;
+    return left < 0 ? 0 : static_cast<uint16_t>(std::max(1.0, std::min(65535.0, left / 100.0)));
 }
 
 void PortRevive::OnHostVitals(bool downed, int16_t medigel, uint16_t bleedTenths, float health) {
@@ -235,7 +245,8 @@ void PortRevive::FillSnapshot(GameSnapshot& s) const {
     NetManager& net = NetManager::Get();
     if (net.IsHost()) {
         s.hostDowned = m_downed;
-        s.bleedOutSeconds = m_downed && m_deadlineMs > 0 ? static_cast<float>(std::max(0.0, (m_deadlineMs - EngineBridge::NowMs()) / 1000.0)) : -1.0f;
+        const double left = m_downed ? LeftMs(EngineBridge::NowMs()) : -1.0;
+        s.bleedOutSeconds = left < 0 ? -1.0f : static_cast<float>(left / 1000.0);
         s.squadMedigel = m_downed ? MedigelForVitals() : -1;
         s.reviverDistance = m_downed ? (AnyHelperUp() ? 0.0f : -1.0f) : -1.0f;
         return;

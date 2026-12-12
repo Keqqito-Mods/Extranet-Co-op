@@ -14,6 +14,9 @@
 //   cover fake <action> [type] [s]         our pawn's sent flags say "in cover" with this action (type 1 standing, 2 low; 10 s)
 //   cover enter <pawn> [action]            the pawn into the nearest slot (as a copy would be), with the action
 //   cover goto [<pawn>]                    our pawn to the cover slot nearest to us (3000 units) or to <pawn>, facing it
+//   cover key [check]                      v0.21.73 (C2: a client's Use key took no cover, 002072): the cover key's own path for our pawn
+//                                          (BioPlayerController.TryAcquireCover, SFXGame.txt #13990): logs every gate it tests, calls it,
+//                                          and 0.3 s and 1.5 s later whether the pawn is in cover; `check` only logs the gates
 //   cover leave <pawn> | off
 // v0.21.47 (automation item 1, the people checklist's C1-C3: a copy out of cover, the wrong height or lean): each player's cover here
 // for StateNet (PortStateNet::RegisterExtra), "player<n>" Field::Cover: a = 0 none, 1 standing, 2 low (MidLevel); b = the cover
@@ -26,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -374,19 +378,83 @@ void ReportStateNet() {
 const bool s_snRegistered = (PortStateNet::RegisterExtra(&ReportStateNet), true);
 } // namespace
 
+// v0.21.73 (C2): what TryAcquireCover tests, in its order. Two of the tests are native (FindPlayerCover, CanPerformEnterCover), so only
+// asking them tells which one refuses a possessed squadmate.
+std::string AskBool(UObject* o, const char* fn, const char* cls) {
+    Parms::BoolReturn r{};
+    return EngineBridge::Get().Call(o, fn, cls, &r) ? (r.ReturnValue & 1u ? "1" : "0") : "?";
+}
+std::string FindCoverLine(UObject* pc, bool useRotation) {
+    EngineBridge& eb = EngineBridge::Get();
+    Parms::FindPlayerCover f{};
+    f.bUseRotation = useRotation ? 1u : 0u;
+    if (!eb.Call(pc, "FindPlayerCover", "BioPlayerController", &f)) return "the call FAILED";
+    if (!(f.ReturnValue & 1u)) return "none";
+    UObject* link = nullptr;
+    std::memcpy(&link, f.Link, sizeof(link));
+    char b[160];
+    snprintf(b, sizeof(b), "%s slots %d/%d pct %.2f", link && eb.IsLiveObject(link) ? Nm(link).c_str() : "?", f.LtSlotIdx, f.RtSlotIdx, f.LtToRtPct);
+    return b;
+}
+int ActionStateOf(APawn* p) {
+    UObject* beh = Field<UObject*>(p, BioPawn_Behavior);
+    return beh && EngineBridge::Get().IsLiveObject(beh) ? Field<uint8_t>(beh, BioPawnBehavior_ActionState) : -1;
+}
+APawn* s_keyPawn = nullptr;
+double s_keyMs = 0;
+int s_keyStep = 0;
+
+void CoverKey(bool call) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = eb.PlayerPawn();
+    UObject* pc = eb.PC();
+    if (!LiveBio(p) || !pc || !eb.IsA(pc, "BioPlayerController")) { Log("CoverLE2: key: no pawn or BioPlayerController of ours"); return; }
+    const int act = ActionStateOf(p);
+    UObject* weapon = Field<UObject*>(p, Pawn_Weapon);
+    Log("CoverLE2: key: " + Nm(p) + " (" + eb.Name(eb.ClassOf(p)) + "): controller state " + StateName(pc) + ", pawn state " + StateName(p) + ", game mode " +
+        std::to_string(eb.CurrentGameMode()) + ", action state " + std::to_string(act) + (act == 0 ? " (explore: the key only draws the weapon)" : act == 1 ? " (combat)" : " (?)") +
+        ", weapon " + (weapon && eb.IsLiveObject(weapon) ? Nm(weapon) : std::string("none")) + ", CoverRespectsRotation " +
+        ((Field<uint32_t>(pc, BioPlayerController_FlagsB7C) & BioPC_CoverRespectsRotation) ? "1" : "0"));
+    Log("CoverLE2: key: FindPlayerCover " + FindCoverLine(pc, false) + "; with rotation " + FindCoverLine(pc, true) + "; IsInAnimatedTransition " +
+        AskBool(p, "IsInAnimatedTransition", "BioPawn") + ", CanPerformEnterCover " + AskBool(pc, "CanPerformEnterCover", "BioPlayerController") +
+        ", IsPerformingBlockingAction " + AskBool(p, "IsPerformingBlockingAction", "BioPawn") + ", IsLocalPlayerController " +
+        AskBool(pc, "IsLocalPlayerController", "PlayerController"));
+    if (!call) return;
+    Parms::TryAcquireCover t{};
+    const bool ran = eb.Call(pc, "TryAcquireCover", "BioPlayerController", &t);
+    Log(std::string("CoverLE2: key: TryAcquireCover ") + (!ran ? "FAILED to run" : (t.ReturnValue & 1u) ? "returned 1" : "returned 0 (refused)") +
+        ", action state now " + std::to_string(ActionStateOf(p)));
+    s_keyPawn = p;
+    s_keyMs = EngineBridge::NowMs();
+    s_keyStep = ran ? 1 : 0;
+    s_epoch = eb.WorldEpoch();
+}
+
+void KeyTick(double now) {
+    if (!s_keyStep || now - s_keyMs < (s_keyStep == 1 ? 300.0 : 1500.0)) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != s_epoch || !LiveBio(s_keyPawn)) { Log("CoverLE2: key: the pawn is gone"); s_keyStep = 0; return; }
+    UObject* pc = eb.PC();
+    Log("CoverLE2: key: " + Nm(s_keyPawn) + (s_keyStep == 1 ? " 0.3 s" : " 1.5 s") + " later: " + (LinkOf(s_keyPawn) ? "IN COVER" : "NOT in cover") +
+        ", controller state " + (pc ? StateName(pc) : std::string("-")) + "; " + Bytes(s_keyPawn));
+    s_keyStep = s_keyStep == 1 ? 2 : 0;
+}
+
 void Probe(const std::string& arg, APawn* named) {
     EngineBridge& eb = EngineBridge::Get();
     char cmd[16] = {0}, who[64] = {0};
     const int n = std::sscanf(arg.c_str(), "%15s %63s", cmd, who);
     const std::string c0 = cmd;
     const double now = EngineBridge::NowMs();
-    const char* usage = "CoverLE2: probe: cover watch <pawn> [s] | fake <action> [type] [s] | enter <pawn> [action] | goto [<pawn>] | leave <pawn> | off";
+    const char* usage = "CoverLE2: probe: cover watch <pawn> [s] | fake <action> [type] [s] | enter <pawn> [action] | goto [<pawn>] | key [check] | leave <pawn> | off";
     if (c0 == "off") {
         s_watchUntilMs = s_fakeUntilMs = 0;
         s_watch = nullptr;
+        s_keyStep = 0;
         Log("CoverLE2: probe off");
         return;
     }
+    if (c0 == "key") { CoverKey(std::string(who) != "check"); return; }   // v0.21.73
     if (c0 == "fake") {
         int a = 0, t = CoverType_Standing;
         float s = 10.0f;
@@ -454,6 +522,7 @@ void Probe(const std::string& arg, APawn* named) {
 void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
+    KeyTick(now);   // v0.21.73
     if (s_fakeUntilMs > 0 && now >= s_fakeUntilMs) { s_fakeUntilMs = 0; Log("CoverLE2: fake cover ended"); }
     if (s_watchUntilMs > 0) {
         if (now >= s_watchUntilMs || !LiveBio(s_watch) || eb.WorldEpoch() != s_epoch) {

@@ -200,13 +200,16 @@ void SaveSync::HostTick() {
         if (m_reloadPending && mapKnown && eb.WorldSettled()) {
             m_reloadPending = false;
             if (SameNoCase(mapNow, m_lastWorldMap) && EngineBridge::IsCombatMissionMap(mapNow) && !m_announcedSinceReload) {
-                HostSaveInfo newest = NewestSaveOnDisk();
                 if (EarlyLoadAnnounced(EngineSaveInfo())) {
                     m_announcedSinceReload = true;
-                } else if (newest.valid) {
-                    newest.fromEngine = true;
-                    Log("SaveSync: host reloaded " + mapNow + " (death or checkpoint load); clients reload " + newest.career + "/" + newest.file);
-                    if (AnnounceSave(newest, SaveChangeKind::Loaded) && newest.writeTime > m_lastWriteTime) m_lastWriteTime = newest.writeTime;
+                } else if (const HostSaveInfo back = ResumedSaveInfo(); back.valid) {   // v0.21.63: was the newest on disk
+                    Log("SaveSync: host reloaded " + mapNow + " (death or checkpoint load); clients reload " + back.career + "/" + back.file);
+                    if (AnnounceSave(back, SaveChangeKind::Loaded) && back.writeTime > m_lastWriteTime) m_lastWriteTime = back.writeTime;
+                } else {
+                    Log("SaveSync: host reloaded " + mapNow + ", but which save isn't known; clients are not sent along");
+                    if (NetManager::Get().ConnectedClientCount() > 0)
+                        GameState::Get().SetStatus("The mod can't tell which save your game went back to, so the other players stay behind. "
+                                                   "Load a save from Load Game: they follow that.");
                 }
             } else if (SameNoCase(mapNow, m_lastWorldMap) && !m_announcedSinceReload) {
                 // v0.17.0 (P5.1, two-PC 23:16/23:17: the host loaded the save it had just made and nothing was announced:
@@ -216,7 +219,10 @@ void SaveSync::HostTick() {
                 // client), the engine-save check below sees "already announced" and stays silent, and
                 // the client keeps the old world. Announce the engine's save as loaded.
                 HostSaveInfo engine = EngineSaveInfo();
-                if (EarlyLoadAnnounced(engine)) {
+                const bool early = EarlyLoadAnnounced(engine);
+                if (!early)   // v0.21.63: CurrentSaveGame's file name doesn't follow the saves written since; a resume restores those
+                    if (const HostSaveInfo back = ResumedSaveInfo(); back.valid) engine = back;
+                if (early) {
                     m_announcedSinceReload = true;
                     m_lastSaveObj = obj;
                     m_lastSaveName = name;
@@ -293,6 +299,21 @@ void SaveSync::HostTick() {
 void SaveSync::OnLoadStarting(const std::string& career, uint8_t type, int32_t index) {
     NetManager& net = NetManager::Get();
     if (!net.IsHost() || !net.IsActive() || !EngineBridge::Get().IsOnGameThread()) return;
+    HostSaveInfo info;
+    std::string why;
+    if (!SaveFromDescriptor(career, type, index, info, why)) {
+        Log("SaveSync: a load starts, not announced early (" + why + "); announced when the world settles");
+        return;
+    }
+    Log("SaveSync: a load of " + career + "/" + info.file + " starts (the Load menu); clients are told now");
+    if (!AnnounceSave(info, SaveChangeKind::Loaded)) return;
+    m_earlyLoadPath = info.fullPath;
+    m_earlyLoadMs = EngineBridge::NowMs();
+    if (info.writeTime > m_lastWriteTime) m_lastWriteTime = info.writeTime;
+}
+
+// The file a save descriptor names (SFXEngine.SFXSaveDescriptor: career folder, type, number).
+bool SaveSync::SaveFromDescriptor(const std::string& career, uint8_t type, int32_t index, HostSaveInfo& info, std::string& why) {
     std::string file;
     if (type == Sdk::SaveGameType_Manual) {
         char b[32];
@@ -303,15 +324,15 @@ void SaveSync::OnLoadStarting(const std::string& career, uint8_t type, int32_t i
     }
     const std::wstring root = SaveRoot();
     if (file.empty() || root.empty() || !IsSafePathComponent(career)) {
-        Log("SaveSync: a load starts (career '" + career + "', type " + std::to_string(type) + ", index " + std::to_string(index) + "); not announced early (name unknown)");
-        return;
+        why = "career '" + career + "', type " + std::to_string(type) + ", index " + std::to_string(index) + ": name unknown";
+        return false;
     }
-    HostSaveInfo info;
+    info = HostSaveInfo{};
     info.fullPath = root + L"\\" + Widen(career) + L"\\" + Widen(file);
     uint32_t size = 0; FILETIME mt{};
     if (!StatFile(info.fullPath, size, mt)) {
-        Log("SaveSync: a load of " + career + "/" + file + " starts, but the file isn't there; announced when the world settles");
-        return;
+        why = career + "/" + file + " isn't there";
+        return false;
     }
     info.valid = true;
     info.fromEngine = true;
@@ -320,11 +341,57 @@ void SaveSync::OnLoadStarting(const std::string& career, uint8_t type, int32_t i
     info.sizeBytes = size;
     info.ageSeconds = AgeSeconds(mt);
     info.writeTime = (static_cast<uint64_t>(mt.dwHighDateTime) << 32) | mt.dwLowDateTime;
-    Log("SaveSync: a load of " + career + "/" + file + " starts (the Load menu); clients are told now");
-    if (!AnnounceSave(info, SaveChangeKind::Loaded)) return;
-    m_earlyLoadPath = info.fullPath;
-    m_earlyLoadMs = EngineBridge::NowMs();
-    if (info.writeTime > m_lastWriteTime) m_lastWriteTime = info.writeTime;
+    return true;
+}
+
+// v0.21.64 (me3-qa, the probe "manualsave <n>"): a new save made by hand in the current career, as the Save menu makes one
+// (SFXSFHandler_Save: bCanWriteSaveToStorage, then BioPlayerController.SaveGame(index); SFXGame.txt #15744). Never over a file.
+void SaveSync::ProbeManualSave(int32_t index) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto refuse = [](const std::string& why) { Log("SaveSync: manualsave refused: " + why); };
+    if (index < 1 || index > 9999) return refuse("give a save number, 1 to 9999");
+    char file[32];
+    snprintf(file, sizeof(file), "Save_%04d.pcsav", static_cast<int>(index));
+    UObject* engine = eb.SfxEngine();
+    Sdk::Parms::GetCurrentSaveDescriptor d{};
+    if (!engine || !eb.Call(engine, "GetCurrentSaveDescriptor", "SFXEngine", &d)) return refuse("the current career can't be read");
+    const std::string career = EngineBridge::FStringToUtf8(d.ReturnValue.Career);
+    const std::wstring root = SaveRoot();
+    if (career.empty() || root.empty() || !IsSafePathComponent(career)) return refuse("the current career is unknown ('" + career + "')");
+    const std::wstring path = root + L"\\" + Widen(career) + L"\\" + Widen(file);
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    const DWORD err = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    if (attr != INVALID_FILE_ATTRIBUTES) return refuse(career + "/" + file + " exists already");
+    if (err != ERROR_FILE_NOT_FOUND) return refuse(career + "/" + file + " can't be checked (error " + std::to_string(err) + ")");
+    std::string why;
+    if (!eb.CanSave(&why)) return refuse("the game's CanSave says no" + (why.empty() ? std::string() : " (" + why + ")"));
+    Field<uint32_t>(engine, Sdk::SFXEngine_FlagsDEC) |= Sdk::SFXEngine_bCanWriteSaveToStorage;
+    Sdk::Parms::SaveGameByIndex p{};
+    p.SaveIndex = index;
+    const bool ok = eb.Call(eb.PC(), "SaveGame", "BioPlayerController", &p);
+    Log("SaveSync: manualsave " + career + "/" + file + ": " + (ok ? "called (CanSave yes)" : "FAILED, BioPlayerController.SaveGame can't be called"));
+}
+
+// v0.21.63 (R2431-1, 002431: the host loaded an older save, died and pressed Resume; it came back in that save, the clients were
+// sent to the newer Quick Save): the game resumes the save it last loaded or wrote, not the newest on disk. SFXEngine keeps it:
+// LoadSaveFromCallback and SaveGameCallback both call SetCurrentSaveGame(Descriptor), and SFXEngine.ResumeGame asks
+// GetCurrentSaveDescriptor (SFXGame.txt #2746, #2762).
+HostSaveInfo SaveSync::ResumedSaveInfo() {
+    EngineBridge& eb = EngineBridge::Get();
+    HostSaveInfo info;
+    std::string why = "SFXEngine.GetCurrentSaveDescriptor can't be called";
+    Sdk::Parms::GetCurrentSaveDescriptor d{};
+    UObject* engine = eb.SfxEngine();
+    if (engine && eb.Call(engine, "GetCurrentSaveDescriptor", "SFXEngine", &d) &&
+        SaveFromDescriptor(EngineBridge::FStringToUtf8(d.ReturnValue.Career), d.ReturnValue.Type, d.ReturnValue.Index, info, why)) {
+        if (m_lastAnnounced.valid)
+            COOP_EXPECT_MSG(_wcsicmp(m_lastAnnounced.fullPath.c_str(), info.fullPath.c_str()) == 0, "V2163-1",
+                            "the game's current save is " + info.career + "/" + info.file + ", the last one loaded or written here was " +
+                            m_lastAnnounced.career + "/" + m_lastAnnounced.file);
+        return info;
+    }
+    Log("SaveSync: the game's current save isn't known (" + why + ")");
+    return HostSaveInfo{};
 }
 
 bool SaveSync::EarlyLoadAnnounced(const HostSaveInfo& engine) {

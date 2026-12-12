@@ -197,7 +197,7 @@ void PortSave::HostTick() {
         if (m_reloadPending && mapKnown && eb.WorldSettled()) {
             m_reloadPending = false;
             if (SameNoCase(mapNow, m_lastWorldMap) && eb.InMission() && !m_announcedSinceReload) {
-                HostSaveInfo newest = NewestSaveOnDisk();
+                HostSaveInfo newest = ReloadedSave();   // v0.21.82 (ME2, R2432-1): was the newest on disk
                 if (newest.valid) {
                     newest.fromEngine = true;
                     Log("PortSave: host reloaded " + mapNow + " (death or checkpoint load); clients reload " + newest.career + "/" + newest.file);
@@ -808,6 +808,48 @@ HostSaveInfo PortSave::EngineSaveInfo() {
 
     // 3. Fallback: newest .pcsav across careers (what v0.3.x always did).
     return NewestSaveOnDisk();
+}
+
+namespace PortGame {   // v0.21.82 (ME2): see PortGame.hpp
+static ReloadedSaveFn s_reloadedSave = nullptr;
+static bool s_holdIfReloadUnknown = false;
+void RegisterReloadedSave(ReloadedSaveFn fn, bool holdIfUnknown) { s_reloadedSave = fn; s_holdIfReloadUnknown = holdIfUnknown; }
+bool HoldIfReloadUnknown() { return s_holdIfReloadUnknown; }
+bool HasReloadedSave() { return s_reloadedSave != nullptr; }
+bool ReloadedSave(std::string& career, std::string& file) { return s_reloadedSave && s_reloadedSave(career, file); }
+} // namespace PortGame
+
+HostSaveInfo PortSave::ReloadedSave() {
+    HostSaveInfo newest = NewestSaveOnDisk();
+    if (!PortGame::HasReloadedSave()) {
+        Log("PortSave: this game doesn't name the save it went back to: the newest on disk is taken");
+        return newest;
+    }
+    std::string career, file;
+    const bool named = PortGame::ReloadedSave(career, file);
+    HostSaveInfo info;
+    const std::wstring root = SaveRoot();
+    const std::wstring c = Widen(career), f = Widen(file);
+    uint32_t size = 0; FILETIME mt{};
+    if (named && !root.empty() && IsSafePathComponent(career) && IsSafeSaveFileName(file) && IsCareerSave(c, f) && StatFile(root + L"\\" + c + L"\\" + f, size, mt)) {
+        info.valid = true;
+        info.career = career;
+        info.file = file;
+        info.fullPath = root + L"\\" + c + L"\\" + f;
+        info.sizeBytes = size;
+        info.ageSeconds = AgeSeconds(mt);
+        info.writeTime = (static_cast<uint64_t>(mt.dwHighDateTime) << 32) | mt.dwLowDateTime;
+    }
+    COOP_EXPECT_MSG(info.valid, "R2432.reloadedsave", "the save the game reloaded isn't known (" + (named ? career + "/" + file + " isn't on disk" : std::string("the game names none")) +
+                                                     "): " + (PortGame::HoldIfReloadUnknown() ? "nothing" : "the newest on disk") + " is announced");
+    if (!info.valid && PortGame::HoldIfReloadUnknown()) {   // v0.21.203 (ME1): not asked again for this reload
+        GameState::Get().SetStatus("The mod can't tell which save your game went back to, so the other players stay behind. Load a save: they follow that.");
+        return info;
+    }
+    if (!info.valid) return newest;
+    if (newest.valid && newest.fullPath != info.fullPath)
+        Log("PortSave: the host's game went back to " + career + "/" + file + ", not to the newest save on disk (" + newest.career + "/" + newest.file + ")");
+    return info;
 }
 
 HostSaveInfo PortSave::NewestSaveOnDisk() {

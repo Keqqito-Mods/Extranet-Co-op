@@ -1033,9 +1033,11 @@ void ClientShotsStop(double now) {
 }
 
 double s_hostStateMs = 0;   // v0.20.136: the last seat state from the host (sent every second while it drives)
+uint32_t s_hostStateFootMask = 0;   // v0.21.203
 void ClientFootBackIn(const char* why);
 void ClientState(const MakoGunnerPacket& p) {
     s_hostStateMs = EngineBridge::NowMs();
+    s_hostStateFootMask = p.targetNetId;
     const uint8_t me = NetManager::Get().MySlot();
     {   // v0.21.41 (G6): our on-foot bit
         const bool bit = me < 32 && ((p.targetNetId >> me) & 1u) != 0;
@@ -1307,6 +1309,7 @@ void Probe(const std::string& arg) {
 }
 
 // v0.20.136: ms since the host last said it drives the Mako (1e9 = never)
+uint32_t HostFootMask() { return s_hostStateFootMask; }
 double MsSinceHostInMako() { return s_hostStateMs > 0 ? EngineBridge::NowMs() - s_hostStateMs : 1e9; }
 
 } // namespace MakoGunnerLE1

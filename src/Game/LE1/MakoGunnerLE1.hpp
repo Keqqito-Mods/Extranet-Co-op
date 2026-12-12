@@ -24,6 +24,8 @@ void Tick();
 void Probe(const std::string& arg);
 // v0.20.136 (client): ms since the host's last seat state (it sends one every second while it drives the Mako); 1e9 = never
 double MsSinceHostInMako();
+// v0.21.203 (client): the players on foot while the host drives (bit = slot), from the host's last seat state
+uint32_t HostFootMask();
 
 } // namespace MakoGunnerLE1
 } // namespace ME3Coop

@@ -96,7 +96,12 @@ public:
     bool ShouldLockInput() const { return m_spectating || m_myVitals.downed || m_grabbed; }
     void SetGrabbed(bool on) { m_grabbed = on; }   // v0.8.0 item 27: an enemy holds our squadmate (SyncActions)
     // v0.4.9: host downed / client revive.
-    bool HostDowned() const { return m_hostDowned || m_hostVitals.downed; }
+    bool HostDowned() const { return m_hostDowned || (m_hostVitals.downed && !HostShepardDead()); }
+    // v0.21.61 (me3-qa 002401): client: the host's Shepard died for good (its mission failure screen). While he is down and can
+    // be revived the host holds him at 1 HP (min-1), so 0 health means dead.
+    bool HostShepardDead() const { return m_hostVitals.downed && m_hostVitals.health <= 0.01f; }
+    // v0.21.60: client: the host's Shepard's vitals as the player list shows them (null before the first packet)
+    const PlayerVitalsEntry* HostShepardVitals() const { return m_haveVitals[0] ? &m_allVitals[0] : nullptr; }
     bool MedigelReady() const { return m_unityPower != nullptr; }   // client: Unity is on our pawn's wheel
     float ReviverDistance() const { return m_reviverDistance; }      // host: nearest co-op player up, units (-1 none)
     // v0.6.0: seconds left before a downed host dies (-1 = no timer); the squad's medi-gel (-1 unknown).
@@ -241,7 +246,9 @@ private:
     // v0.5.0 downed pose and medi-gel revive (pointers valid within one world)
     APawn* m_ragdollShepard = nullptr;         // host: our Shepard, ragdolled while down
     APawn* m_ragdollPuppet = nullptr;          // client: the host's Shepard puppet, ragdolled while down
-    double m_reRagdollAtMs = 0;                 // v0.11.0: re-ragdoll a copy that got up while still down
+    double m_reRagdollAtMs = 0;                 // v0.11.0: re-ragdoll a copy that got up while still down (v0.21.60: the host too)
+    void KeepRagdollDown(APawn* shep, const char* who, double now);
+    bool m_stayDownChecked = false;             // host: V2160-1 checked for this down
     int m_reRagdollLogs = 0;
     // v0.6.0: Unity's ShouldUsePower refuses while the whole squad is at full health, and our copy of
     // the downed host is still full here: hold that copy at 1 HP (min-1 floor) while he is down.

@@ -1,5 +1,6 @@
 // v0.19.58 (ME2 B3): shared store credits. See StoreCredits.hpp.
 #include "StoreCredits.hpp"
+#include "MedigelLE2.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -307,12 +308,16 @@ void Register() {
     NetManager& net = NetManager::Get();
     net.RegisterHandler(PacketType::PurchaseRequest, [](uint8_t slot, const uint8_t* d, size_t) {
         PurchaseRequestPacket p; memcpy(&p, d, sizeof(p));
-        if (p.itemType != kItemTypeCredits || !NetManager::Get().IsHost()) return;
+        if (!NetManager::Get().IsHost()) return;
+        if (p.itemType == MedigelLE2::kItemTypeMedigel) { if (slot > 0 && slot < kMaxPlayers) MedigelLE2::HostRequest(slot); return; }   // v0.21.83
+        if (p.itemType != kItemTypeCredits) return;
         if (SafeString(p.item) == kUpgradeItem) HostBuyUpgrade(slot, p); else HostBuy(slot, p);
     });
     net.RegisterHandler(PacketType::PurchaseResult, [](uint8_t, const uint8_t* d, size_t) {
         PurchaseResultPacket p; memcpy(&p, d, sizeof(p));
-        if (NetManager::Get().IsClient()) ClientResult(p);
+        if (!NetManager::Get().IsClient()) return;
+        if (p.itemType == MedigelLE2::kItemTypeMedigel) { MedigelLE2::ClientResult(p); return; }   // v0.21.83
+        ClientResult(p);
     });
 }
 } // namespace

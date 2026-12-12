@@ -46,9 +46,13 @@ void SquadManager::SetRagdoll(APawn*& slot, APawn* pawn, bool on, const char* wh
     EngineBridge& eb = EngineBridge::Get();
     if (on) {
         if (slot == pawn || !pawn) return;
+        // v0.21.60 (me3-qa 002393: the host's Shepard stood up again after ~1 s while still down): without this flag the
+        // ragdoll doesn't enter the game's InRagdoll state, whose timer stands him up.
+        Field<uint32_t>(pawn, Pawn_Flags578) &= ~Pawn_bEnableRagdollRecovery;
         Parms::BoolReturn r{};
         const bool called = eb.Call(pawn, "InitRagdoll", "BioPawn", &r);
         slot = pawn;   // even if refused: don't retry every frame
+        m_reRagdollAtMs = EngineBridge::NowMs() + 1000.0;
         Log(std::string("SquadManager: ") + who + " falls (InitRagdoll " + (called && r.ReturnValue ? "ok" : "refused") + ")");
         return;
     }
@@ -58,11 +62,24 @@ void SquadManager::SetRagdoll(APawn*& slot, APawn* pawn, bool on, const char* wh
     if (std::find(m_pawns.begin(), m_pawns.end(), p) == m_pawns.end()) return;   // gone with its world
     std::string how;
     eb.EndRagdoll(p, &how);                      // v0.7.1: TermRagdoll alone was refused (Cowork)
+    Field<uint32_t>(p, Pawn_Flags578) |= Pawn_bEnableRagdollRecovery;   // v0.21.60: BioPawn's default (SFXGame Default__BioPawn)
     Log(std::string("SquadManager: ") + who + " gets up (" + how + ")");
     // The host's transforms were skipped while he lay down: snap the copy back to them now.
     TransformSample s;
     if (p != m_ragdollShepard && NetManager::Get().IsClient() && !m_remote[0].Empty() && m_remote[0].Sample(EngineBridge::NowMs(), s))
         eb.ApplyPuppetTransform(p, FVector(s.pos[0], s.pos[1], s.pos[2]), FRotator(0, s.yaw, 0), FVector(s.vel[0], s.vel[1], s.vel[2]));
+}
+
+// v0.11.0 (two-PC: on the client Shepard got up at once while still down), v0.21.60 for the host's own Shepard too: a ragdoll
+// the game had already started when he went down (a knockdown) still has its own recovery running. Lay him down again.
+void SquadManager::KeepRagdollDown(APawn* shep, const char* who, double now) {
+    if (now < m_reRagdollAtMs || Field<uint8_t>(shep, Actor_Physics) == Physics_RigidBody) return;
+    m_reRagdollAtMs = now + 1000.0;
+    Field<uint32_t>(shep, Pawn_Flags578) &= ~Pawn_bEnableRagdollRecovery;
+    Parms::BoolReturn r{};
+    EngineBridge::Get().Call(shep, "InitRagdoll", "BioPawn", &r);
+    if (m_reRagdollLogs++ < 3) Log(std::string("SquadManager: ") + who + " got up while still down; down again (InitRagdoll " +
+                                   (r.ReturnValue ? "ok" : "refused") + ")");
 }
 
 void SquadManager::ResetReviveWorldPointers() {
@@ -74,6 +91,7 @@ void SquadManager::ResetReviveWorldPointers() {
     m_unityPower = nullptr;
     m_unityAddedByUs = false;
     m_min1Pawn = nullptr;
+    m_killedPawn = nullptr;                      // v0.21.62: the new Shepard can sit at the dead one's address
     m_reviverDistance = -1.0f;
     if (m_hostDowned) {          // the world reloaded under us (e.g. everyone down): nothing left to restore
         m_hostDowned = false;
@@ -142,6 +160,7 @@ void SquadManager::HostDownedTick(double now) {
         m_hostDowned = true;
         m_allDownSinceMs = 0;
         m_downedSinceMs = now;
+        m_stayDownChecked = false;
         eb.SetInputLocked(true);
         if (GameState::Get().Settings().downedRagdoll.load()) SetRagdoll(m_ragdollShepard, shep, true, "Shepard");
         const int bleed = GameState::Get().Settings().bleedOutSeconds.load();
@@ -151,6 +170,14 @@ void SquadManager::HostDownedTick(double now) {
         return;
     }
     if (h > kDownedHealth) eb.SetHealth(shep, 1.0f);   // stay down until revived (no regen)
+    if (m_ragdollShepard == shep) {
+        if (!m_stayDownChecked && now - m_downedSinceMs >= 8000.0) {   // the game's own recovery takes ~4 s
+            m_stayDownChecked = true;
+            COOP_EXPECT_MSG(Field<uint8_t>(shep, Actor_Physics) == Physics_RigidBody, "V2160-1",
+                            "our downed Shepard isn't a ragdoll 8 s into the down");
+        }
+        KeepRagdollDown(shep, "Shepard", now);
+    }
 
     // v0.6.0 bleed-out: nobody revived him in time; same ending as everyone down.
     const int bleed = GameState::Get().Settings().bleedOutSeconds.load();
@@ -297,7 +324,7 @@ void SquadManager::ClientReviveTick(double now) {
     const bool hostDown = m_hostVitals.downed != 0;
     // v0.8.1 (user decision 2026-10-15): no in-person revive; Unity (medi-gel) is the only way.
     // v0.8.1: one medi-gel request per down episode; reset once the host is up again.
-    if (!hostDown && !OtherPlayerDown()) { m_reviveSentThisDown = false; m_reviveRetryAtMs = 0; }
+    if (HostShepardDead() || (!hostDown && !OtherPlayerDown())) { m_reviveSentThisDown = false; m_reviveRetryAtMs = 0; }
     else if (m_reviveSentThisDown && m_reviveRetryAtMs > 0 && now >= m_reviveRetryAtMs) {
         m_reviveRetryAtMs = 0;                       // still down 5 s later: one retry
         Log("SquadManager: someone is still down 5 s after our medi-gel; asking once more");
@@ -314,15 +341,8 @@ void SquadManager::ClientReviveTick(double now) {
     } else if (!wantRagdoll && m_ragdollPuppet) {
         SetRagdoll(m_ragdollPuppet, nullptr, false, "Shepard's puppet");
         // Snap back to the host's position right away (we skipped his transforms while he lay down).
-    } else if (wantRagdoll && m_ragdollPuppet == shep && Field<uint8_t>(shep, Actor_Physics) != Physics_RigidBody &&
-               now >= m_reRagdollAtMs) {
-        // v0.11.0 (two-PC: on the client Shepard got up at once while still down): the copy has no Downed
-        // state to hold it, so the game's ragdoll recovery stands it up once it settles. Lay it down again.
-        m_reRagdollAtMs = now + 1000.0;
-        Parms::BoolReturn r{};
-        EngineBridge::Get().Call(shep, "InitRagdoll", "BioPawn", &r);
-        if (m_reRagdollLogs++ < 3) Log(std::string("SquadManager: Shepard's puppet got up while the host is still down; down again (InitRagdoll ") +
-                                       (r.ReturnValue ? "ok" : "refused") + ")");
+    } else if (wantRagdoll && m_ragdollPuppet == shep) {
+        KeepRagdollDown(shep, "Shepard's puppet", now);
     }
 
     UpdateShepardCopyHealth(shep, hostDown && shep && shep != m_possessed);
@@ -409,6 +429,7 @@ static UObject* FindPowerOfClass(APawn* pawn, UClass* cls) {
 void SquadManager::UpdateMedigel(double now) {
     EngineBridge& eb = EngineBridge::Get();
     // v0.9.0 (5.1): Unity also revives other players' downed squadmates (medi-gel only, as the base game).
+    if (HostShepardDead()) { DropMedigel("the host's Shepard died"); return; }   // v0.21.61: the host refuses every revive now
     const bool someoneDown = m_hostVitals.downed || OtherPlayerDown();
     const bool want = someoneDown && m_possessed && !m_myVitals.downed && GameState::Get().Settings().medigelRevive.load();
     if (!want) { DropMedigel(someoneDown ? "can't revive now" : "nobody is down"); return; }

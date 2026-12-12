@@ -138,6 +138,9 @@ constexpr uint32_t Pawn_bCanPickupInventory = 0x00000040;   // v0.13.0 (stage 9 
 constexpr uint32_t Pawn_bCanMantle = 0x40000000, Pawn_bCanClimbUp = 0x80000000;                         // at 0x574
 constexpr uint32_t Pawn_bCanSwatTurn = 0x00000002, Pawn_bCanLeap = 0x00000004, Pawn_bCanCoverSlip = 0x00000008;   // at 0x578
 static_assert(Pawn_Flags574 + 4 == Pawn_Flags578, "the two traversal flag words are adjacent");
+// v0.21.60 (me3-qa 002393): Engine_classes.h APawn m_bEnableRagdollRecovery. BioPawn.OnEnterRagdoll (SFXGame #11452) enters the
+// state InRagdoll, which stands the pawn up after 1 s (#11474 -> RagdollRecovery), only while it is on.
+constexpr uint32_t Pawn_bEnableRagdollRecovery = 0x80000000;   // at 0x578
 constexpr uint32_t Pawn_bNoWeaponFiring = 0x00010000;
 // v0.18.87 (QA 000909: a host cast replayed right after the copy left cover ended at once): Engine_classes.h APawn bit fields at 0x574
 constexpr uint32_t Pawn_bWantsToCrouch = 0x00000020, Pawn_bIsCrouched = 0x00000040;   // at 0x574
@@ -852,6 +855,8 @@ enum DoorState : uint8_t { EDS_Closed = 0, EDS_Open, EDS_Hackable, EDS_PlotLocke
 
 // --- SFXGame.SFXSaveGame / SFXEngine ------------------------------------------------
 constexpr size_t SFXEngine_CurrentSaveGame = 0x0D48;
+constexpr size_t SFXEngine_FlagsDEC = 0x0DEC;              // USFXEngine (SFXGame_classes.h): CopySaveToSkynet ... bCanWriteSaveToStorage 0x10
+constexpr uint32_t SFXEngine_bCanWriteSaveToStorage = 0x00000010;
 constexpr size_t SaveGame_Filename = 0x0384;       // FString
 constexpr size_t SaveGame_HenchmanRecords = 0x0424;// TArray<FHenchmanSaveRecord>
 constexpr size_t HenchmanRecord_Stride = 0x007C;
@@ -1459,7 +1464,15 @@ struct LoadSaveFromCallback { FSaveDescriptorRaw Descriptor; TArrayRaw Careers; 
 static_assert(offsetof(LoadSaveFromCallback, Careers) == 0x28 && offsetof(LoadSaveFromCallback, Flags) == 0x54 &&
               offsetof(LoadSaveFromCallback, Action) == 0x58, "SFXSaveGameCommandEventArgs layout");
 constexpr uint32_t SaveCommandArgs_bSuccess = 0x00000001;
+struct GetCurrentSaveDescriptor { FSaveDescriptorRaw ReturnValue; };   // v0.21.63: SFXEngine, native (SFXGame_f_structs.h)
 static_assert(sizeof(ScriptDelegate) == 0x10, "FScriptDelegate layout");
+// v0.21.64: BioPlayerController.SaveGame(int SaveIndex, optional delegate Callback) (SFXGame_f_structs.h)
+struct SaveGameByIndex { int32_t SaveIndex; FScriptDelegateRaw Callback; uint8_t locals[0x2C]; };   // local SFXSaveDescriptor at 0x14
+static_assert(offsetof(SaveGameByIndex, Callback) == 0x04 && offsetof(SaveGameByIndex, locals) == 0x14, "BioPlayerController.SaveGame layout");
+// v0.21.65: BioPlayerController.SetCinematicMode (SFXGame_f_structs.h ABioPlayerController_execSetCinematicMode_Parms; locals to 0x4C)
+struct SetCinematicMode { uint32_t bInCinematicMode, bHidePlayer, bAffectsHUD, bAffectsMovement, bAffectsTurning, bAffectsButtons;
+                          void* SFXAction; uint8_t locals[0x30]; };
+static_assert(offsetof(SetCinematicMode, SFXAction) == 0x18 && offsetof(SetCinematicMode, locals) == 0x20, "BioPlayerController.SetCinematicMode layout");
 
 // v0.4.4: Kismet event mirroring (Engine_f_structs.h SequenceEvent.CheckActivate)
 // v0.18.74 (O3): USeqEvent_TakeDamage_execHandleDamage_Parms

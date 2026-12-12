@@ -26,6 +26,7 @@ using namespace Sdk;
 
 static constexpr double kSnapshotIntervalMs = 100.0;
 static constexpr double kReconcileIntervalMs = 250.0;
+static constexpr double kDeathResendMs = 1500.0;       // v0.21.198: how long the host goes on sending a death whose body left the pawn list
 static constexpr double kOrphanGraceMs = 3000.0;
 static constexpr double kRebindAfterMs = 2000.0;
 static constexpr float kRebindDistance = 500.0f;
@@ -370,6 +371,7 @@ void PortCombat::Tick() {
         m_allPawnIds.clear();
         m_lastSent.clear();
         m_leftLogged.clear();
+        m_recentDeaths.clear();
         m_factoryByPoint.clear();
         m_factoryPending.clear();
         m_aiRestores.clear();
@@ -405,28 +407,64 @@ void PortCombat::HostTick(double now) {
     }
 }
 
-void PortCombat::SendSnapshot(double now) {
+void PortCombat::FillEntry(uint32_t id, APawn* pawn, EnemySnapshotEntry& e) const {
     EngineBridge& eb = EngineBridge::Get();
+    e.netID = id;
+    const FVector l = eb.Location(pawn), v = eb.Velocity(pawn);
+    e.posX = l.X; e.posY = l.Y; e.posZ = l.Z;
+    e.velX = v.X; e.velY = v.Y; e.velZ = v.Z;
+    e.yaw = eb.Rotation(pawn).Yaw;
+    e.health = eb.GetHealth(pawn);
+    e.healthMax = eb.GetMaxHealth(pawn);
+    e.shields = eb.GetShields(pawn);
+    e.shieldsMax = eb.GetMaxShields(pawn);
+    if (eb.IsDownOrDead(pawn)) e.flags |= EnemyFlags::Dead;
+    if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;
+    if (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;
+}
+
+// v0.21.198 (me1-qa 002351: BioPawn_13 stayed alive on the client for 17 s): the game takes a dead pawn out of WorldInfo.PawnList 49-214 ms
+// after its death (27 host kills in the logs), so a death rode on one or two unreliable snapshots, or on none when it came right after one.
+// A pawn of our last snapshot that is gone from this one and dead is sent as dead for kDeathResendMs more, from what it was when it left
+// (the body isn't read again: it may be destroyed meanwhile).
+void PortCombat::NoteDeaths(const std::unordered_map<uint32_t, APawn*>& index, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    PortSquad& sq = PortSquad::Get();
+    for (auto it = m_recentDeaths.begin(); it != m_recentDeaths.end();)
+        it = (now >= it->second.untilMs || index.count(it->first)) ? m_recentDeaths.erase(it) : std::next(it);
+    for (const auto& [p, id] : m_lastSent) {
+        if (index.count(id) || m_recentDeaths.count(id)) continue;
+        if (!p || !eb.IsLiveObject(p) || !eb.IsA(p, "BioPawn")) continue;
+        const bool going = eb.IsPendingKill(p);   // being destroyed: fields only, no script on it (me2-code)
+        if (going ? !eb.IsDead(p) : !eb.IsDownOrDead(p)) continue;
+        if (p == eb.PlayerPawn() || sq.IsPlayerPawn(p) || sq.Identify(p) != 0 || PortGame::IsPartyPawn(p)) continue;   // the squad has its own sync
+        RecentDeath d;
+        if (going) {
+            const FVector l = eb.Location(p);
+            d.entry.netID = id;
+            d.entry.posX = l.X; d.entry.posY = l.Y; d.entry.posZ = l.Z;
+            d.entry.yaw = eb.Rotation(p).Yaw;
+        } else {
+            FillEntry(id, p, d.entry);
+        }
+        d.entry.flags |= EnemyFlags::Dead;
+        d.untilMs = now + kDeathResendMs;
+        m_recentDeaths.emplace(id, d);
+    }
+}
+
+void PortCombat::SendSnapshot(double now) {
     auto index = BuildLocalIndex();
+    NoteDeaths(index, now);   // v0.21.198: before LogLeftSnapshot renews m_lastSent
     LogLeftSnapshot(index);   // v0.19.22: why a pawn left it
     std::vector<EnemySnapshotEntry> entries;
     entries.reserve(index.size());
     for (auto& [id, pawn] : index) {
         EnemySnapshotEntry e{};
-        e.netID = id;
-        const FVector l = eb.Location(pawn), v = eb.Velocity(pawn);
-        e.posX = l.X; e.posY = l.Y; e.posZ = l.Z;
-        e.velX = v.X; e.velY = v.Y; e.velZ = v.Z;
-        e.yaw = eb.Rotation(pawn).Yaw;
-        e.health = eb.GetHealth(pawn);
-        e.healthMax = eb.GetMaxHealth(pawn);
-        e.shields = eb.GetShields(pawn);
-        e.shieldsMax = eb.GetMaxShields(pawn);
-        if (eb.IsDownOrDead(pawn)) e.flags |= EnemyFlags::Dead;
-        if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;
-        if (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;
+        FillEntry(id, pawn, e);
         entries.push_back(e);
     }
+    for (const auto& [id, d] : m_recentDeaths) entries.push_back(d.entry);   // v0.21.198 (none is in the index)
     m_stats.tracked = static_cast<int>(entries.size());
     const uint32_t seq = ++m_snapshotSeq;
     const size_t chunks = std::max<size_t>(1, (entries.size() + kMaxEnemiesPerPacket - 1) / kMaxEnemiesPerPacket);
@@ -625,6 +663,16 @@ void PortCombat::HandlePowerRequest(uint8_t slot, const PowerCastRequestPacket& 
         eb.SetAIEnabled(comp, true);
         ok = PortGame::OrderPower(comp, found->name, target, &how);
         m_aiRestores.push_back({ comp, EngineBridge::NowMs() + kAIRestoreDelayMs, eb.WorldEpoch() });
+    }
+    // ME2 v0.21.68 (me2-qa 002269, V267-2): a request with no target logs its spot's distance from our copy of the caster (ME1 v0.21.189
+    // moved far camera spots to the caster's front: 1500 units, or a camera spot within 3000)
+    // (a log line of its own: the reply's reason shows on the client)
+    if (!target) {
+        const FVector at(p.targetX, p.targetY, p.targetZ);
+        char sb[200];
+        std::snprintf(sb, sizeof sb, "PortCombat: Player %d power %s has no target here; its spot is %.0f units from %s",
+                      static_cast<int>(slot) + 1, want.c_str(), (at - eb.Location(comp)).Size(), eb.NameWithNumber(comp).c_str());
+        Log(sb);
     }
     reply(ok, how + (target ? " on " + eb.NameWithNumber(target) + " [id " + std::to_string(p.targetNetID) + "]"
                             : p.targetNetID ? " [asked for id " + std::to_string(p.targetNetID) + ", not here or down]" : std::string()));
@@ -1012,7 +1060,8 @@ void PortCombat::LogLeftSnapshot(const std::unordered_map<uint32_t, APawn*>& ind
             LevelState(st) + "), " + (eb.IsPendingKill(p) ? "being destroyed" : inWorld ? "still in the world" :
                                       st == 0 ? "out of the world (its room was unloaded; the object waits for garbage collection)" : "out of the world") +
             ((Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden) ? ", hidden" : "") +
-            (inWorld && eb.ControllerOf(p) ? "" : ", no controller"));
+            (inWorld && eb.ControllerOf(p) ? "" : ", no controller") +
+            (m_recentDeaths.count(id) ? ", dead: sent as dead for 1.5 s more" : ""));
     }
     m_lastSent.swap(now);
 }
@@ -1288,6 +1337,28 @@ void PortCombat::ClientTick(double now) {
             r.haveApplied = true;
             r.appliedPawn = pawn;
         }
+#if ME_GAME == 1
+        // ME1 v0.21.193 (me1-qa 002288: the host sent 0 shields for an END80 krogan and we applied 0, yet our copy read 4.5-16.8 between
+        // the 250 ms writes; the host's shield stayed down (an Overload there knocks it offline; ours never had that cast), ours regrew
+        // each tick, and a client hit on it was measured as shield damage the host's 0 shields couldn't take): every tick between the
+        // writes, a copy whose shields rose above the host's last value and above what we applied is put back to the host's value. The
+        // baseline moves with it, so it isn't read as damage or as a gain.
+        else if (r.haveApplied && r.appliedPawn == pawn && r.shields >= 0 && !friendly) {
+            const float shNow = eb.GetShields(pawn);
+            if (shNow > r.shields + kDamageEpsilon && shNow > r.appliedShields + kDamageEpsilon) {
+                eb.SetShields(pawn, r.shields);
+                const float got = eb.GetShields(pawn);
+                r.appliedShields = got >= 0 ? got : r.shields;
+                static int s_regenLogs = 0;
+                if (s_regenLogs < 20 && DueLog(id)) {
+                    ++s_regenLogs;
+                    char line[200];
+                    snprintf(line, sizeof(line), " (host %u): its shields regrew here to %.1f while the host's are %.1f: put back (now %.1f)", id, shNow, r.shields, got);
+                    Log("PortCombat: " + eb.NameWithNumber(pawn) + line);
+                }
+            }
+        }
+#endif
     }
     for (auto it = m_puppets.begin(); it != m_puppets.end();) {
         if (still.count(*it)) { ++it; continue; }
@@ -1428,6 +1499,25 @@ void PortCombat::PlayOwnOnYes(const std::string& power, bool success) {
     PortCastFx::Get().PlayOwn(me, power, lookAt);
 }
 #endif
+
+// ME1 v0.21.192 (me1-qa 002280: the client's copy of an END80 krogan held 10.7 shields for 73 s while the host's had 0, though the
+// reconcile writes the host's shields every 250 ms): the id, the host's last values for it and their age, what we last applied, puppet
+std::string PortCombat::NetHealthLine(APawn* pawn) {
+    if (!pawn) return "no pawn";
+    const uint32_t id = NetIdOf(pawn);
+    char b[300];
+    auto it = m_remote.find(id);
+    if (it == m_remote.end()) {
+        snprintf(b, sizeof(b), "id %u: no host entry (%s)", id, IsAuthorityPawn(pawn) ? "a host pawn" : "not a host pawn");
+        return b;
+    }
+    const RemoteEnemy& r = it->second;
+    snprintf(b, sizeof(b), "id %u: host %.1f/%.1f health, %.1f/%.1f shields, %.0f ms ago%s%s; applied %s%.1f health %.1f shields%s; %s",
+             id, r.health, r.healthMax, r.shields, r.shieldsMax, EngineBridge::NowMs() - r.lastSeenMs, r.dead ? ", dead" : "", r.hidden ? ", hidden" : "",
+             r.haveApplied ? "" : "(none yet) ", r.appliedHealth, r.appliedShields, r.appliedPawn == pawn ? "" : " (to another pawn)",
+             m_puppets.count(pawn) ? "puppet" : m_hidden.count(pawn) ? "hidden by us" : "not a puppet");
+    return b;
+}
 
 void PortCombat::ProbeList() {
     EngineBridge& eb = EngineBridge::Get();
