@@ -59,6 +59,7 @@ public:
     const std::vector<SquadmateID>& Available() const { return m_available; }
     bool IsPossessing() const { return m_possessed != nullptr; }
     APawn* PossessedPawn() const { return m_possessed; }
+    APawn* HostShepardPuppet() const { return m_hostShepardPuppet; }   // v0.21.70 (WorldSync's streaming keep): client only
     APawn* OriginalShepard() const { return m_originalShepard; }   // client: our own Shepard while possessing
     bool IsLivePawn(const APawn* p) const { return p && std::find(m_pawns.begin(), m_pawns.end(), p) != m_pawns.end(); }
     APawn* FindCompanion(SquadmateID id);          // live pawn in the current world, or nullptr
@@ -394,6 +395,14 @@ private:
     // played squadmate or any copy of one. Done here as the game does it for Shepard (the weapon goes, the asked one is drawn).
     void HeavyPutDownTick(double now);
     double m_heavyPutDownMs = 0;
+    // v0.21.71 (me3-qa 002685: Liara T-posed with the Firestorm; after her pistol's holster her mesh held 4 sets and no CB_Draw /
+    // CB_Idle, Garrus's held the rifle sets (MY_DYN_HMM_CB_Rifle*, CB_RifleDraw) and played it): a squadmate holding a heavy weapon
+    // with no CB_Draw or CB_Idle gets the rifle sets of another squadmate or of Shepard (BioPawn.AddAnimSet, the game's own call)
+    void HeavyAnimTick(double now);
+    bool GravityFix(double now);              // v0.21.72: m_fGravityScaling 0 left by ResetToIdle on the pawn we play
+    int m_gravityFixLogs = 0;
+    double m_heavyAnimNextMs = 0;
+    std::vector<std::pair<APawn*, UObject*>> m_heavyAnimDone;   // (pawn, weapon) already given sets or found without a donor
     // v0.18.106 (WORKLIST_2026-11-10 S2): PHYS_Falling with no movement (Garrus in KroGru, 21:35-21:36 on 9 Nov)
     double m_fallStuckSinceMs = 0, m_fallFixMs = 0;
     FVector m_fallLoc{};
@@ -493,6 +502,10 @@ private:
     // 150 units is logged when it lands)
     FVector m_actionFrom;
     double m_actionAtMs = 0;
+    double m_drawEndedFor = 0;                  // v0.21.69: the draw (custom action 12) ended by hand, by its start time
+    double m_drawStartLogFor = 0;               // v0.21.70: the draw whose anim sets were logged at its start
+    int m_drawEndLogs = 0;
+    void EndStuckDraw(APawn* me, double now);   // v0.21.69
     bool m_wasFalling = false;
     FVector m_fallFrom;
     double m_fallAtMs = 0;

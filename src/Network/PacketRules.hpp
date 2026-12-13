@@ -198,6 +198,8 @@ inline PacketRule GetPacketRule(PacketType t) {
             return { FromHost, sizeof(GalaxyActionResultPacket), sizeof(GalaxyActionResultPacket), false };
         case PacketType::OwnVehicleState:   // ME2 512: the host's copy of a client's own vehicle
             return { FromHost, sizeof(OwnVehicleStatePacket), sizeof(OwnVehicleStatePacket), false };
+        case PacketType::HostMissionFailed: // ME2 519: the host's mission-failed screen, on or left
+            return { FromHost, sizeof(HostMissionFailedPacket), sizeof(HostMissionFailedPacket), false };
         case PacketType::ShepardLook:       // ME1 511: the host's Shepard's armour and helmet
             return { FromHost, sizeof(ShepardLookPacket), sizeof(ShepardLookPacket), false };
         case PacketType::GalaxyNotice:      // ME1/ME2 515: a galaxy-map message the host's game showed

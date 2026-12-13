@@ -21,6 +21,9 @@
 #include "PortWorld.hpp"
 #include "PortStateNet.hpp"
 #include "StateNet.hpp"
+#if ME_GAME == 1
+#include "DownPoseLE1.hpp"   // v0.21.224 (src/Game/LE1)
+#endif
 
 namespace ME3Coop {
 
@@ -1616,6 +1619,8 @@ void PortSquad::ApplyRemoteTransforms(double now) {
             // v0.21.59 (me1-qa 001576): our scene's player group plays on our copy of the host's Shepard now (EngineBridgeGame's
             // player group swap); while that matinee moves it, the host's transforms wait
             if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortGame::IsCinematicMode(eb.CurrentGameMode())) continue;
+            // v0.21.224 (DownPoseLE1): while our copy of the downed host's Shepard lies in its ragdoll, the host's transforms wait
+            if (DownPoseLE1::HoldsTransforms(pawn)) continue;
 #endif
         } else {
             pawn = FindCompanion(m_claims[slot]);

@@ -124,6 +124,15 @@ private:
     // v0.16.8: loadsave waits until the game thread has run this long (the 01:11 failure was 0.05 s after it started)
     static constexpr double kLoadWarmupMs = 5000.0;
     double m_loadAtMs = 0;
+    // v0.21.69 (me3-qa 002669: the user's client reached Tuchanka before the host; on Runt the host always loads first): the
+    // probe "slowload <s>" stops this copy's game thread for <s> seconds (1-20) at its next new world, as a slower PC would be
+    int m_slowLoadMs = 0;
+    uint64_t m_slowLoadEpoch = 0;
+    void* m_slowLoadWorld = nullptr;
+    // v0.21.69 (me3-qa 002670: Liara "falling" at a fixed height): "physwatch <s>" logs our pawn's physics, velocity, acceleration,
+    // floor, base and collision every 0.5 s for <s> seconds (1-120)
+    double m_physUntilMs = 0, m_physNextMs = 0;
+    void PhysWatchTick();
     std::string m_loadCareer, m_loadFile;
     void StartLoad();
     APawn* m_unityWatch = nullptr;               // v0.5.0 probe: log Unity power changes on this pawn

@@ -31,6 +31,7 @@ private:
     void Streaming(const std::string& filter);
     void Health(const std::string& tag);
     void SetPool(const std::string& args, bool shields);   // v0.21.200
+    void Bones(const std::string& tag);                    // v0.21.226: where a pawn's body (its mesh's bones) is against the actor
     void Helmet(const std::string& arg);   // v0.21.148 (me1-qa, row I.2): helmet [on|off|toggle] [tag]
     void Teleport(float dist);
     void ConvInfo();

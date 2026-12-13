@@ -40,6 +40,8 @@ public:
     // (it waits for picks that never come). PortSquad doesn't take our squadmate back meanwhile (re-possessing with it open crashed
     // ME1, +0xc856f6); EndStaleCopyTick ends it.
     bool StaleHostTalkHere() const { return m_staleSinceMs > 0; }
+    // v0.21.230 (ME1; me1-qa 002720): the conversation the host's state names (client): our copy of it plays when resRef matches
+    bool HostTalkIs(int32_t resRef) const { return resRef != 0 && m_state.active && m_state.conversationResRef == resRef; }
     void HandleVote(uint8_t slot, const DialogueVotePacket& p);   // host (also the probe's injected votes)
     bool OpenVote(int32_t& resRef, int32_t& entry) const;          // host: the wheel being voted on now
     // v0.20.8 (ME1 WORKLIST_2026-10-31 item 1, a test tool): a real client votes for reply n (1-based) on the host's open

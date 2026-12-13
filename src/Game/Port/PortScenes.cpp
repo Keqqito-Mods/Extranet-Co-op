@@ -47,6 +47,17 @@ constexpr double kPollMs = 200.0;
 constexpr int kMaxLogsPerMap = 300;
 constexpr double kOpStartDelayMs = 1500.0;
 constexpr double kOpStartTtlMs = 12000.0;
+#if ME_GAME == 2
+// v0.21.99 (F2697, me2-qa 002697: N7Ruins' Combat_Encounter_Turrets loop decides per machine (its own Hammerhead's distance and
+// facing, its own squad count), so the client's own loop spawned 26 geth drones while the host had 1; DECISIONS: the coordinator's
+// go, 12 Dec, for a test build): on a client in a mission, a SeqAct_ActorFactory (not a prefab's) runs only when the host's does:
+// its input links are disabled (the engine queues nothing into a bDisabled input), and the host's run, which PortScenes already
+// replays, lifts that for kHostSpawnReleaseMs. The world's first kOwnSpawnWindowMs stay as before: the level's start-up spawns
+// (which the host ran in its own load, before a join) are the client's own.
+constexpr double kOwnSpawnWindowMs = 30000.0;
+constexpr double kHostSpawnReleaseMs = 1000.0;
+constexpr int kMaxHoldLogs = 60;
+#endif
 // v0.19.92 (ME2; 000807-000818): starting a host cutscene through its idle sub-sequence's input (v0.19.90, 1 of 3 runs) and making a
 // host movie wait for our own chain (v0.19.91, 0 of 3) both did worse than v0.19.89's direct starts (2 of 3); both are off, kept for
 // the research (a host movie queued with its impulse set that the engine never activates; docs/LE2/HANDOFF_v0.19.92_for_Cowork.md)
@@ -258,11 +269,14 @@ void PortScenes::Tick() {
         m_levelLinger.clear();   // v0.19.132
         m_keptSetLogged.clear();   // v0.19.135
         m_sceneKeepLogs = 0;
+        m_holdLogs = m_heldCount = 0;   // v0.21.99
+        m_holdOn = false;
     }
     NetManager& net = NetManager::Get();
     const bool active = m_forced || (net.IsActive() && (net.IsClient() || net.ConnectedClientCount() > 0));
     // v0.19.9 (D1): hubs too, for the host's talks with a squadmate a player plays (nothing else is sent or started there)
     const bool hub = !eb.InMission();
+    SpawnHoldTick(active && net.IsClient() && !hub && eb.InGame() && eb.WorldSettled(), EngineBridge::NowMs());   // v0.21.99 (ME2)
     if (!active || !eb.InGame() || !eb.WorldSettled()) { m_activated.clear(); return; }
     if (net.IsClient()) DriveTick(EngineBridge::NowMs());   // v0.19.129 (O1)
     if (net.IsClient() && !hub) SceneLevelKeepTick(EngineBridge::NowMs());   // v0.19.130
@@ -339,6 +353,67 @@ void PortScenes::Tick() {
     }
     for (auto& o : m_ops) if (Alive(o)) Report(o);
     if (net.IsClient()) ClientApplyOpStarts(now);
+}
+
+void PortScenes::ReleaseHold(Op& o) {
+#if ME_GAME == 2
+    if (!o.held) return;
+    o.held = false;
+    if (m_heldCount > 0) --m_heldCount;
+    const uint32_t mask = o.heldMask;
+    o.heldMask = 0;
+    if (!Alive(o)) return;
+    auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+    for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i)
+        if (mask & (1u << i)) Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) &= ~SeqInputLink_bDisabled;
+#else
+    (void)o;
+#endif
+}
+
+// v0.21.99 (ME2, F2697; see kOwnSpawnWindowMs; v0.21.101: plain SeqAct_ActorFactory only): on: we are a client in a mission. Every spawner of this world that isn't a prefab's
+// gets its input links disabled (only those the level left enabled; heldMask remembers ours) and is logged once ('our own runs held');
+// off (the host, no session, a hub, a load, the world's first 30 s) puts back exactly what we disabled.
+void PortScenes::SpawnHoldTick(bool on, double now) {
+#if ME_GAME == 2
+    EngineBridge& eb = EngineBridge::Get();
+    if (on && eb.MsSinceWorldStart() < kOwnSpawnWindowMs) on = false;
+    if (on != m_holdOn) {
+        m_holdOn = on;
+        Log(on ? std::string("PortScenes: our spawners follow the host's runs from now (F2697; a client in a mission, 30 s into the world)")
+               : std::string("PortScenes: our spawners run by themselves again"));
+    }
+    if (!on && m_heldCount == 0) return;
+    if (on && now < m_holdPollMs) return;
+    m_holdPollMs = now + kPollMs;
+    for (auto& o : m_ops) {
+        if (!o.factory || o.prefab) continue;
+        // v0.21.101 (me2-qa 002709, n18 Omega: the 12 BioSeqAct_RespawnFactory held here never ran, since the host's runs of that
+        // class aren't replayed (a host-only class in the level data), and the host's enemies were missing here): only the plain
+        // SeqAct_ActorFactory, whose host runs PortScenes replays (002704), is held; its subclasses run here as before .99
+        if (strcmp(eb.Name(eb.ClassOf(o.op)), "SeqAct_ActorFactory") != 0) continue;
+        if (!Alive(o)) { if (o.held && m_heldCount > 0) --m_heldCount; o.held = false; o.heldMask = 0; continue; }
+        if (!on || now < o.releaseUntilMs) { ReleaseHold(o); continue; }
+        auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+        for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i) {
+            uint32_t& f = Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags);
+            if (f & SeqInputLink_bDisabled) continue;          // the level's own, or ours already
+            f |= SeqInputLink_bDisabled;
+            o.heldMask |= 1u << i;
+        }
+        if (!o.held) {
+            o.held = true;
+            ++m_heldCount;
+            if (!o.holdLogged && m_holdLogs < kMaxHoldLogs) {
+                o.holdLogged = true;
+                ++m_holdLogs;
+                Log("PortScenes: spawner " + eb.FullPath(o.op, 12) + " (" + eb.Name(eb.ClassOf(o.op)) + "): our own runs held; the host's runs start it here");
+            }
+        }
+    }
+#else
+    (void)on; (void)now;
+#endif
 }
 
 void PortScenes::Report(Op& o) {
@@ -456,6 +531,102 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
     if (m_binds.size() > 256) m_binds.clear();
 }
 
+#if ME_GAME == 2
+// v0.21.102 (n18, me2-qa 002723: the host's Omega RespawnFactory runs, started here, spawned nothing: '0 spawn points, spawned 0'):
+// BioSeqAct_RespawnFactory.Activated takes its spawn points from its SFXCombatStateData's m_SpawnRequest (ME2 dump, e.g.
+// BioD_ArvLvl1_650Cells.txt #49), which the level's BioSeqAct_SpawnLocation fills (AttemptSpawn -> RequestSpawn, #85) just before its
+// Request Spawn output reaches the factory (directly or through a SeqAct_Switch: BioD_OmgPrA_202Warzone SpawnLocation_5 -> Switch_1 ->
+// RespawnFactory_11). When our own chain didn't run (the reason we start the host's run here), the request is empty. So before the
+// start: the spawn points of the SpawnLocation(s) in the factory's sequence that feed it (their SeqVar_Object variables) go into the
+// combat data through the game's own RequestSpawn. Returns a note for the log line ('' when the op isn't a respawn factory).
+// A property's offset by name (ME3's EngineBridge::PropertyOffset, which the shared header declares for ME3 only), for the
+// SFXGameContent classes the LE2 SDK doesn't have. The Offset field of a UProperty is found once from Actor.Tag and Pawn.Controller.
+static int32_t PropertyOffsetLE2(EngineBridge& eb, UClass* cls, const char* name) {
+    static int32_t s_field = -1;
+    static bool s_tried = false;
+    UClass* propClass = eb.FindClass("Property");
+    auto find = [&](UClass* c, const char* n) -> UObject* {
+        for (int depth = 0; c && depth < 32; ++depth, c = Field<UClass*>(c, Field_SuperField)) {
+            UObject* f = Field<UObject*>(c, Struct_Children);
+            for (int k = 0; f && k < 4096; ++k, f = Field<UObject*>(f, Field_Next))
+                if (propClass && eb.IsA(f, propClass) && strcmp(eb.Name(f), n) == 0) return f;
+        }
+        return nullptr;
+    };
+    if (!s_tried) {
+        s_tried = true;
+        UObject* tag = find(eb.FindClass("Actor"), "Tag");
+        UObject* ctrl = find(eb.FindClass("Pawn"), "Controller");
+        for (int32_t o = 0x70; tag && ctrl && o < 0xC0; o += 4)
+            if (Field<int32_t>(tag, o) == static_cast<int32_t>(Actor_Tag) && Field<int32_t>(ctrl, o) == static_cast<int32_t>(Pawn_Controller)) { s_field = o; break; }
+        char hex[16];
+        snprintf(hex, sizeof(hex), "0x%X", static_cast<unsigned>(s_field));
+        Log(s_field >= 0 ? "PortScenes: property offsets found at UProperty+" + std::string(hex) + " (checked on Actor.Tag and Pawn.Controller)"
+                         : std::string("PortScenes: property offsets NOT found: lookups by name are off"));
+    }
+    UObject* p = (s_field >= 0 && cls) ? find(cls, name) : nullptr;
+    return p ? Field<int32_t>(p, s_field) : -1;
+}
+static bool OutputsReach(EngineBridge& eb, UObject* from, UObject* target, int depth) {
+    auto& outs = Field<TArray<uint8_t>>(from, SeqOp_OutputLinks);
+    for (int i = 0; outs.Data && i < outs.Count && i < 16; ++i) {
+        auto& links = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        for (int k = 0; links.Data && k < links.Count && k < 32; ++k) {
+            UObject* to = Field<UObject*>(links.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+            if (!to || !eb.IsLiveObject(to)) continue;
+            if (to == target) return true;
+            if (depth > 0 && eb.IsA(to, "SeqAct_Switch") && OutputsReach(eb, to, target, depth - 1)) return true;
+        }
+    }
+    return false;
+}
+static std::string PrimeRespawnFactory(EngineBridge& eb, UObject* op) {
+    if (!op || !eb.IsA(op, "BioSeqAct_RespawnFactory")) return "";
+    UObject* data = nullptr;
+    auto& vl = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    for (int i = 0; vl.Data && i < vl.Count && i < 16 && !data; ++i) {
+        auto& vars = Field<TArray<UObject*>>(vl.Data + static_cast<size_t>(i) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+        for (int k = 0; vars.Data && k < vars.Count && k < 16 && !data; ++k) {
+            UObject* v = vars.Data[k];
+            if (!v || !eb.IsLiveObject(v) || !eb.IsA(v, "BioSeqVar_CombatState")) continue;
+            const int32_t off = PropertyOffsetLE2(eb, eb.ClassOf(v), "m_oCombatStateData");
+            UObject* d = off > 0 ? Field<UObject*>(v, off) : nullptr;
+            if (d && eb.IsLiveObject(d) && eb.IsA(d, "SFXCombatStateData")) data = d;
+        }
+    }
+    if (!data) return "; a respawn factory without combat state data: started as it is";
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    UClass* locCls = eb.FindClass("BioSeqAct_SpawnLocation");
+    TArray<UObject*>* objs = eb.GObjects();
+    std::vector<UObject*> points;
+    std::string from;
+    for (int i = 0; locCls && seq && objs && objs->Data && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, locCls) || Field<UObject*>(o, SeqObj_ParentSequence) != seq || !OutputsReach(eb, o, op, 1)) continue;
+        from += (from.empty() ? "" : ", ") + eb.NameWithNumber(o);
+        auto& lvl = Field<TArray<uint8_t>>(o, SeqOp_VariableLinks);
+        for (int j = 0; lvl.Data && j < lvl.Count && j < 16; ++j) {
+            auto& vars = Field<TArray<UObject*>>(lvl.Data + static_cast<size_t>(j) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+            for (int k = 0; vars.Data && k < vars.Count && k < 32; ++k) {
+                UObject* v = vars.Data[k];
+                if (!v || !eb.IsLiveObject(v) || !eb.IsA(v, "SeqVar_Object")) continue;
+                UObject* a = Field<UObject*>(v, SeqVarObject_ObjValue);
+                if (a && eb.IsLiveObject(a) && eb.IsA(a, "Actor") && std::find(points.begin(), points.end(), a) == points.end() && points.size() < 64) points.push_back(a);
+            }
+        }
+    }
+    if (points.empty()) return "; its spawn locations here name no spawn points" + (from.empty() ? std::string(" (none feed it)") : " (" + from + ")");
+    Parms::RequestSpawn r{};
+    r.nmRequesterName = Field<FNameRaw>(op, Object_Name);
+    r.aoSpawnPoints.Data = points.data();   // the script copies the array into m_SpawnRequest (a parameter is never freed by the callee)
+    r.aoSpawnPoints.Count = static_cast<int32_t>(points.size());
+    r.aoSpawnPoints.Max = static_cast<int32_t>(points.size());
+    const bool ok = eb.Call(data, "RequestSpawn", "SFXCombatStateData", &r);
+    return "; its combat data's spawn request " + std::string(ok ? "set to " : "could NOT be set to ") + std::to_string(points.size()) + " spawn point(s) of " + from +
+           " (our own chain didn't run)";
+}
+#endif
+
 void PortScenes::ClientApplyOpStarts(double now) {
     if (m_starts.empty()) { m_hubHoldMs = 0; return; }
     EngineBridge& eb = EngineBridge::Get();
@@ -480,7 +651,9 @@ void PortScenes::ClientApplyOpStarts(double now) {
         }
         if (eb.IsPendingKill(ps.op)) { Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + " was unloaded here"); continue; }
         if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) continue;   // ours ran it
-        if (now - ps.arrivedMs < (hub ? kHubStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
+        Op* heldOp = FindOp(ps.op);   // v0.21.99 (ME2): a held spawner can't run here by itself: start the host's run at once
+        const bool heldSpawner = heldOp && heldOp->held;
+        if (!heldSpawner && now - ps.arrivedMs < (hub ? kHubStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
 #if ME_GAME == 1
         // v0.21.205 (E2442-1, 002442/002464: a wall instead of the talk in 3 of 6): the host lends our squadmate 1.5 s into its talk, as
         // long as we wait to start ours, so either came first; started while we still played the squadmate, the talk's camera stayed wrong.
@@ -628,6 +801,14 @@ void PortScenes::ClientApplyOpStarts(double now) {
                 }
             }
         }
+#endif
+#if ME_GAME == 2
+        if (heldSpawner) {   // v0.21.99: the host ran this spawner: let it run here once
+            heldOp->releaseUntilMs = now + kHostSpawnReleaseMs;
+            ReleaseHold(*heldOp);
+            if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host ran spawner " + ps.path + ": started here"); }
+        }
+        if (NetManager::Get().IsClient() && startOp == ps.op && startInput == 0) via += PrimeRespawnFactory(eb, startOp);   // v0.21.102 (n18)
 #endif
         Parms::ForceActivateInput f{ startInput };
         const bool called = eb.Call(startOp, "ForceActivateInput", "SequenceOp", &f);

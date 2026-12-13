@@ -353,6 +353,13 @@ constexpr size_t MIC_Parent = 0x00EC;                       // UMaterialInterfac
 constexpr size_t MIC_VectorParams = 0x0108;                 // TArray<FVectorParameterValue> (0x28 each: value +0x00, name +0x20)
 constexpr size_t MIC_ScalarParams = 0x0118;                 // TArray<FScalarParameterValue> (0x1C each: name +0x10, value +0x18)
 constexpr size_t MeshComp_Materials = 0x0220;               // TArray<UMaterialInterface*> (UMeshComponent)
+// v0.21.227 (probe `bones`, DownPoseLE1's unseen ragdoll): UPrimitiveComponent (SDK LE1 Engine_classes.h)
+constexpr size_t PrimComp_Bounds = 0x008C;                  // FBoxSphereBounds: Origin, BoxExtent (FVector each), SphereRadius
+constexpr size_t PrimComp_CachedMaxDrawDistance = 0x0158;   // float
+constexpr size_t PrimComp_Flags168 = 0x0168;
+constexpr uint32_t PrimComp_HiddenGame = 0x00000004, PrimComp_bOwnerNoSee = 0x00000010;
+constexpr size_t PrimComp_LastRenderTime = 0x020C;          // float
+static_assert(PrimComp_Bounds == 0x8C && PrimComp_Flags168 == 0x168 && PrimComp_LastRenderTime == 0x20C, "SDK LE1 UPrimitiveComponent");
 constexpr size_t SkelMeshComp_SkeletalMesh = 0x0254;        // USkeletalMesh* (USkeletalMeshComponent)
 constexpr size_t LightEnv_Flags = 0x00A0;                   // ULightEnvironmentComponent bitfield
 constexpr uint32_t LightEnv_bEnabled = 0x00000001;
@@ -417,6 +424,9 @@ static_assert(SFXCamera_CurrentCameraMode == 0x568, "SDK LE1 ASFXCameraNativeBas
 constexpr size_t PawnBehavior_BackupAnimSets = 0x034C;      // TArray<UAnimSet*>
 constexpr size_t PawnBehavior_MatineeFlags = 0x0578;
 constexpr uint32_t PawnBehavior_bInMatinee = 0x00000080;
+constexpr uint32_t PawnBehavior_bIsFeigningDeath = 0x04000000;   // v0.21.224: m_bIsFeigningDeath, same dword (SDK LE1 SFXGame_classes.h)
+constexpr size_t PawnBehavior_RemainInRagdoll = 0x0530;         // v0.21.224: int m_nRemainInRagdoll (FeignDeath counts it; >0 keeps a ragdoll down)
+static_assert(PawnBehavior_RemainInRagdoll == 0x530 && PawnBehavior_bIsFeigningDeath == (1u << 26), "SDK LE1 UBioPawnBehavior feign death");
 constexpr size_t SkelMeshComp_AnimSets = 0x031C;            // TArray<UAnimSet*>
 constexpr size_t SkelMeshComp_Flags438 = 0x0438;
 constexpr uint32_t SkelMeshComp_bUpdateSkelWhenNotRendered = 0x00000004;
@@ -695,7 +705,7 @@ constexpr size_t Hud_Hench2Index = 0x0114;                  // int m_nHench2Inde
 // reads the three indices above straight from the object (+0xb14711/+0xb14a3a/+0xb150a5); SiftPlayerSquad writes them. Neither is
 // called directly (no E8/E9 to them in .text): only through vtables (two copies of each pointer, Sift's 8 bytes before Update's).
 // v0.21.218 took the slot as 0x740; on the live BioSFHandler_PCHUD that slot is a bool getter (+0x1a64e0, me1-qa 002651), so the
-// probe finds the slot by the pointer and hooks the function itself.
+// probe finds the slot by the pointer and hooks the function itself (v0.21.220: HudArcLE1, a client's big arc).
 constexpr uintptr_t RVA_HudSiftPlayerSquad = 0xB0F940;
 constexpr uintptr_t RVA_HudUpdateSquadStatusWidgets = 0xB14590;
 static_assert(Hud_MappablePowersPawn1 == Hud_MappablePowersPawn0 + 0x10 && Hud_MappablePowersPawn2 == Hud_MappablePowersPawn0 + 0x20 &&
@@ -822,6 +832,16 @@ struct PlotGetBool { int32_t nIndex; uint32_t ReturnValue; };
 struct ChangeAI { void* NewAIClass; uint32_t bCacheOldController; };
 static_assert(offsetof(ChangeAI, bCacheOldController) == 0x08, "ChangeAI layout (LE1)");
 struct BoolReturn { uint32_t ReturnValue; };
+// v0.21.226: SkeletalMeshComponent.GetBoneName / GetBoneLocation (SDK LE1 Engine_f_structs.h; probe `bones`)
+struct GetBoneName { int32_t BoneIndex; FNameRaw ReturnValue; };
+static_assert(offsetof(GetBoneName, ReturnValue) == 4 && sizeof(GetBoneName) == 12, "SkeletalMeshComponent.GetBoneName layout (LE1)");
+struct GetBoneLocation { FNameRaw BoneName; int32_t Space; FVectorRaw ReturnValue; };
+static_assert(offsetof(GetBoneLocation, Space) == 8 && offsetof(GetBoneLocation, ReturnValue) == 0xC && sizeof(GetBoneLocation) == 0x18,
+              "SkeletalMeshComponent.GetBoneLocation layout (LE1)");
+struct WakeRigidBody { FNameRaw BoneName; };                // v0.21.227: PrimitiveComponent.WakeRigidBody (optional; None = all)
+struct ForceUpdate { uint32_t bTransformOnly; };             // v0.21.227: ActorComponent.ForceUpdate
+struct FeignDeath { uint32_t B; uint32_t bForceState; };   // v0.21.224: UBioPawnBehavior_eventFeignDeath_Parms (SDK LE1 SFXGame_f_structs.h)
+static_assert(sizeof(FeignDeath) == 8, "BioPawnBehavior.FeignDeath layout (LE1)");
 struct NoParms { uint8_t unused; };
 // v0.16.7: BioBaseSquad.SetSquadLeader(Pawn) (native; BioPlayerSquad's Leader_Changed swaps the PlayerController onto the
 // new leader through its spare controller; BioSeqAct_SetPlayerControlling uses it).

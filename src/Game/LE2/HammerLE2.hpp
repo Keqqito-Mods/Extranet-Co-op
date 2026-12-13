@@ -22,6 +22,9 @@ void KillOwnForTest();               // Stage1Probe `hammer killown`: destroys o
 void ListNodes();                   // v0.21.5: Stage1Probe `hammer nodes`
 void GotoForTest(const std::string& args);   // v0.21.5: Stage1Probe `hammer goto <actor|x y z> [height]`
 void MineForTest(double seconds);    // v0.21.3: Stage1Probe `hammer mine <s>`: our PC's bMine held (the relay has no right mouse button)
+void SplitProbe(const std::string& args);    // v0.21.108: Stage1Probe `hammer split on|off|show` (host): A4 split fire
+void TargetProbe(const std::string& args);   // v0.21.102: Stage1Probe `hammer target <player> [add]` (host): can the enemies target that player's Hammerhead copy?
+bool RefillHostVehicle(double now);   // v0.21.100: Stage1Probe `invulnerable on` (host): the host's own Hammerhead held at full health
 APawn* HostCopy();                   // v0.19.165: our copy of the host's Hammerhead while the section runs (else nullptr)
 void PlaceBeside(APawn* pawn, APawn* vehicle, float side);   // v0.19.165: on foot, beside a vehicle
 }

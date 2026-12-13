@@ -1,7 +1,6 @@
 #include "Stage1Probe.hpp"
 
 #include <windows.h>
-#include <MinHook.h>
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <atomic>
 #include <map>
 #include <sstream>
 #include <vector>
@@ -22,6 +20,7 @@
 #include "PortCensus.hpp"
 #include "StoreLE1.hpp"
 #include "MedigelLE1.hpp"
+#include "HudArcLE1.hpp"
 #include "GalaxyLE1.hpp"
 #include "MakoGunnerLE1.hpp"
 #include "CoverLE1.hpp"
@@ -455,6 +454,62 @@ void Stage1Probe::Health(const std::string& tag) {
     Log("Probe: hp " + eb.FullPath(p) + ": behavior " + eb.Name(eb.ClassOf(beh)) + ", " + b);   // v0.21.187: the full path
     // v0.21.192 (me1-qa 002280): on a client, what the host last sent for it and what we applied
     if (NetManager::Get().IsClient()) Log("Probe: hp " + eb.NameWithNumber(p) + " net: " + PortCombat::Get().NetHealthLine(p));
+}
+
+// bones <tag|player> (v0.21.226, DownPoseLE1: in 002686 the downed Shepard's actor stayed at standing height with physics 10 and no
+// body showed on either screen): the actor's place, physics and the mesh's hidden/owner-no-see bits, then the world place of bones
+// 0, 1, 2 and every 8th (the root first) and how far each is from the actor. A ragdoll's bones far below or away = the body went there.
+// v0.21.227 (me1-qa 002694: the downed body lies whole on the ground, ~90 under the actor, yet isn't drawn after ~1 s): also each mesh
+// of the pawn (Mesh, then m_aoMeshes): its render bounds, hidden / owner-no-see bits, max draw distance and last render time; and
+// `bones <tag> wake` (WakeRigidBody on every mesh) / `bones <tag> update` (ForceUpdate(false)): does a nudge bring the drawing back?
+void Stage1Probe::Bones(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::string tag, act;
+    { std::istringstream in(args); in >> tag >> act; }
+    APawn* p = tag.empty() ? nullptr : FindPawn(tag);
+    if (!p || !eb.IsA(p, "Pawn")) { Log("Probe: bones <tag|player>: no such pawn"); return; }
+    UObject* mesh = Field<UObject*>(p, Pawn_Mesh);
+    const FVector at = eb.Location(p);
+    char head[200];
+    snprintf(head, sizeof head, "Probe: bones %s: actor at (%.0f, %.0f, %.0f), physics %u, mesh %s", eb.NameWithNumber(p).c_str(), at.X, at.Y, at.Z,
+             Field<uint8_t>(p, Actor_Physics), mesh && eb.IsLiveObject(mesh) ? eb.NameWithNumber(mesh).c_str() : "none");
+    Log(head);
+    {
+        std::vector<UObject*> meshes;
+        if (mesh && eb.IsLiveObject(mesh)) meshes.push_back(mesh);
+        if (eb.IsA(p, "BioPawn")) {
+            auto& arr = Field<TArray<UObject*>>(p, BioPawn_Meshes);
+            for (int i = 0; arr.Data && i < arr.Count && i < 16; ++i)
+                if (UObject* m = arr.Data[i]; m && eb.IsLiveObject(m) && std::find(meshes.begin(), meshes.end(), m) == meshes.end()) meshes.push_back(m);
+        }
+        const float nowS = eb.WorldInfo() ? Field<float>(eb.WorldInfo(), WorldInfo_TimeSeconds) : 0.0f;
+        for (UObject* m : meshes) {
+            if (act == "wake") { Parms::WakeRigidBody w{}; eb.Call(m, "WakeRigidBody", "PrimitiveComponent", &w); }
+            else if (act == "update") { Parms::ForceUpdate u{ 0 }; eb.Call(m, "ForceUpdate", "ActorComponent", &u); }
+            const float* b = &Field<float>(m, PrimComp_Bounds);
+            const uint32_t fl = Field<uint32_t>(m, PrimComp_Flags168);
+            char line[300];
+            snprintf(line, sizeof line, "Probe: bones %s: mesh %s%s: bounds origin (%.0f, %.0f, %.0f) extent (%.0f, %.0f, %.0f) radius %.0f (origin dz %.0f), hidden %d, owner-no-see %d, max draw %.0f, last rendered %.2f s ago",
+                     eb.NameWithNumber(p).c_str(), eb.NameWithNumber(m).c_str(), act.empty() ? "" : (" (" + act + " called)").c_str(), b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+                     b[2] - at.Z, (fl & PrimComp_HiddenGame) ? 1 : 0, (fl & PrimComp_bOwnerNoSee) ? 1 : 0, Field<float>(m, PrimComp_CachedMaxDrawDistance),
+                     nowS - Field<float>(m, PrimComp_LastRenderTime));
+            Log(line);
+        }
+    }
+    if (!mesh || !eb.IsLiveObject(mesh) || !eb.IsA(mesh, "SkeletalMeshComponent")) return;
+    int logged = 0;
+    for (int i = 0; i < 200 && logged < 12; i = i < 2 ? i + 1 : (i == 2 ? 8 : i + 8)) {
+        Parms::GetBoneName bn{ i, {} };
+        if (!eb.Call(mesh, "GetBoneName", "SkeletalMeshComponent", &bn) || (bn.ReturnValue.Index == 0 && bn.ReturnValue.Number == 0)) break;   // past the last bone (None)
+        Parms::GetBoneLocation bl{ bn.ReturnValue, 0, {} };
+        if (!eb.Call(mesh, "GetBoneLocation", "SkeletalMeshComponent", &bl)) break;
+        const float dx = bl.ReturnValue.X - at.X, dy = bl.ReturnValue.Y - at.Y, dz = bl.ReturnValue.Z - at.Z;
+        char line[220];
+        snprintf(line, sizeof line, "Probe: bones %s: bone %d %s at (%.0f, %.0f, %.0f): %.0f units from the actor (dz %.0f)", eb.NameWithNumber(p).c_str(), i,
+                 eb.FNameToString(bn.ReturnValue).c_str(), bl.ReturnValue.X, bl.ReturnValue.Y, bl.ReturnValue.Z, std::sqrt(dx * dx + dy * dy + dz * dz), dz);
+        Log(line);
+        ++logged;
+    }
 }
 
 // sethp|setsh <tag|player> <percent> (v0.21.200, me1-qa E2377-1): a share of that pawn's own maximum, in this game only, never below 1
@@ -1466,114 +1521,7 @@ void ShepSwap(APawn* me, APawn* him) {
     Log("Probe: shepcopy swap: our body now " + MaterialText(mat0(a)) + (ok ? "" : " (call FAILED)"));
     Log("Probe: shepcopy swap: his body now " + MaterialText(mat0(b)) + (ok2 ? "" : " (call FAILED)") + "; take a screenshot, run it again to swap back");
 }
-// v0.21.217 (KNOWN_ISSUES: a co-op player's big health arc isn't that player's health): the HUD's native squad update
-// (BioSFHandler_HUD.UpdateSquadStatusWidgets, image 0xb14590) sends UpdateSquadStatus1 (the big arc) for squad member m_nShepardIndex
-// and 2/3 (the small bars) for m_nHench1Index/m_nHench2Index; SiftPlayerSquad (0xb0f940) sets them from the squad's own player
-// (Shepard, our hidden copy of the host's on a client).
-// v0.21.218 (me1-qa n58, 002647): swapping the fields in our tick was undone every frame (2326 swaps, 2325 undone in 55 s): the game
-// sifts before each update. `shepcopy hudswap on` now hooks UpdateSquadStatusWidgets itself (MinHook): only for that call
-// the member we play sits in the Shepard slot (Shepard in its old one), then the game's own numbers are put back, so the sift,
-// the command menu and the power columns never see the swap. Our tick only finds which squad index we play (no engine call in the hook).
-// v0.21.219 (me1-qa 002651: the hook sat on vtable slot 0x740, a bool getter on BioSFHandler_PCHUD, and never saw an update): the
-// function at image +0xb14590 is hooked, once the live HUD's vtable is seen to hold it (the slot is logged; not found = no hook).
-bool s_hudSwap = false, s_hudHooked = false;
-UObject* s_swapHud = nullptr;
-int32_t s_swapHudIndex = -1;
-double s_swapScanMs = 0, s_swapLogMs = 0;
-std::atomic<int32_t> s_swapMine{ -1 };   // the squad index of the member we play (-1: none)
-std::atomic<int> s_swapCalls{ 0 }, s_swapDone{ 0 }, s_swapOther{ 0 };
-UObject* s_swapHook = nullptr;           // the HUD object whose vtable we hooked (only that one is swapped)
-using HudFn = void (*)(UObject*);
-HudFn s_hudOrig = nullptr;
-void HudUpdateDetour(UObject* self) {
-    s_swapCalls.fetch_add(1, std::memory_order_relaxed);
-    const int32_t mine = s_swapMine.load(std::memory_order_relaxed);
-    if (!s_hudSwap || mine < 0 || self != s_swapHook) { s_hudOrig(self); return; }
-    int32_t* idx = &Field<int32_t>(self, Hud_ShepardIndex);   // Shepard, hench 1, hench 2
-    int k = idx[1] == mine ? 1 : idx[2] == mine ? 2 : 0;
-    if (k == 0) { if (idx[0] != mine) s_swapOther.fetch_add(1, std::memory_order_relaxed); s_hudOrig(self); return; }
-    const int32_t a = idx[0], b = idx[k];
-    idx[0] = b; idx[k] = a;
-    s_hudOrig(self);
-    if (idx[0] == b && idx[k] == a) { idx[0] = a; idx[k] = b; }   // the game's own numbers back (unless the update itself changed them)
-    s_swapDone.fetch_add(1, std::memory_order_relaxed);
-}
-UObject* SwapHud(double now) {
-    EngineBridge& eb = EngineBridge::Get();
-    if (s_swapHud && eb.IsLiveAt(s_swapHud, s_swapHudIndex) && !eb.IsPendingKill(s_swapHud)) return s_swapHud;
-    s_swapHud = nullptr;
-    if (now - s_swapScanMs < 2000.0) return nullptr;
-    s_swapScanMs = now;
-    UClass* cls = eb.FindClass("BioSFHandler_HUD");
-    TArray<UObject*>* objs = eb.GObjects();
-    if (!cls || !objs || !objs->Data) return nullptr;
-    for (int32_t i = 0; i < objs->Count; ++i) {
-        UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o) || !eb.IsA(o, cls) || eb.NameWithNumber(o).rfind("Default__", 0) == 0) continue;
-        UObject* panel = Field<UObject*>(o, SFHandler_Panel);
-        if (!panel || !eb.IsLiveObject(panel)) continue;
-        s_swapHud = o; s_swapHudIndex = i;
-    }
-    return s_swapHud;
-}
-void HudSwapTick(double now) {
-    if (!s_hudSwap) return;
-    EngineBridge& eb = EngineBridge::Get();
-    UObject* hud = SwapHud(now);
-    APawn* me = eb.PlayerPawn();
-    if (!hud || !me) { s_swapMine = -1; return; }
-    if (!s_hudHooked) {
-        s_hudHooked = true;   // one try per game run
-        const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        void* target = reinterpret_cast<void*>(exe + RVA_HudUpdateSquadStatusWidgets);
-        void* sift = reinterpret_cast<void*>(exe + RVA_HudSiftPlayerSquad);
-        void* const* vt = *reinterpret_cast<void* const* const*>(hud);
-        int slot = -1, siftSlot = -1;
-        for (int k = 0; k < 0x400; ++k) {   // the HUD classes' vtables hold well under 1024 slots
-            MEMORY_BASIC_INFORMATION mbi{};
-            if ((k & 63) == 0 && (!VirtualQuery(vt + k, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)) break;
-            if (vt[k] == target && slot < 0) slot = k;
-            if (vt[k] == sift && siftSlot < 0) siftSlot = k;
-        }
-        char line[260];
-        if (slot < 0) {
-            snprintf(line, sizeof line, "Probe: hudswap: %s's vtable doesn't hold UpdateSquadStatusWidgets (image +0x%llx; SiftPlayerSquad slot 0x%x, -1 = none): no hook",
-                     eb.NameWithNumber(hud).c_str(), static_cast<unsigned long long>(RVA_HudUpdateSquadStatusWidgets), siftSlot < 0 ? -1 : siftSlot * 8);
-            Log(line);
-            s_hudSwap = false;
-            return;
-        }
-        const MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&HudUpdateDetour), reinterpret_cast<void**>(&s_hudOrig));
-        const MH_STATUS en = st == MH_OK ? MH_EnableHook(target) : st;
-        snprintf(line, sizeof line, "Probe: hudswap: hook of %s's UpdateSquadStatusWidgets (image +0x%llx, vtable slot 0x%x, SiftPlayerSquad slot 0x%x, -1 = none): %s",
-                 eb.NameWithNumber(hud).c_str(), static_cast<unsigned long long>(RVA_HudUpdateSquadStatusWidgets), slot * 8, siftSlot < 0 ? -1 : siftSlot * 8,
-                 en == MH_OK ? "in place" : ("FAILED " + std::to_string(en)).c_str());
-        Log(line);
-        if (en != MH_OK) { s_hudSwap = false; s_hudOrig = nullptr; return; }
-    }
-    if (!s_hudOrig) return;
-    s_swapHook = hud;
-    UObject* squad = Field<UObject*>(hud, Hud_PlayerSquad);
-    if (!squad || !eb.IsLiveObject(squad)) { s_swapMine = -1; return; }
-    const int32_t* idx = &Field<int32_t>(hud, Hud_ShepardIndex);   // the game's own numbers here (the hook puts them back)
-    int32_t mine = -1;
-    for (int k = 0; k < 3 && mine < 0; ++k) {
-        if (idx[k] < 0) continue;
-        Parms::GetMember gm{ idx[k], nullptr };
-        if (eb.Call(squad, "GetMember", "BioBaseSquad", &gm) && gm.ReturnValue == me) mine = idx[k];
-    }
-    if (mine != s_swapMine.load()) {
-        Log("Probe: hudswap: we play squad member " + std::to_string(mine) + " (" + eb.NameWithNumber(me) + "); the HUD's slots " + std::to_string(idx[0]) + "/" +
-            std::to_string(idx[1]) + "/" + std::to_string(idx[2]) + (mine == idx[0] ? " (already the Shepard slot: nothing to swap)" : ""));
-        s_swapMine = mine;
-    }
-    if (now - s_swapLogMs > 5000.0) {
-        s_swapLogMs = now;
-        Log("Probe: hudswap: the HUD's squad update ran " + std::to_string(s_swapCalls.load()) + " time(s), " + std::to_string(s_swapDone.load()) +
-            " with the member we play in the Shepard slot, " + std::to_string(s_swapOther.load()) + " with it in no slot; slots now " + std::to_string(idx[0]) + "/" +
-            std::to_string(idx[1]) + "/" + std::to_string(idx[2]));
-    }
-}
+// v0.21.217-v0.21.219: the hudswap probe; v0.21.220 made it HudArcLE1 (the fix; `shepcopy hudswap on|off` turns it on and off).
 
 } // namespace
 
@@ -1612,13 +1560,11 @@ void Stage1Probe::ShepCopy(const std::string& args) {
     }
     // v0.21.215 (me1-qa n55, 002574, E2450-1): `touchlet <trigger name>|all|none`: that trigger's Touch/UnTouch by our copy of the host's
     // Shepard runs here (LE1 EngineBridgeGame skips them all otherwise); with `collide off` / `collide` after it, which one lights him?
-    if (what == "hudswap") {   // v0.21.217
+    if (what == "hudswap") {   // v0.21.217 probe; v0.21.220: HudArcLE1 on (the default) or off
         std::string how;
         std::istringstream in4(args);
         in4 >> how >> how;
-        s_hudSwap = how != "off";
-        s_swapCalls = 0; s_swapDone = 0; s_swapOther = 0; s_swapMine = -1;
-        Log(std::string("Probe: shepcopy hudswap ") + (s_hudSwap ? "on: during the HUD's squad update the member we play sits in the Shepard slot (the big arc)" : "off (the hook stays, it swaps nothing)"));
+        HudArcLE1::SetEnabled(how != "off");
         return;
     }
     if (what == "touchlet") {
@@ -2960,6 +2906,7 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "galaxy") GalaxyLE1::Probe(arg);   // v0.20.115 (the galaxy-map line)
     else if (cmd == "hp") Health(arg);
     else if (cmd == "sethp" || cmd == "setsh") SetPool(arg, cmd == "setsh");
+    else if (cmd == "bones") Bones(arg);   // v0.21.226 (me1-qa 002686: the downed Shepard's body unseen while the actor stood still)
     else if (cmd == "helmet") Helmet(arg);   // v0.21.148 (row I.2)
     else if (cmd == "actorinfo") {   // v0.21.63 (B7: the elevator car unseen on clients): `actorinfo <path filter>`, up to 12 live actors
         EngineBridge& eb = EngineBridge::Get();
@@ -3283,7 +3230,6 @@ void Stage1Probe::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
     ShepHoldTick(now);   // v0.21.210
-    HudSwapTick(now);    // v0.21.217
     if (m_stormUntilMs > 0) {   // v0.21.32: probe storm
         UObject* pc = eb.PC();
         APawn* me = eb.PlayerPawn();

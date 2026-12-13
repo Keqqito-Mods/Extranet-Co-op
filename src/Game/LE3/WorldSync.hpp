@@ -25,6 +25,7 @@ namespace ME3Coop {
 class WorldSync {
 public:
     bool StoodIn(UObject* level, double now) const;   // v0.18.21b (S5); public for the levels probe (v0.18.24)
+    bool FarFromHostShepard(APawn* mine, float units) const;   // v0.21.70
     static WorldSync& Get();
     void Initialize();
     // v0.18.125 (GalaxyHelm): while we fly our own galaxy map, the host's hides and unloads of the galaxy map levels wait

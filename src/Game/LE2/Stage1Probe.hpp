@@ -21,6 +21,7 @@ public:
     struct LandEvent { UObject* evt; int32_t gobj; std::vector<uint32_t> savedFlags; int32_t count; };   // v0.19.155
     void Run(const std::string& line);   // game thread
     void Tick();                         // game thread, every PlayerTick
+    struct SaveStamp { std::wstring name; uint64_t size = 0; uint64_t written = 0; };   // v0.21.97: a save folder's file
 
 private:
     Stage1Probe() = default;
@@ -46,6 +47,9 @@ private:
     void SetAI(const std::string& tag, bool enable);
     void ConvInfo();
     void SaveInfo();
+    void OpenMap(const std::string& map);   // v0.21.97 (A4): 'open <map>', then the world it settles on
+    void SaveNew(const std::string& arg);   // v0.21.97 (A4): a manual save into the career's next free Save_NNNN only
+    void SaveNewCheck();
     void Teleport(float dist);
     void NativeInfo(const std::string& ownerDotFunction);
     // v0.16.2 (Stage 1 run 2)
@@ -101,6 +105,11 @@ private:
     void Door(const std::string& args);
     void KismetScan();
     void KismetPoll();
+    void OpsOffTick(double now);   // v0.21.104 (n18b): 'opsoff <filter>': matching Kismet ops' inputs held off (test only)
+    std::vector<std::string> m_opsOff;
+    std::vector<std::pair<UObject*, int32_t>> m_opsOffDone;
+    uint64_t m_opsOffEpoch = 0;
+    double m_opsOffScanAtMs = 0;
     struct UsedEvent { UObject* evt; int32_t slot; int32_t count; };
     std::vector<UsedEvent> m_usedEvents;
     bool m_kismetWatch = false;
@@ -219,6 +228,18 @@ private:
     double m_loadCheckAtMs = 0;
     uint64_t m_loadCheckEpoch = 0;
     std::string m_loadCheckFile;
+    // v0.21.97: open <map> (until a new world has a player pawn, or 60 s) and savenew (the folder before, checked 10 s later)
+    double m_openUntilMs = 0;
+    double m_openCompareAtMs = 0;           // v0.21.98: the career's files 30 s after the world settled
+    std::wstring m_openDir;                 // v0.21.98: the current career's folder when 'open' was sent (empty: none)
+    std::string m_openCareer;
+    uint64_t m_openEpoch = 0;
+    std::string m_openMap, m_openFrom;
+    double m_saveCheckAtMs = 0;
+    std::wstring m_saveDir, m_saveFile;
+    std::string m_saveCareer;
+    std::vector<SaveStamp> m_saveBefore;
+    std::vector<SaveStamp> m_openBefore;
 };
 
 } // namespace ME3Coop

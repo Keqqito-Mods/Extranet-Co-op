@@ -91,6 +91,10 @@ constexpr uint32_t Actor_bCollideActors  = 0x20000000;
 constexpr uint32_t Actor_bCollideWorld   = 0x40000000;   // v0.18.21 (S1): in Flags260 (Engine_classes.h AActor 0x0260 [0x40000000])
 constexpr uint8_t PHYS_None = 0;
 constexpr size_t Actor_Physics      = 0x0268;      // EPhysics byte (1 = PHYS_Walking, 2 = PHYS_Falling)
+// v0.21.72: float Actor.m_fGravityScaling (Engine_classes.h AActor 0x0244). SFXAI_Henchman.ResetToIdle sets it to 0 and only the
+// henchman AI's SFXAICmd_ResetHenchman puts it back to 1 (lexdump/SFXGame.txt #14552); a squadmate we possess runs no AI command.
+constexpr size_t Actor_GravityScaling = 0x0244;
+static_assert(Actor_GravityScaling < Actor_Physics, "AActor: m_fGravityScaling before Physics");
 constexpr uint8_t Physics_RigidBody = 10;           // EPhysics PHYS_RigidBody (ragdoll; v0.7.0 item 20)
 constexpr size_t Actor_Flags264     = 0x0264;
 constexpr uint32_t Actor_bBlockActors    = 0x00000001;
@@ -646,6 +650,12 @@ constexpr int CustomAction_JumpDown = 30, CustomAction_LadderUp = 46, CustomActi
 constexpr int CustomAction_GapJump = 28, CustomAction_BoostDown = 48, CustomAction_BoostUp = 49,
               CustomAction_LeapHumanoid = 52, CustomAction_LeapLarge = 53,
               CustomAction_CoverMantle = 31, CustomAction_CoverClimb = 33;
+// v0.21.69 (the user's two-PC run, 12 Dec; me3-qa 002669): BioPawn.CustomActionClasses 11 = SFXCustomAction_HolsterWeapon,
+// 12 = SFXCustomAction_DrawWeapon (E:\ME LE 3 DUMP\BioH_Liara_04.txt, SFXPawn_Liara archetype; SFXGame.txt #25760)
+constexpr int CustomAction_HolsterWeapon = 11, CustomAction_DrawWeapon = 12;
+// v0.21.69 (me3-qa 002670, the probe "physwatch"): APawn.Floor (Engine_classes.h APawn 0x02FC; Actor_Acceleration is above)
+constexpr size_t Pawn_Floor = 0x02FC;                    // FVector: the floor normal (0,0,0 when there is none)
+static_assert(Actor_Acceleration == Actor_Velocity + 0x0C, "AActor: Velocity, then Acceleration");
 constexpr size_t BoostNode_Flags     = 0x0390;          // ASFXNav_BoostNode.bTopNode 0x1
 constexpr size_t PC_PlayerInput      = 0x06DC;          // APlayerController.PlayerInput
 // v0.18.109 (user decision D2, 10 Nov: pad power binds as in the base game): SFXGame_classes.h UBioPlayerInput

@@ -73,6 +73,10 @@ private:
         bool prefab = false;           // in a prefab sequence: weapon/grenade VFX, crates (run 000107: sent several times a second)
         int8_t cinematic = -1;
         double lastRunMs = 0;
+        bool held = false;             // v0.21.99 (ME2, F2697): a spawner whose input links we disabled on a client (heldMask: which)
+        uint32_t heldMask = 0;
+        bool holdLogged = false;
+        double releaseUntilMs = 0;     // v0.21.99: the host's run is being started here: not held until then
     };
     struct PendingStart { std::string path; uint32_t hash = 0; uint8_t kind = 0; uint8_t input = 0xFF; double arrivedMs = 0;
                           UObject* op = nullptr; int32_t countAtArrival = -1; bool ranJustBefore = false;
@@ -88,6 +92,8 @@ private:
     bool MovesWorldActors(UObject* interp) const;
     static int InputByName(UObject* op, const char* name);
     void Report(Op& o);
+    void SpawnHoldTick(bool on, double now);   // v0.21.99 (ME2, F2697): a client's spawners follow the host's runs
+    void ReleaseHold(Op& o);
     void HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now);
     // v0.19.9 (D1) hubs. Host: conversation ops started here, waiting up to 8 s to see whose squadmate they use.
     // v0.20.5: askedBy = the player whose accepted hub use started it (0 none)
@@ -181,6 +187,9 @@ private:
     int32_t m_scanCursor = 0;
     double m_nextPollMs = 0;
     int m_logs = 0, m_guardLogs = 0;
+    int m_holdLogs = 0, m_heldCount = 0;   // v0.21.99
+    bool m_holdOn = false;
+    double m_holdPollMs = 0;
     int m_sent = 0, m_started = 0;
     bool m_sawActivated = false, m_forced = false;
 };

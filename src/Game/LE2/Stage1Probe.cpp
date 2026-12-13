@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <cwctype>
 #include <sstream>
 #include <vector>
 
@@ -382,6 +383,201 @@ void Stage1Probe::SaveInfo() {
     UObject* engine = eb.SfxEngine();
     Log("Probe: saveinfo: SFXEngine " + (engine ? eb.FullPath(engine) : std::string("none")) + ", current save '" +
         eb.CurrentSaveFilename() + "', map " + eb.MapName());
+}
+
+// ---- v0.21.97 (me2-qa A4, DECISIONS 80a489e5: tests may make new saves; new slots only) -------------------------------
+static std::string Narrow(const std::wstring& w);
+
+// v0.21.98: the files of a career's folder (name, size, write time), and which of them changed since.
+static std::vector<Stage1Probe::SaveStamp> SnapFolder(const std::wstring& dir, int* maxIndex);
+static std::string FolderChanges(const std::wstring& dir, const std::vector<Stage1Probe::SaveStamp>& before) {
+    std::string changed;
+    for (const Stage1Probe::SaveStamp& s : before) {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW((dir + L"\\" + s.name).c_str(), GetFileExInfoStandard, &a)) { changed += " " + Narrow(s.name) + " gone;"; continue; }
+        const uint64_t size = (static_cast<uint64_t>(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+        const uint64_t written = (static_cast<uint64_t>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+        if (size != s.size || written != s.written) changed += " " + Narrow(s.name) + " rewritten;";
+    }
+    for (const Stage1Probe::SaveStamp& s : SnapFolder(dir, nullptr)) {
+        bool known = false;
+        for (const Stage1Probe::SaveStamp& o : before) if (_wcsicmp(o.name.c_str(), s.name.c_str()) == 0) { known = true; break; }
+        if (!known) changed += " " + Narrow(s.name) + " new;";
+    }
+    return changed;
+}
+
+// The current career's folder (SFXEngine.GetCurrentSaveDescriptor), or empty.
+static std::wstring CurrentCareerDir(std::string& career) {
+    EngineBridge& eb = EngineBridge::Get();
+    career.clear();
+    UObject* engine = eb.SfxEngine();
+    Parms::GetCurrentSaveDescriptor d{};
+    if (!engine || !eb.Call(engine, "GetCurrentSaveDescriptor", "SFXEngine", &d)) return {};
+    career = EngineBridge::FStringToUtf8(d.ReturnValue.Career);
+    if (career.empty()) return {};
+    for (char c : career) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) { career.clear(); return {}; }
+    const std::wstring root = SaveGameDirectoryW();
+    if (root.empty()) return {};
+    const std::wstring dir = root + L"\\" + std::wstring(career.begin(), career.end());
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? dir : std::wstring();
+}
+
+// open <map>: the console's 'open' (a default Shepard, no plot state); logs the world it settles on.
+// v0.21.98 (me2-qa 002673: the open rewrote the career's ChapterSave): first copies the career's AutoSave/QuickSave/ChapterSave to
+// Save\ME2_CoopBackups\<career>\<file>.<time>.open.bak (as PortSave backs up), then names every file of the career the open changed.
+void Stage1Probe::OpenMap(const std::string& map) {
+    EngineBridge& eb = EngineBridge::Get();
+    bool ok = !map.empty() && map.size() <= 64;
+    for (char c : map) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) ok = false;
+    if (!ok) { Log("Probe: open <map> (letters, digits and _ only), e.g. open BioP_N7Ruins"); return; }
+    m_openFrom = eb.MapName();
+    m_openDir = CurrentCareerDir(m_openCareer);
+    m_openBefore.clear();
+    m_openCompareAtMs = 0;
+    if (!m_openDir.empty()) {
+        m_openBefore = SnapFolder(m_openDir, nullptr);
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t stamp[32];
+        swprintf(stamp, 32, L"%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        const std::wstring backupRoot = SaveGameDirectoryW() + L"_CoopBackups";
+        const std::wstring backupDir = backupRoot + L"\\" + std::wstring(m_openCareer.begin(), m_openCareer.end());
+        CreateDirectoryW(backupRoot.c_str(), nullptr);
+        CreateDirectoryW(backupDir.c_str(), nullptr);
+        std::string copied;
+        for (const wchar_t* f : { L"AutoSave.pcsav", L"QuickSave.pcsav", L"ChapterSave.pcsav" }) {
+            const std::wstring src = m_openDir + L"\\" + f;
+            if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            const std::wstring dst = backupDir + L"\\" + f + L"." + stamp + L".open.bak";
+            copied += " " + Narrow(f) + (CopyFileW(src.c_str(), dst.c_str(), TRUE) ? "" : " (COPY FAILED)");
+        }
+        if (!copied.empty()) {
+            Log("Probe: open: career " + m_openCareer + ": copied" + copied + " to " + Narrow(backupDir) + " (*." + Narrow(stamp) + ".open.bak)");
+        }
+    } else {
+        Log("Probe: open: no current career folder; nothing backed up or watched");
+    }
+    const bool issued = eb.ExecuteConsoleCommand(L"open " + std::wstring(map.begin(), map.end()));
+    Log("Probe: open " + map + (issued ? " issued" : " FAILED (no PlayerController?)") + " (from map " + m_openFrom + ")");
+    if (!issued) return;
+    m_openMap = map;
+    m_openEpoch = eb.WorldEpoch();
+    m_openUntilMs = EngineBridge::NowMs() + 60000.0;
+}
+
+static bool SaveSlotIndex(const std::wstring& name, int& index) {   // Save_0026.pcsav -> 26
+    if (name.size() != 15) return false;
+    std::wstring lower = name;
+    for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+    if (lower.compare(0, 5, L"save_") != 0 || lower.compare(9, 6, L".pcsav") != 0) return false;
+    index = 0;
+    for (int i = 5; i < 9; ++i) {
+        if (lower[i] < L'0' || lower[i] > L'9') return false;
+        index = index * 10 + (lower[i] - L'0');
+    }
+    return index > 0;
+}
+
+static std::string Narrow(const std::wstring& w) {
+    std::string s;
+    for (wchar_t c : w) s += (c < 128) ? static_cast<char>(c) : '?';
+    return s;
+}
+
+static std::vector<Stage1Probe::SaveStamp> SnapFolder(const std::wstring& dir, int* maxIndex) {
+    std::vector<Stage1Probe::SaveStamp> out;
+    if (maxIndex) *maxIndex = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        Stage1Probe::SaveStamp s;
+        s.name = fd.cFileName;
+        s.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        s.written = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        out.push_back(s);
+        int idx = 0;
+        if (maxIndex && SaveSlotIndex(s.name, idx) && idx > *maxIndex) *maxIndex = idx;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+// savenew: a manual save into the next free Save_NNNN of the current career, as the save menu does
+// (bCanWriteSaveToStorage, then BioPlayerController.SaveGame(index)). It never names an existing file, and 10 s later it
+// checks the new file exists and that no other file of the career's folder changed or went away.
+void Stage1Probe::SaveNew(const std::string& arg) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_saveCheckAtMs > 0) { Log("Probe: savenew: the last one is still being checked"); return; }
+    UObject* engine = eb.SfxEngine();
+    UObject* pc = eb.PC();
+    if (!engine || !pc || !eb.IsA(pc, "BioPlayerController")) { Log("Probe: savenew refused: no SFXEngine or BioPlayerController"); return; }
+    std::string reason;
+    if (!eb.CanSave(&reason)) { Log("Probe: savenew refused: CanSave says no ('" + reason + "')"); return; }
+    // v0.21.98 (me2-qa 002673: CanSave passed on Squad Selection, GUI mode 7, and the saves were 9493 bytes): normal play only
+    const int mode = eb.CurrentGameMode();
+    if (mode != 0 || !eb.PlayerPawn()) {
+        Log(std::string("Probe: savenew refused: game mode ") + ModeName(mode) + (eb.PlayerPawn() ? "" : ", no player pawn") +
+            " (saves only in normal play: pass the squad selection, scenes and menus first)");
+        return;
+    }
+    Parms::GetCurrentSaveDescriptor d{};
+    if (!eb.Call(engine, "GetCurrentSaveDescriptor", "SFXEngine", &d)) { Log("Probe: savenew refused: GetCurrentSaveDescriptor not found"); return; }
+    const std::string career = EngineBridge::FStringToUtf8(d.ReturnValue.Career);
+    if (career.empty()) { Log("Probe: savenew refused: no current career (load a save of the career first)"); return; }
+    if (!arg.empty() && arg != career) {
+        Log("Probe: savenew refused: the current career is '" + career + "', not '" + arg + "' (the game saves into the current one)");
+        return;
+    }
+    for (char c : career) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) { Log("Probe: savenew refused: odd career name '" + career + "'"); return; }
+    }
+    const std::wstring root = SaveGameDirectoryW();
+    if (root.empty()) { Log("Probe: savenew refused: no save folder"); return; }
+    const std::wstring dir = root + L"\\" + std::wstring(career.begin(), career.end());
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) { Log("Probe: savenew refused: no folder " + Narrow(dir)); return; }
+
+    int maxIndex = 0;
+    std::vector<SaveStamp> before = SnapFolder(dir, &maxIndex);
+    const int index = maxIndex + 1;
+    if (index > 9999) { Log("Probe: savenew refused: no free slot after Save_9999"); return; }
+    std::wstring name = std::to_wstring(index);
+    name = L"Save_" + std::wstring(4 - name.size(), L'0') + name + L".pcsav";
+    if (GetFileAttributesW((dir + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES) {
+        Log("Probe: savenew refused: " + Narrow(name) + " already exists");   // never overwrite (can't happen: it is above the highest)
+        return;
+    }
+    Field<uint32_t>(engine, SFXEngine_SaveFlags) |= SFXEngine_bCanWriteSaveToStorage;
+    Parms::PCSaveGame p{};
+    p.SaveIndex = index;
+    const bool ok = eb.Call(pc, "SaveGame", "BioPlayerController", &p);
+    Log("Probe: savenew: career " + career + ", " + Narrow(name) + " (the highest was Save_" + std::to_string(maxIndex) + ", " +
+        std::to_string(before.size()) + " files in the folder), map " + eb.MapName() + ": BioPlayerController.SaveGame(" +
+        std::to_string(index) + ") " + (ok ? "called" : "FAILED"));
+    if (!ok) return;
+    m_saveDir = dir;
+    m_saveFile = name;
+    m_saveCareer = career;
+    m_saveBefore = std::move(before);
+    m_saveCheckAtMs = EngineBridge::NowMs() + 10000.0;
+}
+
+void Stage1Probe::SaveNewCheck() {
+    m_saveCheckAtMs = 0;
+    std::string changed = FolderChanges(m_saveDir, m_saveBefore);   // v0.21.98: also new files, our own aside
+    const std::string ours = " " + Narrow(m_saveFile) + " new;";
+    const size_t at = changed.find(ours);
+    if (at != std::string::npos) changed.erase(at, ours.size());
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    const bool wrote = GetFileAttributesExW((m_saveDir + L"\\" + m_saveFile).c_str(), GetFileExInfoStandard, &a) != 0;
+    const uint64_t size = wrote ? ((static_cast<uint64_t>(a.nFileSizeHigh) << 32) | a.nFileSizeLow) : 0;
+    Log("Probe: savenew " + m_saveCareer + "/" + Narrow(m_saveFile) + ": " +
+        (wrote ? "written (" + std::to_string(size) + " bytes)" : std::string("NOT written 10 s later")) +
+        (changed.empty() ? "; no other file of the career changed" : "; WARNING, other files:" + changed));
+    m_saveBefore.clear();
 }
 
 
@@ -1325,12 +1521,13 @@ void Stage1Probe::Invulnerable(const std::string& args) {
     m_invulnerableRefills = 0;
     m_invulnerableLogMs = 0;
     Log(std::string("Probe: invulnerable ") + a + ": " + std::to_string(PortGame::SquadMembers().size()) +
-        " squad pawns" + (m_invulnerable ? " held at full health and shields every tick" : " left alone again"));
+        " squad pawns" + (m_invulnerable ? " held at full health and shields every tick (on the host, its own Hammerhead too)" : " left alone again"));
 }
 
 void Stage1Probe::InvulnerableTick(double now) {
     if (!m_invulnerable) return;
     EngineBridge& eb = EngineBridge::Get();
+    HammerLE2::RefillHostVehicle(now);   // v0.21.100 (002704): the host's own Hammerhead too
     for (APawn* p : PortGame::SquadMembers()) {
         if (eb.IsDead(p)) continue;
         const float h = eb.GetHealth(p), hMax = eb.GetMaxHealth(p), s = eb.GetShields(p), sMax = eb.GetMaxShields(p);
@@ -1529,6 +1726,40 @@ void Stage1Probe::KismetScan() {
     m_usedEvents.swap(next);
 }
 
+// v0.21.104 (me2-qa n18b, 002743: the client's own Omega chain always won the race, so .102's respawn-factory request fill never
+// ran): the input links of every Kismet op whose path holds one of the filters are switched off (bDisabled, as .99's spawner hold
+// did), rechecked every second, since the op's level may stream in later. For tests only: nothing switches them back on until
+// the world changes. PortScenes' starts of the host's runs go through ForceActivateInput, not these links.
+void Stage1Probe::OpsOffTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_opsOff.empty() || now < m_opsOffScanAtMs || !eb.WorldSettled()) return;
+    m_opsOffScanAtMs = now + 1000.0;
+    if (eb.WorldEpoch() != m_opsOffEpoch) { m_opsOffEpoch = eb.WorldEpoch(); m_opsOffDone.clear(); }
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* opCls = eb.FindClass("SequenceOp");
+    if (!objs || !objs->Data || !opCls) return;
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, opCls) || eb.IsPendingKill(o)) continue;
+        bool done = false;
+        for (const auto& d : m_opsOffDone) if (d.first == o && d.second == i) { done = true; break; }
+        if (done) continue;
+        std::string path = eb.FullPath(o, 12);
+        std::string low = Lower(path);
+        bool match = false;
+        for (const std::string& f : m_opsOff) if (low.find(f) != std::string::npos) { match = true; break; }
+        if (!match) continue;
+        auto& ins = Field<TArray<uint8_t>>(o, SeqOp_InputLinks);
+        int n = 0;
+        for (int k = 0; ins.Data && k < ins.Count && k < 32; ++k) {
+            uint32_t& fl = Field<uint32_t>(ins.Data + static_cast<size_t>(k) * SeqInputLink_Stride, SeqInputLink_Flags);
+            if (!(fl & SeqInputLink_bDisabled)) { fl |= SeqInputLink_bDisabled; ++n; }
+        }
+        m_opsOffDone.push_back({ o, i });
+        Log("Probe: opsoff: " + path + " (" + eb.Name(eb.ClassOf(o)) + "): " + std::to_string(n) + " input link(s) switched off");
+    }
+}
+
 void Stage1Probe::KismetPoll() {
     EngineBridge& eb = EngineBridge::Get();
     TArray<UObject*>* objs = eb.GObjects();
@@ -1561,13 +1792,19 @@ void Stage1Probe::Run(const std::string& line) {
     if (cmd == "help") {
         Log("Probe (ME2): globals | threads [s] | nativeinfo <Owner.Function> | mode | dumppawns | dumpsquad | streaming [filter] | v0.21.28: streaming show|hide|load <level> [keep] (v0.21.30) | streaming keep off | "
             "tp [units] | hp [tag] | aioff <tag> | aion <tag> | pausewatch [on|off] | convwatch [on|off] | convinfo | "
-            "functrace <s> [filter] | saveinfo | loadsave <career> <file> | quit [force] | v0.16.2: nopause [on|off] | clock [s] | "
+            "functrace <s> [filter] | saveinfo | loadsave <career> <file> | v0.21.97: open <map> | savenew [career] | quit [force] | v0.16.2: nopause [on|off] | clock [s] | "
             "powers [tag] | cast <tag> <power|any> [target|nearest] | doors | plot <bool id> | enemies | keybinds [filter] | "
             "v0.19.32: powerwheel [dump|setup|bind|try <variant>|hold open|always|off|open <s 3..300>|squad|order <power>|keys on|off] | v0.19.11: react watch <s> | list [tag|nearest] | play <n> [tag|nearest] | "
             "v0.16.8: goto <nearest|tag|name|path|factory> [units] | v0.21.28: shoot <nearest|tag|name|path> [ms] [height] | fight | reply <wheel position> [queue|select] | sethp <tag> <v> | setsh <tag> <v> | "
             "min1 <tag> on|off | invulnerable on|off | state <tag> | revive <tag> | possess <tag> [raw] | handback | henchrecords | "
-            "door <name|nearest> open|close [instant] | kismetwatch [on|off]");
+            "door <name|nearest> open|close [instant] | kismetwatch [on|off] | v0.21.104: opsoff <path filter>|clear");
     } else if (cmd == "globals") Globals();
+    else if (cmd == "opsoff") {   // v0.21.104 (n18b)
+        const std::string f = Lower(arg);
+        if (f.empty() || f == "clear") { m_opsOff.clear(); m_opsOffDone.clear(); Log("Probe: opsoff: no filters (ops already switched off stay off until the world changes)"); }
+        else if (f.size() < 6) Log("Probe: opsoff: the filter is too short: " + f);
+        else { m_opsOff.push_back(f); m_opsOffScanAtMs = 0; Log("Probe: opsoff: Kismet ops whose path holds '" + f + "' get their inputs switched off, checked every second"); }
+    }
     else if (cmd == "powerwheel") PowerWheelRoute::Probe(arg);   // v0.19.25 (item 7)
     else if (cmd == "squadmenu") PortSquadMenuProbe(arg);   // v0.21.13 (B3): the squad menu by probe (Port/PortUI.cpp)
     else if (cmd == "store") StoreCredits::Probe(arg);          // v0.19.59 (P58-1)
@@ -1617,6 +1854,8 @@ void Stage1Probe::Run(const std::string& line) {
         eb.StartFuncTrace(s, f == std::string::npos ? "" : filter.substr(f));
     }
     else if (cmd == "saveinfo") SaveInfo();
+    else if (cmd == "open") OpenMap(arg);       // v0.21.97 (A4)
+    else if (cmd == "savenew") SaveNew(arg);    // v0.21.97 (A4): [career] must be the current one
     else if (cmd == "loadsave") {
         const size_t s2 = arg.find(' ');
         if (s2 == std::string::npos) { Log("Probe: loadsave <career> <file>"); return; }
@@ -1902,6 +2141,8 @@ void Stage1Probe::HammerWatch(const std::string& args) {
     if (Lower(what) == "off") { if (m_hammerUntilMs > 0) Log("Probe: hammer: off"); m_hammerUntilMs = 0; return; }
     if (Lower(what) == "hurt" || Lower(what) == "kill") { HammerLE2::HostProbe(Lower(args)); return; }   // v0.19.180
     if (Lower(what) == "nodes") { HammerLE2::ListNodes(); return; }   // v0.21.5
+    if (Lower(what) == "target") { HammerLE2::TargetProbe(Lower(args)); return; }   // v0.21.102 (002722)
+    if (Lower(what) == "split") { HammerLE2::SplitProbe(Lower(args)); return; }   // v0.21.108 (A4 split fire)
     if (Lower(what) == "goto") { std::string rest; std::getline(in, rest); HammerLE2::GotoForTest(rest); return; }   // v0.21.5
     if (Lower(what) == "mine") { double s = 6.0; in >> s; HammerLE2::MineForTest(s); return; }   // v0.21.3 (me2-qa, H212-4)
     if (Lower(what) == "spawn" || Lower(what) == "drive" || Lower(what) == "leave" || Lower(what) == "remove" || Lower(what) == "killown") {   // v0.19.147 (killown v0.19.162, QA 001223)
@@ -3048,6 +3289,7 @@ void Stage1Probe::Tick() {
             Log("Probe: door " + eb.NameWithNumber(m_doorCheck) + ": 2 s later state " + std::to_string(Field<uint8_t>(m_doorCheck, Door_CurrentDoorState)) +
                 " (0 Closed, 1 Open, 2 Hackable, 3 PlotLocked, 4 Disabled)");
     }
+    OpsOffTick(now);   // v0.21.104
     if (m_kismetWatch) {
         if (eb.WorldEpoch() != m_kismetEpoch) { m_kismetEpoch = eb.WorldEpoch(); m_usedEvents.clear(); m_kismetScanAtMs = now + 3000.0; }
         else if (now >= m_kismetScanAtMs && eb.WorldSettled()) { m_kismetScanAtMs = now + 5000.0; KismetScan(); }
@@ -3063,6 +3305,30 @@ void Stage1Probe::Tick() {
             Log(b);
             m_threadsUntilMs = 0;
         }
+    }
+    if (m_openUntilMs > 0) {   // v0.21.97: open <map> settles when a new world has a player pawn
+        if (eb.WorldEpoch() != m_openEpoch && eb.PlayerPawn()) {
+            m_openUntilMs = 0;
+            APawn* pawn = eb.PlayerPawn();
+            Log("Probe: open " + m_openMap + ": the world is now " + eb.MapName() + " (player pawn " + eb.Name(eb.ClassOf(pawn)) +
+                (eb.InMission() ? ", a mission" : "") + ", game mode " + ModeName(eb.CurrentGameMode()) + ")");
+            if (!m_openDir.empty()) {
+                const std::string ch = FolderChanges(m_openDir, m_openBefore);
+                Log("Probe: open " + m_openMap + ": career " + m_openCareer + " files changed so far:" + (ch.empty() ? " none" : ch));
+                m_openCompareAtMs = now + 30000.0;
+            }
+        } else if (now >= m_openUntilMs) {
+            m_openUntilMs = 0;
+            Log("Probe: open " + m_openMap + ": " + (eb.WorldEpoch() == m_openEpoch ? "no new world" : "a new world (map " + eb.MapName() + ") but no player pawn") +
+                " 60 s later");
+        }
+    }
+    if (m_saveCheckAtMs > 0 && now >= m_saveCheckAtMs) SaveNewCheck();
+    if (m_openCompareAtMs > 0 && now >= m_openCompareAtMs) {   // v0.21.98
+        m_openCompareAtMs = 0;
+        const std::string ch = FolderChanges(m_openDir, m_openBefore);
+        Log("Probe: open " + m_openMap + ": career " + m_openCareer + " files changed since the open, 30 s after it settled:" +
+            (ch.empty() ? " none" : ch));
     }
     if (m_loadCheckAtMs > 0 && now >= m_loadCheckAtMs) {
         m_loadCheckAtMs = 0;

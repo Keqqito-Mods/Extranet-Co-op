@@ -947,6 +947,14 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         p.serial = static_cast<uint8_t>(serial);
         if (a.Int("destroyed", 0)) p.flags |= kOwnVehicleDestroyed;
         Emit(p, out);
+    } else if (name == "missionfailed") {
+        // failed=0|1 serial= (host -> sim client; ME2 519)
+        HostMissionFailedPacket p{};
+        p.failed = a.Int("failed", 1) ? 1 : 0;
+        const int64_t serial = a.Int("serial", 1);
+        if (serial < 0 || serial > 65535) { error = "serial=0..65535"; return false; }
+        p.serial = static_cast<uint16_t>(serial);
+        Emit(p, out);
     } else if (name == "shepardlook") {
         // armor=<item key, e.g. i12.m3.l5> helmet=0|1 (host -> sim client; ME1 511)
         ShepardLookPacket p{};

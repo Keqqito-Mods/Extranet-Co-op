@@ -1308,10 +1308,39 @@ static void HelmetPrefProbe(const std::string& arg) {
         "; our 'hide helmet in cinematics' reads " + (ok ? ((Field<uint32_t>(pri, SFXPRI_Flags34C) & SFXPRI_bHideCinematicHelmetPreference) ? "on" : "off") : std::string("? (no PRI yet)")));
 }
 
+// v0.21.69: see the header (physwatch)
+void BodyProbe::PhysWatchTick() {
+    if (m_physUntilMs <= 0) return;
+    const double now = EngineBridge::NowMs();
+    if (now > m_physUntilMs) { m_physUntilMs = 0; Log("BodyProbe: PHYSWATCH END"); return; }
+    if (now < m_physNextMs) return;
+    m_physNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = SquadManager::Get().PossessedPawn();
+    if (!p) p = eb.PlayerPawn();
+    if (!p || !eb.IsLiveObject(p) || eb.IsPendingKill(p)) { Log("BodyProbe: PHYSWATCH no pawn"); return; }
+    const FVector at = eb.Location(p), v = eb.Velocity(p), acc = Field<FVector>(p, Actor_Acceleration), fl = Field<FVector>(p, Pawn_Floor);
+    UObject* base = Field<UObject*>(p, Actor_Base);
+    const bool cw = (Field<uint32_t>(p, Actor_Flags260) & Actor_bCollideWorld) != 0;
+    char b[360];
+    snprintf(b, sizeof(b), "BodyProbe: PHYSWATCH %s physics %u at %.0f %.0f %.0f vel %.0f %.0f %.0f acc %.0f %.0f %.0f floor %.2f %.2f %.2f collideworld %d gravity %.2f custom action %d base ",
+             eb.NameWithNumber(p).c_str(), static_cast<unsigned>(Field<uint8_t>(p, Actor_Physics)), at.X, at.Y, at.Z, v.X, v.Y, v.Z, acc.X, acc.Y, acc.Z,
+             fl.X, fl.Y, fl.Z, cw ? 1 : 0, Field<float>(p, Actor_GravityScaling), eb.IsA(p, "BioPawn") ? Field<int32_t>(p, BioPawn_CurrentCustomAction) : -1);
+    Log(std::string(b) + (base && eb.IsLiveObject(base) ? eb.NameWithNumber(base) : std::string("none")));
+}
+
 void BodyProbe::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     RecipeSteps::Get().Tick();   // v0.21.24 (automation item 3): waitstate, goto, shoot
+    if (m_slowLoadMs > 0 && eb.WorldInfo() && (eb.WorldEpoch() != m_slowLoadEpoch || eb.WorldInfo() != m_slowLoadWorld)) {   // v0.21.69
+        const int ms = m_slowLoadMs;
+        m_slowLoadMs = 0;
+        Log("BodyProbe: slowload: the game thread stops for " + std::to_string(ms) + " ms at the new world (map '" + eb.MapName() + "')");
+        Sleep(static_cast<DWORD>(ms));
+        Log("BodyProbe: slowload: the game thread runs again");
+    }
     HiddenWatchTick();    // v0.21.46
+    PhysWatchTick();      // v0.21.69
     HelmetPrefTick();     // v0.21.46
     MeshAsWorldCheck();   // v0.18.62
     OutfitLiveTick();     // v0.18.75 (O7.1 probe)
@@ -2512,6 +2541,29 @@ void BodyProbe::RunCommand(const std::string& line) {
         const bool can = EngineBridge::Get().CanSave(&why);
         if (!can) Log("BodyProbe: QuickSave not called: the game's CanSave says no" + (why.empty() ? std::string() : " (" + why + ")"));
         else Log(std::string("BodyProbe: QuickSave -> ") + (EngineBridge::Get().QuickSave() ? "called (CanSave yes)" : "FAILED"));
+    }
+    else if (cmd == "physwatch") {               // v0.21.69: physwatch <seconds 1-120> | physwatch off
+        const int s = std::atoi(arg.c_str());
+        const double now = EngineBridge::NowMs();
+        m_physUntilMs = (arg == "off" || s <= 0) ? 0 : now + std::min(s, 120) * 1000.0;
+        m_physNextMs = now;
+        Log(m_physUntilMs > 0 ? "BodyProbe: physwatch on for " + std::to_string(std::min(s, 120)) + " s" : std::string("BodyProbe: physwatch off"));
+    }
+    else if (cmd == "gravity0") {                // v0.21.74: as SFXAI_Henchman.ResetToIdle does: our squadmate's m_fGravityScaling = 0
+        APawn* me = SquadManager::Get().PossessedPawn();
+        EngineBridge& eb = EngineBridge::Get();
+        if (!me || !eb.IsLiveObject(me)) Log("BodyProbe: gravity0: we play no squadmate");
+        else { Field<float>(me, Actor_GravityScaling) = 0.0f; Log("BodyProbe: gravity0: " + eb.NameWithNumber(me) + "'s gravity scaling set to 0 (SquadManager should put 1 back)"); }
+    }
+    else if (cmd == "slowload") {                // v0.21.69: slowload <seconds 1-20> | slowload off
+        const int s = std::atoi(arg.c_str());
+        if (arg == "off" || s <= 0) { m_slowLoadMs = 0; Log("BodyProbe: slowload off"); }
+        else {
+            m_slowLoadMs = std::min(s, 20) * 1000;
+            m_slowLoadEpoch = EngineBridge::Get().WorldEpoch();
+            m_slowLoadWorld = EngineBridge::Get().WorldInfo();
+            Log("BodyProbe: slowload armed: " + std::to_string(m_slowLoadMs) + " ms at the next new world");
+        }
     }
     else if (cmd == "manualsave") {              // v0.21.64 (me3-qa: Resume with a save made by hand as the newest): manualsave <n>
         const bool number = !arg.empty() && arg.size() <= 4 && arg.find_first_not_of("0123456789") == std::string::npos;

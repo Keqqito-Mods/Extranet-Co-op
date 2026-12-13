@@ -2127,6 +2127,14 @@ void WorldSync::ApplyStreaming(const uint8_t* data, size_t size) {
                     // their own levels): the grace is for walking ahead, not for the host's scenes
                     else if (own != m_ownStreamLoadMs.end() && EngineBridge::NowMs() - own->second < 20000.0 && !m_remoteCinematic && !m_remoteDialogue.active)
                         why = "our game loaded it less than 20 s ago";
+                    // v0.21.70 (the user's two-PC run, 12 Dec, and me3-qa 002676: the client's Liara walked into the cave ahead of the host's
+                    // Shepard, who stayed at the camp; the host's streaming unloaded BioA_KroGru_250Cave / biod_krogru_250cave as soon as
+                    // the 20 s above ran out, and she fell through where its floor had been): the host's game streams for the host's spot.
+                    // A level our own game loaded stays, up to 2 minutes after our game last asked for it, while our character is over
+                    // 2500 units from the host's Shepard (outside the host's scenes and conversations, as above).
+                    else if (own != m_ownStreamLoadMs.end() && EngineBridge::NowMs() - own->second < 120000.0 && !m_remoteCinematic && !m_remoteDialogue.active &&
+                             mine && FarFromHostShepard(mine, 2500.0f))
+                        why = "our game loaded it and our character is far from the host's Shepard (the host streams for its own spot)";
                     if (!why.empty()) {
                         if (m_streamHoldWhy[want] != why) {
                             m_streamHoldWhy[want] = why;
@@ -2297,6 +2305,14 @@ void WorldSync::StreamingSanityTick(double now) {
         keep.emplace(lvl, -1.0);
     }
     m_noLevelSince.swap(keep);
+}
+
+// v0.21.70: our character is more than <units> from our copy of the host's Shepard (none known: not far)
+bool WorldSync::FarFromHostShepard(APawn* mine, float units) const {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* shep = SquadManager::Get().HostShepardPuppet();
+    if (!mine || !shep || shep == mine || !eb.IsLiveObject(shep) || eb.IsPendingKill(shep)) return false;
+    return (eb.Location(shep) - eb.Location(mine)).Size() > units;
 }
 
 bool WorldSync::StoodIn(UObject* level, double now) const {

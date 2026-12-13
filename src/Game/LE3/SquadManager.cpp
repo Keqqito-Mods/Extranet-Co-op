@@ -1054,6 +1054,84 @@ bool SquadManager::GiveHeavyWeapon(APawn* pawn, UClass* cls, const std::string& 
     return true;
 }
 
+// v0.21.71: see the header. Every 250 ms; once per (pawn, weapon).
+// v0.21.73: by FName (FindName once per call site's name), no string per sequence: it runs every 250 ms while a heavy weapon is held
+static bool MeshHasSequence(EngineBridge& eb, UObject* mesh, const char* name) {
+    Sdk::FNameRaw want{};
+    if (!eb.FindName(name, want)) return false;
+    auto& sets = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+    for (int i = 0; sets.Data && i < sets.Count && i < 64; ++i) {
+        UObject* s = sets.Data[i];
+        if (!s || !eb.IsLiveObject(s)) continue;
+        auto& seqs = Field<TArray<UObject*>>(s, AnimSet_Sequences);
+        for (int j = 0; seqs.Data && j < seqs.Count && j < 1024; ++j) {
+            UObject* q = seqs.Data[j];
+            if (!q || !eb.IsLiveObject(q)) continue;
+            const FNameRaw n = Field<FNameRaw>(q, AnimSequence_SequenceName);
+            if (n.Index == want.Index && n.Number == want.Number) return true;
+        }
+    }
+    return false;
+}
+
+void SquadManager::HeavyAnimTick(double now) {
+    if (now < m_heavyAnimNextMs) return;
+    m_heavyAnimNextMs = now + 250.0;
+    EngineBridge& eb = EngineBridge::Get();
+    m_heavyAnimDone.erase(std::remove_if(m_heavyAnimDone.begin(), m_heavyAnimDone.end(), [&](const auto& e) {
+        return !IsLivePawn(e.first) || !eb.IsLiveObject(e.second) || Field<UObject*>(e.first, Pawn_Weapon) != e.second; }), m_heavyAnimDone.end());
+    std::vector<APawn*> cands(m_heavyGiven.begin(), m_heavyGiven.end());
+    if (m_possessed && std::find(cands.begin(), cands.end(), m_possessed) == cands.end()) cands.push_back(m_possessed);
+    for (APawn* p : cands) {
+        if (!IsLivePawn(p) || !eb.IsLiveObject(p) || eb.IsPendingKill(p)) continue;
+        UObject* w = Field<UObject*>(p, Pawn_Weapon);
+        if (!w || !eb.IsLiveObject(w) || !IsHeavyWeaponClass(eb.ClassOf(w))) continue;
+        if (std::find(m_heavyAnimDone.begin(), m_heavyAnimDone.end(), std::make_pair(p, w)) != m_heavyAnimDone.end()) continue;
+        UObject* mesh = Field<UObject*>(p, Pawn_Mesh);
+        if (!mesh || !eb.IsLiveObject(mesh)) continue;
+        // v0.21.73 (me3-qa 002693: no line at all on .71; right after the switch her mesh still held the pistol's sets, so the one
+        // look found CB_Draw/CB_Idle and marked the weapon done; the sets went with the pistol a moment later): looked at again
+        // every 250 ms while the heavy weapon is held; done only once sets were given or no donor was found
+        if (MeshHasSequence(eb, mesh, "CB_Draw") && MeshHasSequence(eb, mesh, "CB_Idle")) continue;   // as Garrus: nothing to do
+        m_heavyAnimDone.emplace_back(p, w);
+        // donors: the other squadmates first (henchman sets), then the host's Shepard (our copy of it on a client, the real one on the host)
+        std::vector<APawn*> donors;
+        for (APawn* o : m_pawns) if (o && o != p && IsLivePawn(o) && eb.IsA(o, "SFXPawn_Henchman")) donors.push_back(o);
+        if (m_hostShepardPuppet && m_hostShepardPuppet != p) donors.push_back(m_hostShepardPuppet);
+        if (APawn* pp = eb.PlayerPawn(); pp && pp != p && !NetManager::Get().IsClient()) donors.push_back(pp);
+        std::string added, from;
+        for (APawn* d : donors) {
+            UObject* dm = Field<UObject*>(d, Pawn_Mesh);
+            if (!dm || !eb.IsLiveObject(dm)) continue;
+            auto& ds = Field<TArray<UObject*>>(dm, SkelComp_AnimSets);
+            std::vector<UObject*> pick;
+            for (int i = 0; ds.Data && i < ds.Count && i < 64; ++i) {
+                UObject* s = ds.Data[i];
+                if (!s || !eb.IsLiveObject(s)) continue;
+                const std::string n = eb.Name(s);
+                if (n.find("_CB_Rifle") != std::string::npos || n.find("_DG_Rifle") != std::string::npos) pick.push_back(s);
+            }
+            if (pick.empty()) continue;
+            auto& mine = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+            for (UObject* s : pick) {
+                bool have = false;
+                for (int i = 0; mine.Data && i < mine.Count && !have; ++i) have = mine.Data[i] == s;
+                if (have) continue;
+                Parms::AddAnimSet a{ s };
+                if (eb.Call(p, "AddAnimSet", "BioPawn", &a)) added += (added.empty() ? "" : ", ") + eb.NameWithNumber(s);
+            }
+            from = eb.NameWithNumber(d);
+            break;
+        }
+        if (!added.empty()) eb.Call(mesh, "UpdateAnimations", "SkeletalMeshComponent", nullptr);
+        Log("SquadManager: " + eb.NameWithNumber(p) + (p == m_possessed ? " (ours)" : "") + " holds " + eb.Name(eb.ClassOf(w)) +
+            " with no CB_Draw/CB_Idle in its anim sets: " +
+            (from.empty() ? std::string("no squadmate or Shepard here has rifle sets to give it") :
+             added.empty() ? "it already has " + from + "'s rifle sets" : "gave it " + from + "'s rifle sets (" + added + ")") +
+            "; now CB_Draw " + (MeshHasSequence(eb, mesh, "CB_Draw") ? "yes" : "no") + ", CB_Idle " + (MeshHasSequence(eb, mesh, "CB_Idle") ? "yes" : "no"));
+    }
+}
+
 void SquadManager::HeavyPutDownTick(double now) {
     if (m_heavyGiven.empty() || now - m_heavyPutDownMs < 250.0) return;
     m_heavyPutDownMs = now;
@@ -1131,8 +1209,35 @@ void SquadManager::HeavyCleanupTick(double now) {
     }
 }
 
+bool SquadManager::GravityFix(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = m_possessed;
+    if (!me || !eb.IsLiveObject(me) || eb.IsPendingKill(me)) return false;
+    float& g = Field<float>(me, Actor_GravityScaling);
+    if (g > 0.01f) return false;
+    bool inMatinee = false;
+    AnimState(me, &inMatinee);
+    if (inMatinee || CutsceneWatch::Get().PlayingHolding(me)) return false;
+    const float was = g;
+    g = 1.0f;
+    if (m_gravityFixLogs++ < 30) {
+        const FVector l = eb.Location(me), v = eb.Velocity(me);
+        char b[200];
+        snprintf(b, sizeof(b), " had gravity scaling %.2f (physics %u at %.0f %.0f %.0f, vel z %.0f); set to 1",
+                 was, static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)), l.X, l.Y, l.Z, v.Z);
+        Log("SquadManager: our " + eb.NameWithNumber(me) + b + " (SFXAI_Henchman.ResetToIdle leaves 0 for an AI command that does not run on a pawn we play)");
+    }
+    (void)now;
+    return true;
+}
+
 // every second while we play a squadmate: the same, for physics left by a scene after the claim's own checks
 void SquadManager::PhysicsWatch(double now) {
+    // v0.21.72 (me3-qa 002689, the user's cave flight on 12 Dec: after a release and re-claim, or the host's give-back, our Liara
+    // went on "falling" at vz 0 along Z 14095 across a ledge, through the cave and off the map; SFXAI_Henchman.ResetToIdle had
+    // set m_fGravityScaling to 0 and its AI command, which puts 1 back, never runs on a pawn we possess): every tick, a
+    // squadmate we play with no gravity gets it back, outside scenes
+    if (m_possessed) GravityFix(now);
     if (now - m_physCheckMs < 1000.0) return;
     m_physCheckMs = now;
     EngineBridge& eb = EngineBridge::Get();
@@ -1506,6 +1611,7 @@ void SquadManager::HostTick(double now) {
     HostStoryBorrowTick(now);                    // v0.13.0 (stage 9 §1)
     HeavyCleanupTick(now);                       // v0.18.116 (QA 001106/001109: only clients ran it, so the host's Garrus kept the flamethrower)
     HeavyPutDownTick(now);                       // v0.21.4 (A2)
+    HeavyAnimTick(now);   // v0.21.71
 
     // Claimed companions present in this world become puppets of their player (v0.7.0: not during a
     // special section, when clients watch and their squadmates fight under the host's AI; v0.13.0: not
@@ -1898,6 +2004,73 @@ UObject* SquadManager::FindTraversalEnd(APawn* me, float range, std::string* wha
     return best;
 }
 
+// v0.21.69 (the user's two-PC run on v0.21.68, 12 Dec: Liara picked up the M-451 Firestorm, T-posed and couldn't fire it; me3-qa
+// 002669 reproduced it, Garrus in 002594 is fine): SFXCustomAction_DrawWeapon (SFXGame.txt #25760) plays BS_Draw (CB_Draw) and ends
+// only on that animation's end notification; when PlayBodyStance finds no CB_Draw for the weapon here it returns 0, no notification
+// is asked for, and the action never ends: StopCustomAction (which calls the weapon's EquipFinished) never runs, so the weapon can't
+// fire, and the stance shows the bind pose. Garrus's draw of the same weapon ends after ~1.1 s, a normal draw after ~0.4 s. A draw
+// of the squadmate we control that runs 3 s is ended the game's way (BioPawn.EndCustomAction -> StopCustomAction -> EquipFinished).
+// Its anim sets are logged with the ones holding a CB_Draw, beside the host's Shepard copy's, for the T-pose that may stay.
+void SquadManager::EndStuckDraw(APawn* me, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    // v0.21.70 (me3-qa 002675: the draw ends now and the Firestorm fires, Liara still T-poses; v0.21.69's set line skipped 7 of her
+    // 11 slots and named no Shepard copy, PlayerPawn being ours on a client): every slot is logged, at the draw's start and when it
+    // is ended, beside the host's Shepard copy and the other squadmates
+    auto setsOf = [&](APawn* p) {
+        UObject* mesh = p && eb.IsLiveObject(p) ? Field<UObject*>(p, Pawn_Mesh) : nullptr;
+        if (!mesh || !eb.IsLiveObject(mesh)) return std::string("no mesh");
+        auto& sets = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+        std::string all, draw;
+        for (int i = 0; sets.Data && i < sets.Count && i < 64; ++i) {
+            UObject* s = sets.Data[i];
+            std::string e = "[" + std::to_string(i) + "] ";
+            if (!s) e += "None";
+            else if (!eb.IsLiveObject(s)) { char b[40]; snprintf(b, sizeof(b), "not live %p", static_cast<void*>(s)); e += b; }
+            else {
+                auto& seqs = Field<TArray<UObject*>>(s, AnimSet_Sequences);
+                std::string first;
+                for (int j = 0; seqs.Data && j < seqs.Count && j < 1024; ++j) {
+                    UObject* q = seqs.Data[j];
+                    if (!q || !eb.IsLiveObject(q)) continue;
+                    const std::string sn = eb.FNameToString(Field<FNameRaw>(q, AnimSequence_SequenceName));
+                    if (first.empty()) first = sn;
+                    if (sn.find("Draw") != std::string::npos && draw.size() < 700) draw += (draw.empty() ? "" : ", ") + std::to_string(i) + ":" + sn;
+                }
+                e += eb.FullPath(s, 2) + " (" + eb.Name(eb.ClassOf(s)) + ", " + std::to_string(seqs.Data ? seqs.Count : 0) + " seqs" +
+                     (first.empty() ? "" : ", first " + first) + ")";
+            }
+            if (all.size() < 1600) all += (all.empty() ? "" : "; ") + e;
+        }
+        return std::to_string(sets.Data ? sets.Count : 0) + " slots: " + all + " | draw sequences: " + (draw.empty() ? std::string("none") : draw);
+    };
+    auto report = [&](const char* when) {
+        if (m_drawEndLogs++ >= 8) return;
+        Log(std::string("SquadManager: anim sets ") + when + ", our " + eb.NameWithNumber(me) + ": " + setsOf(me));
+        if (m_hostShepardPuppet && m_hostShepardPuppet != me && eb.IsLiveObject(m_hostShepardPuppet))
+            Log(std::string("SquadManager: anim sets ") + when + ", the host's Shepard copy " + eb.NameWithNumber(m_hostShepardPuppet) + ": " + setsOf(m_hostShepardPuppet));
+        for (SquadmateID id : { SquadmateID::Garrus, SquadmateID::Liara }) {
+            APawn* o = FindCompanion(id);
+            if (o && o != me && eb.IsLiveObject(o)) Log(std::string("SquadManager: anim sets ") + when + ", " + eb.NameWithNumber(o) + ": " + setsOf(o));
+        }
+    };
+    UObject* w = Field<UObject*>(me, Pawn_Weapon);
+    const bool heavy = w && eb.IsLiveObject(w) && IsHeavyWeaponClass(eb.ClassOf(w));
+    if (heavy && m_actionAtMs > 0 && m_drawStartLogFor != m_actionAtMs && now - m_actionAtMs > 300.0) {
+        m_drawStartLogFor = m_actionAtMs;
+        report("0.3 s into a heavy weapon's draw");
+    }
+    if (m_actionAtMs <= 0 || now - m_actionAtMs < 3000.0 || m_drawEndedFor == m_actionAtMs) return;
+    m_drawEndedFor = m_actionAtMs;
+    const std::string weapon = w && eb.IsLiveObject(w) ? eb.Name(eb.ClassOf(w)) : std::string("none");
+    Parms::NoParms np{};
+    const bool called = eb.Call(me, "EndCustomAction", "BioPawn", &np);
+    const int32_t after = Field<int32_t>(me, BioPawn_CurrentCustomAction);
+    Log("SquadManager: our " + eb.NameWithNumber(me) + "'s weapon draw (custom action 12) still runs after " +
+        std::to_string(static_cast<int>(now - m_actionAtMs)) + " ms with " + weapon + " (the game found no draw animation for it?): ended by hand: " +
+        (!called ? "EndCustomAction FAILED" : after == 0 ? "OK" : "custom action now " + std::to_string(after)));
+    report("after the draw was ended");
+}
+
 void SquadManager::TraversalWatch(double now) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* me = m_possessed;
@@ -2108,6 +2281,7 @@ void SquadManager::TraversalWatch(double now) {
         }
         ClearOurClimb(me);
     }
+    if (action == CustomAction_DrawWeapon && action == m_lastAction) EndStuckDraw(me, now);   // v0.21.69
     if (action != m_lastAction) {
         if (m_lastAction >= 0 && m_traversalLogs < 200) {
             ++m_traversalLogs;
@@ -2225,6 +2399,7 @@ void SquadManager::ClientTick(double now) {
     PhysicsWatch(now);                      // v0.18.21 (S1)
     HeavyCleanupTick(now);                  // v0.18.110 (D1)
     HeavyPutDownTick(now);                  // v0.21.4 (A2)
+    HeavyAnimTick(now);   // v0.21.71
     ClientReviveTick(now);                  // SquadRevive.cpp
     BleedFxTick(now);                       // v0.18.8 (R1)
     ReticleTick(now);                       // v0.18.9 (22c C1)

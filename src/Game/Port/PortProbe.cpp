@@ -864,11 +864,12 @@ void PortProbe::Run(const std::string& line) {
         struct B { const char* n; std::atomic<bool>* v; } bools[] = { { "steamNetworking", &c.steamNetworking }, { "steamJoinable", &c.steamJoinable },
                                                                      { "dialogueVoting", &c.dialogueVoting }, { "enemyStandIns", &c.enemyStandIns },
                                                                      { "galaxyView", &c.galaxyView },   // v0.19.148 (ME2 QA, P147-2)
-                                                                     { "noPauseInCoop", &c.noPauseInCoop } };   // v0.21.32 (ME1 QA: the 17 Nov pause-menu crash)
+                                                                     { "noPauseInCoop", &c.noPauseInCoop },   // v0.21.32 (ME1 QA: the 17 Nov pause-menu crash)
+                                                                     { "downedRagdoll", &c.downedRagdoll } };   // ME1 v0.21.225 (me1-qa: DownPoseLE1's row 5)
         std::string now;
         for (auto& s : bools) if (name == s.n) { s.v->store(on); now = s.v->load() ? "on" : "off"; }
         Log("PortProbe: setting " + arg + ": " + (!now.empty() ? "set, now " + now + (net.IsActive() && name.compare(0, 5, "steam") == 0 ? " (a session is running: takes effect at the next host/join)" : "")
-                                                                : std::string("unknown (steamNetworking, steamJoinable, dialogueVoting, enemyStandIns, galaxyView, noPauseInCoop)")));
+                                                                : std::string("unknown (steamNetworking, steamJoinable, dialogueVoting, enemyStandIns, galaxyView, noPauseInCoop, downedRagdoll)")));
     }
     else if (cmd == "padpress") {   // v0.20.67 (ME1 QA: no controller on Runt), as ME3's BodyProbe padpress: "<Back+A|Back+DPadUp|...> [ms]"
         std::istringstream in(arg);

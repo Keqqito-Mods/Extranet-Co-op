@@ -45,6 +45,7 @@
 #include "Gamepad.hpp"
 #include "GameState.hpp"
 #include "PortGame.hpp"
+#include "PortTalk.hpp"
 #include "PortScenes.hpp"
 #include "PortSquad.hpp"
 
@@ -567,6 +568,14 @@ void PortKismet::HubClientTick(double now, bool talksOnly) {
     // v0.20.31 (F1 ask 1): a press we see and don't send says why (40 lines per world)
     constexpr int kMaxPressLogs = 40;
     if (m_hubWaiting) { if (m_hubPressLogs++ < kMaxPressLogs) Log("PortKismet: Use pressed while waiting for the host's answer: not sent"); return; }
+    {   // v0.21.230 (me1-qa 002720: the action key during our copy of the host's Gianna talk asked the host for the same talk again,
+        // "the host is busy"): no hub use is asked for while our copy of the host's conversation plays (ambient lines don't count)
+        PortGame::ConvState cs;
+        if (PortGame::ReadConversation(cs) && cs.active && !cs.ended && PortTalk::Get().HostTalkIs(cs.resRef)) {
+            if (m_hubPressLogs++ < kMaxPressLogs) Log("PortKismet: Use pressed during the host's conversation " + std::to_string(cs.resRef) + " (our copy): not sent");
+            return;
+        }
+    }
     UObject* target = PortGame::SelectionTarget();
     if (target) {
         for (auto& e : m_events) {

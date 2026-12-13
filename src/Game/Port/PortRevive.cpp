@@ -41,6 +41,7 @@ void PortRevive::OnSessionEnded() {
     if (m_downed) Die("the session ended");
     SetFloor(false);
     m_hostDowned = false;
+    m_hostDiedSeen = false;
     m_hostMedigel = -1;
     m_hostBleedTenths = 0;
 }
@@ -71,6 +72,8 @@ void PortRevive::OnHostVitals(bool downed, int16_t medigel, uint16_t bleedTenths
     if (downed != m_hostDowned)
         Log(std::string("PortRevive: the host's Shepard is ") +
             (downed ? "DOWN: revive him with medi-gel" : (health >= 0.0f && health < 1.0f) ? "no longer down: health 0, he died (the host's game is over)" : "up again"));
+    if (downed) m_hostDiedSeen = false;
+    else if (m_hostDowned) m_hostDiedSeen = health >= 0.0f && health < 1.0f;   // ME1 v0.21.224: DownPoseLE1 leaves a dead Shepard lying
     m_hostDowned = downed;
     m_hostMedigel = medigel;
     m_hostBleedTenths = bleedTenths;

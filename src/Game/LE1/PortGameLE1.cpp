@@ -20,6 +20,8 @@
 #include "Stage1Probe.hpp"
 #include "StoreLE1.hpp"
 #include "MedigelLE1.hpp"
+#include "HudArcLE1.hpp"
+#include "DownPoseLE1.hpp"
 #include "MakoGunnerLE1.hpp"
 #include "FallGuardLE1.hpp"
 #include "GalaxyLE1.hpp"
@@ -2201,7 +2203,7 @@ static void PossessedFirstAidTick() {
     MedigelLE1::RequestHeal("first-aid key");
 }
 
-void ProbeTick() { OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+void ProbeTick() { OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

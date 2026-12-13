@@ -33,6 +33,9 @@ constexpr size_t Object_Name            = 0x0048;
 constexpr size_t Object_Class           = 0x0050;
 constexpr size_t Object_ObjectArchetype = 0x0058;
 constexpr size_t Field_SuperField       = 0x0060;  // UField.SuperField (NOT AUTO-GENERATED)
+constexpr size_t Field_Next             = 0x0068;  // v0.21.102: UField* UField.Next (SDK LE2 Core_classes.h; property lookup by name)
+constexpr size_t Struct_Children        = 0x0070;  // v0.21.102: UField* UStruct.Children (SDK LE2 Core_classes.h)
+static_assert(Field_Next == Field_SuperField + 8 && Struct_Children == Field_Next + 8, "UField/UStruct (LE2)");
 constexpr size_t Function_FunctionFlags = 0x00D0;  // UFunction (NOT AUTO-GENERATED; LE3 0xE0)
 constexpr size_t Function_iNative       = 0x00D4;  // short (LE3 0xE4)
 constexpr uint64_t RF_PendingKill       = 0x0000000020000000ull;  // UE3 UnObjBas.h (same engine)
@@ -91,6 +94,11 @@ constexpr size_t Pawn_DrivenVehicle = 0x0468;      // v0.19.173: APawn.DrivenVeh
 // damage module; Pawn.StartDriving and Vehicle.DriverEnter refuse a driver with Health <= 0 (Engine.txt #18125, #26138)
 constexpr size_t Pawn_Health        = 0x0570;
 constexpr size_t Pawn_HealthMax     = 0x0574;
+constexpr size_t Controller_Enemy      = 0x046C;          // v0.21.105: APawn* AController.Enemy (Engine_classes.h LE2)
+constexpr size_t BioAi_FireTarget      = 0x0554;          // v0.21.105: AActor* ABioAiController.FireTarget (SFXGame_classes.h LE2)
+constexpr size_t BioAi_ForcedTarget    = 0x055C;          // AActor* (SFXAI_Core.SelectTarget takes it outright when valid)
+constexpr size_t BioAi_PreferredTarget = 0x0564;          // AActor* (SelectTarget rates it x1.9)
+static_assert(BioAi_FireTarget + 8 == BioAi_ForcedTarget && BioAi_ForcedTarget + 8 == BioAi_PreferredTarget, "ABioAiController targets (LE2)");
 constexpr size_t Controller_Flags2B0 = 0x02B0;          // v0.19.174: AController bitfield (Engine_classes.h LE2)
 constexpr uint32_t Controller_bIsPlayer = 0x00000001;   // bIsPlayer: Vehicle.CanEnterVehicle needs it
 // v0.21.66: AController.bFire (byte, CPF_Input; Engine_classes.h LE2 0x02B4). BioPawn.Tick (SFXGame.txt #8187) stops a human-controlled
@@ -298,6 +306,10 @@ constexpr int32_t AIRequester_Coop = 64;                     // LE2 bits 1-16 ar
 constexpr size_t ModuleDamage_Flags128 = 0x0128;             // v0.21.88: USFXModule_Damage flag word; bIsDead 0x8 (002476: health 0 without it, and Pawn.IsDead said no)
 constexpr uint32_t ModuleDamage_bIsDead = 0x00000008;
 constexpr size_t ModuleDamage_CurrentHealth = 0x0118;        // float (USFXModule_Damage)
+// v0.21.100 (me2-qa 002704): MaxHealth (FScaledFloat at 0x6C, its Value +0x20; SFXGame_structs.h FScaledFloat). A Hammerhead
+// (SFXVehicleHover) keeps its health here too (SFXVehicleHover.TakeDamage, ME2 dump SFXGame.txt #32039): Pawn.Health never moves
+constexpr size_t ModuleDamage_MaxHealthValue = 0x006C + 0x20;
+static_assert(ModuleDamage_MaxHealthValue == 0x008C && ModuleDamage_MaxHealthValue < ModuleDamage_CurrentHealth, "USFXModule_Damage.MaxHealth.Value (LE2)");
 constexpr size_t Shield_CurrentShields = 0x03E0;             // float (ASFXShield_Base)
 // v0.19.94 (3 Nov C2): the regen delay ApplyDamage restarts (SFXGame.txt #31513: ShieldRegenTimer = GetShieldRegenDelay())
 constexpr size_t Shield_RegenTimer     = 0x03DC;             // float, transient (ASFXShield_Base)
@@ -380,6 +392,11 @@ constexpr size_t SFXEngine_PlayerLoadoutWeapons = 0x0B94;
 constexpr size_t LoadoutWeaponInfo_UnlockPlotId = 0x0008;
 static_assert(SFXEngine_PlayerLoadoutWeapons == 0x0B94 && LoadoutWeaponInfo_UnlockPlotId == 0x0008, "SDK LE2 USFXEngine / FLoadoutWeaponInfo");
 constexpr size_t SaveGame_Filename = 0x03F0;                 // FString
+// v0.21.97 (A4 saves, DECISIONS 80a489e5): USFXEngine bCanWriteSaveToStorage (SDK LE2 SFXGame_classes.h 0x0C40 bit 0x1); the save
+// menu (SFXSFHandler_Save.QueryFreeSpace, ME2 dump SFXGame.txt #18921) sets it before BioPlayerController.SaveGame(GetNewSaveIdx()).
+constexpr size_t SFXEngine_SaveFlags = 0x0C40;
+constexpr uint32_t SFXEngine_bCanWriteSaveToStorage = 0x00000001;
+static_assert(SFXEngine_SaveFlags == 0x0C40 && SFXEngine_bCanWriteSaveToStorage == 0x1, "SDK LE2 USFXEngine bCanWriteSaveToStorage");
 constexpr size_t Conversation_ReplyIndices = 0x0108;         // TArray<int> m_lstCurrentReplyIndices (on UBioConversation)
 constexpr size_t Conversation_InterruptInfo = 0x02A0;        // FBioInterruptReplyInfo (flags at +0x0C: bEnabled 1, bActivated 2)
 constexpr size_t Conversation_ResRefID = 0x0320;
@@ -569,6 +586,7 @@ constexpr size_t SeqOp_VariableLinks   = 0x00A8;           // TArray<FSeqVarLink
 constexpr size_t SeqInputLink_Stride   = 0x002C;           // FSeqOpInputLink (LE3 0x28)
 constexpr size_t SeqInputLink_Flags    = 0x0028;           // bHasImpulse 1, bDisabled 2
 constexpr uint32_t SeqInputLink_bHasImpulse = 0x00000001;
+constexpr uint32_t SeqInputLink_bDisabled = 0x00000002;     // v0.21.99 (F2697): SDK LE2 Engine_structs.h FSeqOpInputLink bit 0x2
 static_assert(SeqInputLink_Flags + 4 == SeqInputLink_Stride, "the flags word ends FSeqOpInputLink (LE2)");
 constexpr size_t SeqVarLink_Stride     = 0x004C;           // FSeqVarLink
 constexpr size_t SeqVarLink_LinkedVariables = 0x0000;      // TArray<USequenceVariable*>
@@ -813,6 +831,9 @@ static_assert(offsetof(Resurrect, ReturnValue) == 0x08, "Resurrect layout (LE2)"
 struct CanSave { FStringRaw Reason; uint32_t ReturnValue; };                       // ABioPlayerController_eventCanSave_Parms
 static_assert(offsetof(CanSave, ReturnValue) == 0x10, "CanSave layout (LE2)");
 struct NoParms { uint8_t unused[8]; };                                             // QuickSave, ApplyTacticalOrders (locals only)
+// v0.21.97: ABioPlayerController_execSaveGame_Parms: SaveIndex 0x00 (the local SFXSaveDescriptor 0x04..0x2C is the frame's, padded here)
+struct PCSaveGame { int32_t SaveIndex; uint8_t locals[0x2C]; };
+static_assert(offsetof(PCSaveGame, SaveIndex) == 0x00 && sizeof(PCSaveGame) == 0x30, "BioPlayerController.SaveGame layout (LE2)");
 // v0.19.175 (other players' cover, DECISIONS dd130618): ABioPawn_execSetCoverInfo_Parms, ABioPawn_eventSetCoverAction_Parms /
 // execSetCoverType (one byte), ACoverLink_eventClaim_Parms, ACoverLink_execGetSlotLocation_Parms (SFXGame/Engine_f_structs.h LE2)
 struct SetCoverInfo { void* Link; int32_t SlotIdx; int32_t LeftIdx; int32_t RightIdx; float SlotPct; };
@@ -869,6 +890,22 @@ struct GetResource { uint8_t eInvResType; uint8_t pad0[3]; int32_t ReturnValue; 
 struct AdjustResource { uint8_t eInvResType; uint8_t pad0[3]; int32_t Amount; uint32_t bShowNotification; uint32_t bIgnoreBudget; uint8_t pad[0x20]; };
 static_assert(offsetof(GetResource, ReturnValue) == 0x04 && offsetof(AdjustResource, bIgnoreBudget) == 0x0C, "inventory resource parms (LE2)");
 struct TryToDrive { void* P; uint32_t ReturnValue; uint8_t pad[0x20]; };
+// v0.21.102 (002722, the coordinator's probe: enemies never attack a co-op Hammerhead): Engine.Pawn.IsValidTargetFor (native;
+// APawn_execIsValidTargetFor_Parms: C 0x0, ReturnValue 0x8) and BioAiController.AddEnemy (event; ABioAiController_eventAddEnemy_Parms:
+// NewEnemy 0x0, BroadcastSquad 0x8, bForceNotice 0x10, bSkipBroadcast 0x14, ReturnValue 0x18, locals to 0x2C). SDK LE2 f_structs.
+struct IsValidTargetFor { void* C; uint32_t ReturnValue; uint32_t pad; };
+// v0.21.102 (n18, me2-qa 002723): SFXGameContent.SFXCombatStateData.RequestSpawn(Name nmRequesterName, array<Actor> aoSpawnPoints)
+// (ME2 dump, e.g. BioD_ArvLvl1_650Cells.txt #120-#123; not in the SDK, which has no SFXGameContent): parms in declaration order
+struct RequestSpawn { FNameRaw nmRequesterName; TArrayRaw aoSpawnPoints; };
+static_assert(offsetof(RequestSpawn, aoSpawnPoints) == 0x08 && sizeof(RequestSpawn) == 0x18, "SFXCombatStateData.RequestSpawn parms (LE2)");
+static_assert(offsetof(IsValidTargetFor, ReturnValue) == 0x08, "Pawn.IsValidTargetFor parms (LE2)");
+struct AddEnemy { void* NewEnemy; FNameRaw BroadcastSquad; uint32_t bForceNotice; uint32_t bSkipBroadcast; uint32_t ReturnValue; uint8_t locals[0x14]; };
+static_assert(offsetof(AddEnemy, ReturnValue) == 0x18 && sizeof(AddEnemy) == 0x30, "BioAiController.AddEnemy parms (LE2)");
+struct SetPreferredTarget { void* oTarget; };   // v0.21.105: ABioAiController_execSetPreferredTarget_Parms (SFXGame_f_structs.h LE2)
+// v0.21.108 (A4 split fire, DECISIONS 9b3c048b): AController_execLineOfSightTo_Parms (Engine_f_structs.h LE2): Other 0x0,
+// chkLocation 0x8 (optional; zero = the pawn's own eyes), bTryAlternateTargetLoc 0x14, ReturnValue 0x18
+struct LineOfSightTo { void* Other; FVectorRaw chkLocation; uint32_t bTryAlternateTargetLoc; uint32_t ReturnValue; uint8_t pad[0x10]; };
+static_assert(offsetof(LineOfSightTo, bTryAlternateTargetLoc) == 0x14 && offsetof(LineOfSightTo, ReturnValue) == 0x18, "Controller.LineOfSightTo parms (LE2)");
 struct DriverLeave { uint32_t bForceLeave; uint32_t ReturnValue; uint8_t pad[0x30]; };
 static_assert(offsetof(TryToDrive, ReturnValue) == 0x08 && offsetof(DriverLeave, ReturnValue) == 0x04, "vehicle parms (LE2)");
 // AActor_execSetBase_Parms (v0.19.1: undo a local attach of the squadmate a client controls)

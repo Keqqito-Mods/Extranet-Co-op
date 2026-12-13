@@ -126,6 +126,9 @@ private:
                           double streamAskedMs = 0;      // v0.18.15 (L6): we asked for its level (0 = not yet)
                           bool byPathTried = false; };   // v0.18.15 (L9): looked up by its path once
     void AskLevelFor(PendingStart& ps, const char* kind, double now);   // v0.18.15 (L6.2/L6.3)
+    // v0.21.69 (the user's two-PC run, 12 Dec: the client's own shuttle-in talk ran on and the Grunt talk never started there):
+    // the host's conversation op meets another conversation of ours that the host isn't in: ours ends, the host's starts
+    bool EndOurOtherTalkFor(const PendingStart& ps);
     // v0.18.0 (P2.1/P2.2)
     struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; };   // v0.18.22 (S6): hostShown
     int ShowHostShownGroups(UObject* interp, const std::vector<Bind>& binds, std::string& names);

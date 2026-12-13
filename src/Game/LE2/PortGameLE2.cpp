@@ -2754,6 +2754,88 @@ void ClientEndGameLE2::Tick() {
         if (!g_spawnGameOver.load()) g_spawnGameOver.store(eb.FindFunction("SpawnGameOverGUI", "BioSPGame"));
     }
     g_on.store(NetManager::Get().IsClient());
+    MissionFailTick();
+}
+
+// v0.21.101 (ME2 protocol 519; me2-qa 002704: the host's Hammerhead was destroyed, the host's game showed CRITICAL MISSION FAILURE,
+// and the client played on with nothing shown; the coordinator's go, 12 Dec): the host tells its clients when its game shows the
+// mission-failed screen (BioSPGame.SpawnGameOverGUI, the screen's timer, SFXGame.txt #21539: every game over, whatever caused it)
+// and when it leaves it with a load (its world changes). A client shows "The host's mission failed: waiting for the host" until
+// then, or until its own world changes (it followed the host's Resume or Load, PortSave). Text only: the client's game doesn't fail.
+namespace {
+bool s_mfRegistered = false;
+bool s_mfHostFailed = false;              // host: our game over screen is up (until our world changes)
+uint64_t s_mfHostEpoch = 0;
+uint16_t s_mfSerial = 0;
+double s_mfResendMs = 0;
+bool s_mfClientShown = false;             // client: the host's word is on screen
+uint64_t s_mfClientEpoch = 0;
+uint16_t s_mfClientSerial = 0;
+double s_mfRefreshMs = 0;
+constexpr const char* kMissionFailedText = "The host's mission failed: waiting for the host";
+void MissionFailSend(bool failed) {
+    HostMissionFailedPacket p{};
+    p.failed = failed ? 1 : 0;
+    p.serial = s_mfSerial;
+    NetManager::Get().Broadcast(CH_WORLD, p, true);
+}
+void MissionFailClear(const char* why) {
+    if (!s_mfClientShown) return;
+    s_mfClientShown = false;
+    PortGame::ShowNotice("", "", 0);
+    Log(std::string("PortGame (ME2): the host's mission-failed notice cleared (") + why + ")");
+}
+} // namespace
+
+void ClientEndGameLE2::MissionFailTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!s_mfRegistered) {
+        s_mfRegistered = true;
+        net.RegisterHandler(PacketType::HostMissionFailed, [](uint8_t, const uint8_t* d, size_t) {
+            if (!NetManager::Get().IsClient()) return;
+            HostMissionFailedPacket p; memcpy(&p, d, sizeof(p));
+            if (!p.failed) { MissionFailClear("the host left its mission-failed screen"); return; }
+            if (s_mfClientShown && p.serial == s_mfClientSerial) return;   // the host's resend
+            s_mfClientShown = true;
+            s_mfClientSerial = p.serial;
+            s_mfClientEpoch = EngineBridge::Get().WorldEpoch();
+            s_mfRefreshMs = 0;
+            Log("PortGame (ME2): the host's game shows its mission-failed screen (game over " + std::to_string(p.serial) +
+                "): notice shown; our game goes on until we follow the host's Resume or Load");
+        });
+    }
+    const double now = EngineBridge::NowMs();
+    if (net.IsHost()) {
+        if (g_gameOverHere.exchange(false)) {
+            if (!s_mfHostFailed) {
+                s_mfHostFailed = true;
+                s_mfHostEpoch = eb.WorldEpoch();
+                ++s_mfSerial;
+                Log("PortGame (ME2): our game shows its mission-failed screen (game over " + std::to_string(s_mfSerial) + " on " + eb.MapName() +
+                    "): told " + std::to_string(net.ConnectedClientCount()) + " client(s)");
+            }
+            MissionFailSend(true);
+            s_mfResendMs = now + 5000.0;
+        } else if (s_mfHostFailed && eb.WorldEpoch() != s_mfHostEpoch) {
+            s_mfHostFailed = false;
+            MissionFailSend(false);
+            Log("PortGame (ME2): our world changed after the mission-failed screen: told the clients it's over");
+        } else if (s_mfHostFailed && now >= s_mfResendMs) {   // a client that joined or missed it meanwhile
+            s_mfResendMs = now + 5000.0;
+            MissionFailSend(true);
+        }
+        return;
+    }
+    s_mfHostFailed = false;
+    g_gameOverHere.store(false);
+    if (!s_mfClientShown) return;
+    if (!net.IsClient()) { MissionFailClear("the session ended"); return; }
+    if (eb.WorldEpoch() != s_mfClientEpoch) { MissionFailClear("our world changed: we followed the host's load"); return; }
+    if (now >= s_mfRefreshMs) {   // another notice may have taken the one slot: put ours back every 2 s
+        s_mfRefreshMs = now + 2000.0;
+        PortGame::ShowNotice("HOST", kMissionFailedText, 3000.0);
+    }
 }
 
 void ClientEndGameLE2::OnDropped(UObject* object, UFunction* function) {

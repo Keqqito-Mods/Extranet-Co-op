@@ -26,6 +26,7 @@ using namespace Sdk;
 
 namespace {
 constexpr double kRespawnMs = 5000.0;     // the user: "a new one after a few seconds"
+constexpr double kSplitGraceMs = 5000.0;  // v0.21.110 (the user 13 Dec ~10:50, DECISIONS f2717dde): no enemy turned onto a new co-op Hammerhead for ~5 s
 constexpr double kRetryMs = 3000.0;       // a step that didn't take (spawn, drive) is tried again
 constexpr int kMaxSpawnTries = 5;         // in a row without a vehicle: stop for this section (logged)
 constexpr float kSide = 700.0f;           // ours starts this far to the right of the host's copy (the probe's default)
@@ -67,6 +68,32 @@ bool LiveVehicle(UObject* o) {
     EngineBridge& eb = EngineBridge::Get();
     // v0.19.181 (QA 001297: a destroyed copy still read as live until its samples stopped): bDeleteMe too
     return o && eb.IsLiveObject(o) && !eb.IsPendingKill(o) && eb.IsA(o, "SFXVehicleHover") && !(Field<uint32_t>(o, Actor_Flags278) & Actor_bDeleteMe);
+}
+// v0.21.100 (me2-qa 002704: the host's Hammerhead burnt and was destroyed while 'hammer1 health' read 1000/1000 throughout): a
+// Hammerhead's health is its SFXModule_Damage's CurrentHealth (SFXVehicleHover.TakeDamage, ME2 dump SFXGame.txt #32039, passes
+// DmgModule.CurrentHealth to its audio; SFXModule_Damage.ApplyDamageToHealth lowers it). Pawn.Health, which every line here read
+// until now, never moves. Without a damage module: Pawn.Health as before (logged once).
+std::string Nm(UObject* o);
+UObject* DamageModuleOf(UObject* v) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& modules = Field<TArray<UObject*>>(v, Actor_Modules);
+    for (int i = 0; modules.Data && i < modules.Count && i < 32; ++i)
+        if (modules.Data[i] && eb.IsLiveObject(modules.Data[i]) && eb.IsA(modules.Data[i], "SFXModule_Damage")) return modules.Data[i];
+    return nullptr;
+}
+int32_t VehicleHealth(UObject* v, int32_t* maxOut = nullptr) {
+    if (UObject* dm = v ? DamageModuleOf(v) : nullptr) {
+        if (maxOut) *maxOut = static_cast<int32_t>(Field<float>(dm, ModuleDamage_MaxHealthValue) + 0.5f);
+        return static_cast<int32_t>(std::ceil(Field<float>(dm, ModuleDamage_CurrentHealth)));
+    }
+    static bool s_logged = false;
+    if (v && !s_logged) { s_logged = true; Log("HammerLE2: " + Nm(v) + " has no SFXModule_Damage: its health is read from Pawn.Health"); }
+    if (maxOut) *maxOut = v ? Field<int32_t>(v, Pawn_HealthMax) : 0;
+    return v ? Field<int32_t>(v, Pawn_Health) : 0;
+}
+void SetVehicleHealth(UObject* v, int32_t hp) {
+    if (UObject* dm = DamageModuleOf(v)) Field<float>(dm, ModuleDamage_CurrentHealth) = static_cast<float>(std::max(0, hp));
+    else Field<int32_t>(v, Pawn_Health) = hp;
 }
 bool OwnVehicle(APawn* pawn) {
     UObject* o = pawn;
@@ -228,6 +255,7 @@ struct HostPuppet {
     double sentMs = 0;
     uint8_t serial = 0;
     double deadSinceMs = 0;                // health <= 0 here since
+    double graceUntilMs = 0;               // v0.21.110 (the user, DECISIONS f2717dde): split fire leaves a new one alone until then
 };
 HostPuppet s_puppets[kMaxPlayers];
 
@@ -303,6 +331,10 @@ void HostTick(double now) {
             h.spawnFails = 0;
             h.v = v;
             ++h.serial;
+            if (NetManager::Get().IsHost()) {   // v0.21.110: the respawn grace (every new copy, the first one too)
+                h.graceUntilMs = now + kSplitGraceMs;
+                Log("HammerLE2: split fire: Player " + std::to_string(slot + 1) + "'s new Hammerhead " + Nm(v) + ": grace for 5 s (no enemy turned onto it)");
+            }
             if (!NetManager::Get().IsHost()) Field<uint32_t>(v, Actor_Flags27C) &= ~Actor_bCanBeDamaged;   // v0.19.181: the host's copy decides
             // v0.19.182 (QA 001304: the copy spawned but never followed its samples): a driverless rigid-body vehicle snaps back to its
             // physics body after each SetLocation; a copy needs no physics of its own, it follows its player's samples
@@ -313,7 +345,7 @@ void HostTick(double now) {
                 Log("HammerLE2: " + Nm(v) + " physics " + std::to_string(ph) + " -> " + std::to_string(Field<uint8_t>(v, Actor_Physics)) + " (it follows its player)");
             }
             h.sentHealth = INT32_MIN;
-            Log("HammerLE2: Player " + std::to_string(slot + 1) + "'s Hammerhead here: " + Nm(v) + " (health " + std::to_string(Field<int32_t>(v, Pawn_Health)) +
+            Log("HammerLE2: Player " + std::to_string(slot + 1) + "'s Hammerhead here: " + Nm(v) + " (health " + std::to_string(VehicleHealth(v)) +
                 ", can be damaged " + ((Field<uint32_t>(v, Actor_Flags27C) & Actor_bCanBeDamaged) ? "yes" : "no") + ", weapon " + Nm(Field<UObject*>(v, Pawn_Weapon)) + ")");
         }
         APawn* pv = static_cast<APawn*>(h.v);
@@ -322,11 +354,11 @@ void HostTick(double now) {
             Log("HammerLE2: the host got into Player " + std::to_string(slot + 1) + "'s Hammerhead " + Nm(pv) + ": left");
         }
         eb.ApplyPuppetTransform(pv, h.pos, h.rot, h.vel);
-        const int32_t hp = Field<int32_t>(pv, Pawn_Health);
+        int32_t hmax = 0;
+        const int32_t hp = VehicleHealth(pv, &hmax);   // v0.21.100: the damage module's (Pawn.Health never moved)
         if (h.lastHealth != INT32_MIN && hp != h.lastHealth)
             Log("HammerLE2: Player " + std::to_string(slot + 1) + "'s Hammerhead here " + Nm(pv) + " health " + std::to_string(h.lastHealth) + " -> " + std::to_string(hp));
         h.lastHealth = hp;
-        const int32_t hmax = Field<int32_t>(pv, Pawn_HealthMax);
         if (!NetManager::Get().IsHost()) continue;   // v0.19.181: a client's copy only follows
         // v0.21.24 (the 26 Nov ME2 people session, A5: "on the host's screen they turn invisible and stay invisible"): N7 Shipwreck's
         // lava is a Kismet kill volume (BioD_N7Shipwreck Main_Sequence.SequenceReference_9.Sequence_336: SeqEvent_Touch ->
@@ -340,11 +372,15 @@ void HostTick(double now) {
             if (h.sentHealth != 0) { SendState(slot, h, 0, hmax, true); h.sentHealth = 0; h.deadSinceMs = now; }
             else if (now - h.deadSinceMs > 3000.0) {
                 Destroy(h.v);
-                Log("HammerLE2: Player " + std::to_string(slot + 1) + "'s wrecked Hammerhead here removed; a new one in 5 s");
+                // v0.21.111 (me2-qa 002778: the client had its new one 5 s after the destroy, our copy came 3.6 s later): the 5 s count
+                // from the destroy (its player's count starts at our word), not from the wreck's removal 3 s on
+                h.blockUntilMs = h.deadSinceMs + kRespawnMs;
+                char left[32];
+                std::snprintf(left, sizeof left, "%.1f", std::max(0.0, h.blockUntilMs - now) / 1000.0);
+                Log("HammerLE2: Player " + std::to_string(slot + 1) + "'s wrecked Hammerhead here removed; a new one in " + left + " s (5 s from the destroy)");
                 h.v = nullptr;
                 h.lastHealth = INT32_MIN;
                 h.sentHealth = INT32_MIN;
-                h.blockUntilMs = now + kRespawnMs;
             }
         } else if (hp != h.sentHealth && now - h.sentMs >= 250.0) {
             SendState(slot, h, hp, hmax, false);
@@ -369,6 +405,15 @@ UObject* s_destroyedWordObj = nullptr;   // v0.21.45: our Hammerhead the host sa
 double s_destroyedWordMs = 0;
 int s_destroyedWordCount = 0;              // v0.21.59: s_count at that word (a later one at the same address is its replacement)
 int s_lastDestroyedSerial = -1;          // the host's copy we were last told was destroyed (a repeat isn't our next one)
+// v0.21.107 (me2-qa 002770: every client line read '700 -> x', and StateNet 'DIVERGE hammer2 health host=714 client=464'): ours
+// is never hit here, so SFXVehicleHover.Tick's self-repair (SFXGame.txt ~line 213457: after SelfRepairDelay from LastHitTime, up
+// to MaxHealth) filled it back to 700 between the host's words. The host's copy repairs too and says so; ours holds the host's value.
+UObject* s_heldObj = nullptr;              // the vehicle s_heldHp was set on (cleared at each new one of ours, End and a map change)
+int32_t s_heldHp = INT32_MIN;
+void HoldHealthTick() {
+    if (!s_heldObj || s_heldObj != s_own || s_heldHp == INT32_MIN || !LiveVehicle(s_own)) return;
+    SetVehicleHealth(s_own, s_heldHp);   // a plain field write; the float may sit a fraction above the held value
+}
 void ClientState(const OwnVehicleStatePacket& s) {
     EngineBridge& eb = EngineBridge::Get();
     if (!LiveVehicle(s_own)) { if (s_stateLogs++ < 10) Log("HammerLE2: the host's word on our Hammerhead (health " + std::to_string(s.health) + (s.flags & kOwnVehicleDestroyed ? ", destroyed" : "") + "): we have none now"); return; }
@@ -381,11 +426,23 @@ void ClientState(const OwnVehicleStatePacket& s) {
         Replace("was destroyed on the host (copy " + std::to_string(s.serial) + ")", EngineBridge::NowMs());
         return;
     }
-    const int32_t mx = s.healthMax > 0 ? s.healthMax : Field<int32_t>(s_own, Pawn_HealthMax);
-    const int32_t hp = s.health < 1 ? 1 : (mx > 0 && s.health > mx ? mx : s.health);
-    int32_t& ours = Field<int32_t>(s_own, Pawn_Health);
+    int32_t ownMax = 0;
+    const int32_t ours = VehicleHealth(s_own, &ownMax);   // v0.21.100: the damage module's (what the HUD's bar shows)
+    // v0.21.105: if the host's copy and ours ever have different maxima, the host's health is applied as a share of its max.
+    // v0.21.106 (me2-qa 002767): a Hammerhead starts ABOVE its max: Default__SFXVehicleHover_Content.DmgMod0 has MaxHealth 700 and
+    // CurrentHealth 1200 (ME2 dump BioP_N7HamTut #323), on both screens; self-repair only fills up to 700 (SFXVehicleHover.Tick,
+    // SFXGame.txt ~#213457). So the maxima were equal, and the cap at our max (700) hid every hit from 1200 down to 700: blast
+    // damage (002740), `hammer hurt` (002767). No cap at the max now, only a sanity bound for a bad packet.
+    int32_t hp = s.health;
+    if (s.healthMax > 0 && ownMax > 0 && s.healthMax != ownMax)
+        hp = static_cast<int32_t>((static_cast<int64_t>(s.health) * ownMax + s.healthMax / 2) / s.healthMax);
+    const int32_t bound = 4 * std::max(ownMax, s.healthMax);
+    if (bound > 0 && hp > bound) hp = bound;
+    if (hp < 1) hp = 1;
     if (ours != hp && s_stateLogs++ < 40) Log("HammerLE2: our Hammerhead " + Nm(s_own) + " health " + std::to_string(ours) + " -> " + std::to_string(hp) + " (the host's copy)");
-    ours = hp;
+    SetVehicleHealth(s_own, hp);
+    s_heldObj = s_own;   // v0.21.107: held there every tick (HoldHealthTick)
+    s_heldHp = hp;
     (void)eb;
 }
 bool s_stateRegistered = false;
@@ -510,6 +567,7 @@ void End(const char* why) {
     s_deadSinceMs = 0;
     s_spawnTries = 0;
     s_count = 0;
+    s_heldObj = nullptr;   // v0.21.107
     s_gaveUp = false;
     if (!s_retire) ReleaseDriver();
 }
@@ -595,6 +653,7 @@ void Step(double now) {
         s_spawnTries = 0;
         s_own = v;
         ++s_count;
+        s_heldObj = nullptr;   // v0.21.107: a new one of ours keeps its own health until the host's word
         Field<uint32_t>(v, Actor_Flags27C) &= ~Actor_bCanBeDamaged;   // v0.19.162: our world doesn't destroy it
         const FVector nl = eb.Location(static_cast<APawn*>(v));
         char buf[96];
@@ -623,7 +682,7 @@ void Step(double now) {
         const bool isPlayer = c && eb.IsLiveObject(c) && (Field<uint32_t>(c, Controller_Flags2B0) & Controller_bIsPlayer);
         why = " (Driver " + (drv ? Nm(drv) : std::string("none")) + ", P.DrivenVehicle " + (dv ? Nm(dv) : std::string("none")) +
               ", P.Controller " + (c ? Nm(c) : std::string("none")) + (c == eb.PC() ? " = our PC" : "") + ", bIsPlayer " + (isPlayer ? "1" : "0") +
-              ", P.Health " + std::to_string(Field<int32_t>(ours, Pawn_Health)) + ", vehicle Health " + std::to_string(Field<int32_t>(s_own, Pawn_Health)) + ")";
+              ", P.Health " + std::to_string(Field<int32_t>(ours, Pawn_Health)) + ", vehicle health " + std::to_string(VehicleHealth(s_own)) + ")";
     }
     Parms::TryToDrive p{};
     p.P = ours;
@@ -650,11 +709,318 @@ void HostProbe(const std::string& args) {
     if (!LiveVehicle(h.v)) { Log("HammerLE2: probe " + v + ": no copy of Player " + std::to_string(player) + "'s Hammerhead here"); return; }
     // v0.19.181 (QA 001297: Destroy on the copy told no one): a kill is health 0, as the host's world would leave it: its player is
     // told at once and the wreck goes 3 s later
-    if (v == "kill") { Log("HammerLE2: probe kill: " + Nm(h.v) + " health " + std::to_string(Field<int32_t>(h.v, Pawn_Health)) + " -> 0"); Field<int32_t>(h.v, Pawn_Health) = 0; return; }
-    int32_t& hp = Field<int32_t>(h.v, Pawn_Health);
-    const int32_t before = hp;
-    hp = hp - n < 1 ? 1 : hp - n;
+    if (v == "kill") { Log("HammerLE2: probe kill: " + Nm(h.v) + " health " + std::to_string(VehicleHealth(h.v)) + " -> 0"); SetVehicleHealth(h.v, 0); return; }
+    const int32_t before = VehicleHealth(h.v);
+    const int32_t hp = before - n < 1 ? 1 : before - n;
+    SetVehicleHealth(h.v, hp);
     Log("HammerLE2: probe hurt: " + Nm(h.v) + " health " + std::to_string(before) + " -> " + std::to_string(hp));
+}
+
+// v0.21.102 (me2-qa 002722: a geth drone 600 units in front of Player 2's Hammerhead kept shooting the host's, 4400 away; the
+// coordinator: a probe first, no gameplay change): SFXAI_Core.SelectTarget (ME2 dump SFXGame.txt #12222) picks only from the AI's
+// EnemyList, which BioAiController.AddEnemy (#1278) fills, and both refuse a pawn whose native Pawn.IsValidTargetFor(Controller)
+// (Engine.txt #17631) is false. `hammer target <player>` (host) asks IsValidTargetFor of that player's Hammerhead copy for every AI
+// controller that has the host's Shepard as a valid target (the hostile ones), next to the host's own Hammerhead and Shepard as
+// the controls; `... add` also calls AddEnemy(copy, None, bForceNotice, bSkipBroadcast) on each of them and logs what it returns.
+struct AimHold { AController* c; APawn* p; UObject* oldPreferred; UObject* oldForced; };
+std::vector<AimHold> s_aim;
+int s_aimPlayer = 0;
+bool s_aimForce = false;
+double s_aimUntilMs = 0, s_aimNextLogMs = 0;
+// The 'prefer'/'force' hold: set again every tick (the game may clear them), each AI's target logged every 2 s, put back at the end
+void AimTick(double now) {
+    if (s_aim.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* copy = (s_aimPlayer >= 2 && s_aimPlayer <= kMaxPlayers) ? s_puppets[s_aimPlayer - 1].v : nullptr;
+    const bool end = now >= s_aimUntilMs || !LiveVehicle(copy);
+    const bool logNow = end || now >= s_aimNextLogMs;
+    if (logNow) s_aimNextLogMs = now + 2000.0;
+    int onCopy = 0, alive = 0;
+    for (AimHold& h : s_aim) {
+        if (!h.c || !eb.IsLiveObject(h.c) || !h.p || !eb.IsLiveObject(h.p) || eb.IsDead(h.p)) continue;
+        ++alive;
+        if (end) {
+            Field<UObject*>(h.c, BioAi_ForcedTarget) = h.oldForced;
+            Parms::SetPreferredTarget s{ h.oldPreferred };
+            if (!eb.Call(h.c, "SetPreferredTarget", "BioAiController", &s)) Field<UObject*>(h.c, BioAi_PreferredTarget) = h.oldPreferred;
+            continue;
+        }
+        if (s_aimForce) Field<UObject*>(h.c, BioAi_ForcedTarget) = copy;
+        else if (Field<UObject*>(h.c, BioAi_PreferredTarget) != copy) {
+            Parms::SetPreferredTarget s{ copy };
+            if (!eb.Call(h.c, "SetPreferredTarget", "BioAiController", &s)) Field<UObject*>(h.c, BioAi_PreferredTarget) = copy;
+        }
+        UObject* fire = Field<UObject*>(h.c, BioAi_FireTarget);
+        UObject* enemy = Field<UObject*>(h.c, Controller_Enemy);
+        if (fire == copy) ++onCopy;
+        if (logNow) Log("HammerLE2: target " + std::string(s_aimForce ? "force" : "prefer") + ": " + Nm(h.p) + " fire target " + (fire ? Nm(fire) : std::string("None")) +
+                        ", enemy " + (enemy ? Nm(enemy) : std::string("None")) + (fire == copy ? " (the copy)" : ""));
+    }
+    if (logNow) Log("HammerLE2: target " + std::string(s_aimForce ? "force" : "prefer") + ": " + std::to_string(onCopy) + " of " + std::to_string(alive) +
+                    " AI(s) firing at Player " + std::to_string(s_aimPlayer) + "'s copy (health " + (LiveVehicle(copy) ? std::to_string(VehicleHealth(copy)) : std::string("gone")) + ")" +
+                    (end ? "; the hold ends, their targets put back" : ""));
+    if (end) s_aim.clear();
+}
+
+// v0.21.108 (A4, the user 13 Dec ~09:15, DECISIONS 9b3c048b; docs/LE2/PROPOSAL_A4_hammerhead_targeting_2026-12-13.md): split fire.
+// On the host, enemies take turns at the players' own Hammerheads (the host's copies of them): PreferredTarget did nothing in 30 s
+// (002770), ForcedTarget turned the drone at once (SFXAI_Core.SelectTarget, ME2 dump SFXGame.txt #12222, takes a valid ForcedTarget
+// outright). With n co-op Hammerheads here, about n/(n+1) of the hostile AIs are on one at a time (2 players: half). A turn lasts
+// 8-10 s; then the AI picks as the game does for as long again before its next turn. A turn starts and lasts only while the copy is a
+// valid target for that AI, in its line of sight (Controller.LineOfSightTo) and within kSplitRange; the AI's old ForcedTarget
+// is put back at every release. Each turn and release is logged with its reason. `hammer split on|off|show` (host) for tests.
+constexpr float kSplitRange = 4500.0f;     // the drone shot the host's Hammerhead 4400 away (002722)
+constexpr double kSplitScanMs = 1000.0;
+constexpr double kSplitRestMs = 9000.0;
+struct SplitTurn { AController* c; APawn* p; uint8_t slot; UObject* copy; UObject* oldForced; double untilMs; };
+struct SplitRest { AController* c; double untilMs; };
+std::vector<SplitTurn> s_turns;
+std::vector<SplitRest> s_rests;
+bool s_splitOn = true;
+double s_splitScanAtMs = 0;
+unsigned s_splitSerial = 0;
+int s_splitLogs = 0, s_splitTurnsMap = 0, s_splitReleasesMap = 0;
+void SplitLog(const std::string& s) { if (s_splitLogs++ < 600) Log(s); }
+int ValidFor(UObject* target, AController* c) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!target || !eb.IsLiveObject(target)) return -1;
+    Parms::IsValidTargetFor v{ c, 0, 0 };
+    return eb.Call(target, "IsValidTargetFor", "Pawn", &v) ? (v.ReturnValue ? 1 : 0) : -2;
+}
+bool InSight(AController* c, UObject* target) {
+    Parms::LineOfSightTo l{};
+    l.Other = target;
+    return EngineBridge::Get().Call(c, "LineOfSightTo", "Controller", &l) && l.ReturnValue;
+}
+float Dist(EngineBridge& eb, UObject* a, UObject* b) {
+    const FVector x = eb.Location(static_cast<AActor*>(a)), y = eb.Location(static_cast<AActor*>(b));
+    return std::sqrt((x.X - y.X) * (x.X - y.X) + (x.Y - y.Y) * (x.Y - y.Y) + (x.Z - y.Z) * (x.Z - y.Z));
+}
+// The hostile AIs here: a BioAiController with the host's Shepard or the host's Hammerhead as a valid target (as `hammer target`)
+std::vector<std::pair<APawn*, AController*>> HostileAIs() {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<std::pair<APawn*, AController*>> out;
+    APawn* hostVehicle = LevelVehicle();
+    APawn* shep = nullptr;
+    for (APawn* p : PortGame::SquadMembers()) if (eb.IsA(p, "SFXPawn_Player")) { shep = p; break; }
+    for (APawn* p : eb.CollectPawns()) {
+        AController* c = eb.ControllerOf(p);
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "BioAiController") || eb.IsDead(p) || p == hostVehicle) continue;
+        bool skip = false;
+        for (APawn* m : PortGame::SquadMembers()) skip = skip || m == p;
+        for (const HostPuppet& h : s_puppets) skip = skip || h.v == p;
+        if (skip) continue;
+        if (ValidFor(shep, c) == 1 || ValidFor(hostVehicle, c) == 1) out.emplace_back(p, c);
+        if (out.size() >= 24) break;
+    }
+    return out;
+}
+bool Wrecked(UObject* v) { return VehicleHealth(v) <= 0 || EngineBridge::Get().IsDownOrDead(static_cast<APawn*>(v)); }   // v0.21.109
+void SplitRelease(SplitTurn& t, const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (t.c && eb.IsLiveObject(t.c)) {
+        UObject* back = t.oldForced && eb.IsLiveObject(t.oldForced) ? t.oldForced : nullptr;
+        Field<UObject*>(t.c, BioAi_ForcedTarget) = back;
+        s_rests.push_back({ t.c, EngineBridge::NowMs() + kSplitRestMs });
+    }
+    ++s_splitReleasesMap;
+    SplitLog("HammerLE2: split fire: " + Nm(t.p) + " released from Player " + std::to_string(t.slot + 1) + "'s Hammerhead " + Nm(t.copy) + " (" + why +
+             "); its ForcedTarget back to " + (t.oldForced && eb.IsLiveObject(t.oldForced) ? Nm(t.oldForced) : std::string("None")));
+}
+void SplitReleaseAll(const char* why) {
+    for (SplitTurn& t : s_turns) SplitRelease(t, why);
+    s_turns.clear();
+}
+void SplitFireTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    const bool host = net.IsActive() && net.IsHost();
+    int copies = 0;
+    for (const HostPuppet& h : s_puppets) if (LiveVehicle(h.v)) ++copies;
+    if (!host || !s_splitOn || copies == 0 || !s_aim.empty()) {   // the probe's hold has the AIs to itself
+        if (!s_turns.empty()) SplitReleaseAll(!s_splitOn ? "split fire off" : !s_aim.empty() ? "the target probe holds them" : "no co-op Hammerhead here");
+        s_rests.clear();
+        return;
+    }
+    // every tick: the held ones keep their ForcedTarget (the game may clear it)
+    for (size_t i = 0; i < s_turns.size();) {
+        SplitTurn& t = s_turns[i];
+        const char* why = nullptr;
+        if (!t.c || !eb.IsLiveObject(t.c) || !t.p || !eb.IsLiveObject(t.p) || eb.IsDead(t.p)) why = "the AI died";
+        // v0.21.109 (me2-qa 002775: a wreck stays live 3 s before it is removed, and stayed forced, taking a hit at -25): health <= 0
+        // or dead counts as destroyed
+        else if (!LiveVehicle(t.copy) || s_puppets[t.slot].v != t.copy || Wrecked(t.copy)) why = "the Hammerhead was destroyed";
+        else if (now >= t.untilMs) why = "the turn's time is up";
+        if (why) { SplitRelease(t, why); s_turns.erase(s_turns.begin() + i); continue; }
+        Field<UObject*>(t.c, BioAi_ForcedTarget) = t.copy;
+        ++i;
+    }
+    // v0.21.110: the end of each respawn grace, logged once
+    for (int s = 1; s < kMaxPlayers; ++s) {
+        HostPuppet& h = s_puppets[s];
+        if (h.graceUntilMs <= 0 || now < h.graceUntilMs) continue;
+        h.graceUntilMs = 0;
+        if (LiveVehicle(h.v)) SplitLog("HammerLE2: split fire: Player " + std::to_string(s + 1) + "'s Hammerhead " + Nm(h.v) + ": grace over");
+    }
+    if (now < s_splitScanAtMs) return;
+    s_splitScanAtMs = now + kSplitScanMs;
+    s_rests.erase(std::remove_if(s_rests.begin(), s_rests.end(), [&](const SplitRest& r) { return now >= r.untilMs || !eb.IsLiveObject(r.c); }), s_rests.end());
+    // once a second: sight and range for the held ones
+    for (size_t i = 0; i < s_turns.size();) {
+        SplitTurn& t = s_turns[i];
+        const char* why = nullptr;
+        if (Dist(eb, t.p, t.copy) > kSplitRange) why = "out of range";
+        else if (!InSight(t.c, t.copy)) why = "out of sight";
+        else if (ValidFor(t.copy, t.c) != 1) why = "no longer a valid target";
+        if (why) { SplitRelease(t, why); s_turns.erase(s_turns.begin() + i); continue; }
+        ++i;
+    }
+    const auto ais = HostileAIs();
+    const int want = static_cast<int>((static_cast<int>(ais.size()) * copies * 2 + (copies + 1)) / (2 * (copies + 1)));   // rounded
+    for (const auto& [p, c] : ais) {
+        if (static_cast<int>(s_turns.size()) >= want) break;
+        bool busy = false;
+        for (const SplitTurn& t : s_turns) busy = busy || t.c == c;
+        for (const SplitRest& r : s_rests) busy = busy || r.c == c;
+        if (busy) continue;
+        // the copy in range and sight with the fewest AIs on it, then the nearest
+        int best = -1, bestOn = INT_MAX;
+        float bestD = 0;
+        for (int s = 1; s < kMaxPlayers; ++s) {
+            UObject* v = s_puppets[s].v;
+            if (!LiveVehicle(v)) continue;
+            const float d = Dist(eb, p, v);
+            if (now < s_puppets[s].graceUntilMs || Wrecked(v) || d > kSplitRange || ValidFor(v, c) != 1 || !InSight(c, v)) continue;
+            int on = 0;
+            for (const SplitTurn& t : s_turns) on += t.copy == v;
+            if (on < bestOn || (on == bestOn && d < bestD)) { best = s; bestOn = on; bestD = d; }
+        }
+        if (best < 0) continue;
+        UObject* v = s_puppets[best].v;
+        const double len = 8000.0 + static_cast<double>((s_splitSerial++ * 617u) % 2001u);
+        SplitTurn t{ c, p, static_cast<uint8_t>(best), v, Field<UObject*>(c, BioAi_ForcedTarget), now + len };
+        Parms::AddEnemy a{};
+        a.NewEnemy = v;
+        a.bForceNotice = 1;
+        a.bSkipBroadcast = 1;
+        eb.Call(c, "AddEnemy", "BioAiController", &a);
+        Field<UObject*>(c, BioAi_ForcedTarget) = v;
+        s_turns.push_back(t);
+        ++s_splitTurnsMap;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.0f", bestD);
+        SplitLog("HammerLE2: split fire: " + Nm(p) + " turns to Player " + std::to_string(best + 1) + "'s Hammerhead " + Nm(v) + " for " +
+                 std::to_string(static_cast<int>(len / 1000.0 + 0.5)) + " s (" + buf + " away, in sight; " + std::to_string(s_turns.size()) + " of " +
+                 std::to_string(ais.size()) + " hostile AI(s) on co-op Hammerheads, " + std::to_string(want) + " wanted)");
+    }
+}
+void SplitProbe(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    char verb[16] = {0}, mode[16] = {0};
+    std::sscanf(args.c_str(), "%15s %15s", verb, mode);
+    const std::string m = mode;
+    if (m == "on" || m == "off") { s_splitOn = m == "on"; Log(std::string("HammerLE2: split fire ") + (s_splitOn ? "on" : "off")); return; }
+    if (!NetManager::Get().IsHost()) { Log("HammerLE2: split: hammer split on|off|show (host)"); return; }
+    const auto ais = HostileAIs();
+    Log("HammerLE2: split fire " + std::string(s_splitOn ? "on" : "off") + ": " + std::to_string(ais.size()) + " hostile AI(s), " + std::to_string(s_turns.size()) +
+        " on co-op Hammerheads now; this map " + std::to_string(s_splitTurnsMap) + " turn(s), " + std::to_string(s_splitReleasesMap) + " release(s)");
+    for (const auto& [p, c] : ais) {
+        std::string line = "HammerLE2: split: " + Nm(p) + ":";
+        for (int s = 1; s < kMaxPlayers; ++s) {
+            UObject* v = s_puppets[s].v;
+            if (!LiveVehicle(v)) continue;
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%.0f", Dist(eb, p, v));
+            line += " Player " + std::to_string(s + 1) + "'s " + Nm(v) + " " + buf + " away (range " + (Dist(eb, p, v) <= kSplitRange ? "yes" : "no") +
+                    "), sight " + (InSight(c, v) ? "yes" : "no") + ", valid " + (ValidFor(v, c) == 1 ? "yes" : "no") + ";";
+        }
+        bool on = false;
+        for (const SplitTurn& t : s_turns) on = on || t.c == c;
+        UObject* fire = Field<UObject*>(c, BioAi_FireTarget);
+        Log(line + " fire target " + (fire ? Nm(fire) : std::string("None")) + (on ? " (on its turn)" : ""));
+    }
+}
+
+void TargetProbe(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    char verb[16] = {0}, mode[16] = {0};
+    int player = 0;
+    std::sscanf(args.c_str(), "%15s %d %15s", verb, &player, mode);
+    const bool add = std::string(mode) == "add";
+    // v0.21.105 (A4, me2-qa 002747: the copy is valid and AddEnemy takes it, but SelectTarget never picks it): 'prefer' / 'force'
+    // give each hostile AI the copy as PreferredTarget (rated x1.9) or ForcedTarget (taken outright) for 30 s, put back after
+    const bool prefer = std::string(mode) == "prefer", force = std::string(mode) == "force";
+    if (prefer || force) { s_aim.clear(); s_aimPlayer = player; s_aimForce = force; s_aimUntilMs = EngineBridge::NowMs() + 30000.0; s_aimNextLogMs = 0; }
+    if (!NetManager::Get().IsHost() || player < 2 || player > kMaxPlayers) { Log("HammerLE2: target: hammer target <player 2-3> [add|prefer|force] (host)"); return; }
+    UObject* copy = s_puppets[player - 1].v;
+    if (!LiveVehicle(copy)) { Log("HammerLE2: target: no copy of Player " + std::to_string(player) + "'s Hammerhead here"); return; }
+    APawn* hostVehicle = LevelVehicle();
+    APawn* shep = nullptr;
+    for (APawn* p : PortGame::SquadMembers()) if (eb.IsA(p, "SFXPawn_Player")) { shep = p; break; }
+    auto valid = [&](UObject* target, AController* c) -> int {
+        if (!target || !eb.IsLiveObject(target)) return -1;
+        Parms::IsValidTargetFor v{ c, 0, 0 };
+        return eb.Call(target, "IsValidTargetFor", "Pawn", &v) ? (v.ReturnValue ? 1 : 0) : -2;
+    };
+    auto word = [](int r) { return r == 1 ? std::string("yes") : r == 0 ? std::string("no") : r == -1 ? std::string("none") : std::string("call failed"); };
+    const UObject* driver = Field<UObject*>(copy, Vehicle_Driver);
+    Log("HammerLE2: target: Player " + std::to_string(player) + "'s copy " + Nm(copy) + " (driver " + (driver ? Nm(const_cast<UObject*>(driver)) : std::string("none")) +
+        ", controller " + (eb.ControllerOf(static_cast<APawn*>(copy)) ? Nm(eb.ControllerOf(static_cast<APawn*>(copy))) : std::string("none")) +
+        ", can be damaged " + ((Field<uint32_t>(copy, Actor_Flags27C) & Actor_bCanBeDamaged) ? "yes" : "no") + ", health " + std::to_string(VehicleHealth(copy)) +
+        "); the host's Hammerhead " + (hostVehicle ? Nm(hostVehicle) : std::string("none")) + ", Shepard " + (shep ? Nm(shep) : std::string("none")) + (add ? "; adding it" : ""));
+    int n = 0, hostile = 0, copyValid = 0, added = 0;
+    for (APawn* p : eb.CollectPawns()) {
+        AController* c = eb.ControllerOf(p);
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "BioAiController") || eb.IsDead(p)) continue;
+        bool squad = false;
+        for (APawn* m : PortGame::SquadMembers()) squad = squad || m == p;
+        if (squad || p == copy || p == hostVehicle) continue;
+        ++n;
+        const int vs = valid(shep, c), vh = valid(hostVehicle, c), vc = valid(copy, c);
+        // v0.21.103 (me2-qa 002740: the drone didn't count): a driving Shepard isn't a valid target, the host's Hammerhead is
+        const bool enemy = vs == 1 || vh == 1;
+        std::string line = "HammerLE2: target: " + Nm(p) + " (" + Nm(c) + "): Shepard valid " + word(vs) + ", the host's Hammerhead " + word(vh) + ", the copy " + word(vc);
+        if (!enemy) { if (n <= 16) Log(line + "; not an enemy of the host's (skipped)"); continue; }
+        ++hostile;
+        if (vc == 1) ++copyValid;
+        if ((prefer || force) && s_aim.size() < 16) {
+            AimHold h{ c, p, Field<UObject*>(c, BioAi_PreferredTarget), Field<UObject*>(c, BioAi_ForcedTarget) };
+            s_aim.push_back(h);
+            line += force ? "; ForcedTarget set to the copy for 30 s" : "; PreferredTarget set to the copy for 30 s";
+        }
+        if (add || prefer || force) {
+            Parms::AddEnemy a{};
+            a.NewEnemy = copy;
+            a.bForceNotice = 1;
+            a.bSkipBroadcast = 1;
+            const bool called = eb.Call(c, "AddEnemy", "BioAiController", &a);
+            line += std::string("; AddEnemy ") + (called ? (a.ReturnValue ? "true" : "false") : "call failed");
+            if (called && a.ReturnValue) ++added;
+        }
+        if (hostile <= 16) Log(line);
+    }
+    Log("HammerLE2: target: " + std::to_string(n) + " AI pawn(s), " + std::to_string(hostile) + " hostile to the host's Shepard or Hammerhead, " + std::to_string(copyValid) +
+        " of them see the copy as a valid target" + (add ? ", AddEnemy true for " + std::to_string(added) : std::string()));
+}
+
+// v0.21.100 (me2-qa 002704: 'invulnerable on' held only the on-foot pawns, and a geth drone destroyed the host's Hammerhead, a mission
+// failure, in the middle of A4): on the host, the level's Hammerhead (the host's own) back to full; the players' own Hammerheads (the
+// host's copies of them) are left alone, so A4 still sees their damage. Logged at most every 2 s.
+bool RefillHostVehicle(double now) {
+    NetManager& net = NetManager::Get();
+    if (net.IsActive() && !net.IsHost()) return false;
+    APawn* v = LevelVehicle();
+    if (!LiveVehicle(v)) return false;
+    int32_t mx = 0;
+    const int32_t hp = VehicleHealth(v, &mx);
+    if (mx <= 0 || hp >= mx) return false;
+    SetVehicleHealth(v, mx);
+    static double s_logMs = -1e9;
+    if (now - s_logMs >= 2000.0) {
+        s_logMs = now;
+        Log("Probe: invulnerable: the host's Hammerhead " + Nm(v) + " refilled from " + std::to_string(hp) + "/" + std::to_string(mx));
+    }
+    return true;
 }
 
 APawn* HostCopy() { return s_active ? LevelVehicle() : nullptr; }
@@ -678,7 +1044,8 @@ void ReportStateNet() {
         if (slot == 0) StateNet::Report(name, StateNet::Field::Present, 1);
         const FVector l = eb.Location(static_cast<APawn*>(v));
         StateNet::ReportLocation(name, l.X, l.Y, l.Z);
-        const int32_t hp = Field<int32_t>(v, Pawn_Health), mx = Field<int32_t>(v, Pawn_HealthMax);
+        int32_t mx = 0;
+        const int32_t hp = VehicleHealth(v, &mx);   // v0.21.100 (002704): the damage module's
         if (mx > 0) StateNet::Report(name, StateNet::Field::Health, std::max(0, std::min(1000, static_cast<int32_t>(1000LL * hp / mx))), -1);
         StateNet::Report(name, StateNet::Field::Hidden, (Field<uint32_t>(v, Actor_HiddenFlags) & Actor_bHidden) ? 1 : 0);
     }
@@ -883,8 +1250,10 @@ void Tick() {
     }
     static const bool s_snRegistered = (PortStateNet::RegisterExtra(&ReportStateNet), true);   // v0.21.32 (automation item 1)
     (void)s_snRegistered;
-    if (eb.MapName() != s_map) { s_hostCopy = nullptr; for (HostPuppet& h : s_puppets) h = HostPuppet{}; s_map = eb.MapName(); s_own = nullptr; s_retire = nullptr; s_respawnAtMs = 0; s_painSinceMs = 0; s_painVolume = nullptr; s_driver = nullptr; s_probe.clear(); s_active = false; s_deadSinceMs = 0; s_spawnTries = 0; s_count = 0; s_gaveUp = false; }
+    if (eb.MapName() != s_map) { s_hostCopy = nullptr; for (HostPuppet& h : s_puppets) h = HostPuppet{}; s_map = eb.MapName(); s_own = nullptr; s_retire = nullptr; s_respawnAtMs = 0; s_painSinceMs = 0; s_painVolume = nullptr; s_driver = nullptr; s_probe.clear(); s_active = false; s_deadSinceMs = 0; s_spawnTries = 0; s_count = 0; s_gaveUp = false; s_heldObj = nullptr; s_turns.clear(); s_rests.clear(); s_splitLogs = 0; s_splitTurnsMap = 0; s_splitReleasesMap = 0; }
     if (net.IsActive()) HostTick(EngineBridge::NowMs());   // v0.19.177 (host), v0.19.181 (clients): copies of other players' own Hammerheads
+    AimTick(EngineBridge::NowMs());   // v0.21.105: the 'hammer target <player> prefer|force' probe's hold
+    SplitFireTick(EngineBridge::NowMs());   // v0.21.108: A4 split fire (host)
     MineTick(EngineBridge::NowMs());   // v0.21.3
     GotoCheckTick(EngineBridge::NowMs());   // v0.21.6
     const bool want = net.IsClient() && net.IsHandshaken() && eb.InMission() && PortSquad::Get().HostSpecialMode() != 0 &&
@@ -903,6 +1272,7 @@ void Tick() {
         Log("HammerLE2: the host drives its Hammerhead; we take our own");
     }
     HoldHostCopy();   // v0.21.0
+    HoldHealthTick();   // v0.21.107
     Step(EngineBridge::NowMs());
 }
 

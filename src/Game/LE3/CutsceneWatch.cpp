@@ -556,6 +556,36 @@ void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
     if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
 }
 
+// v0.21.69 (the user's two-PC run on v0.21.68, 12 Dec, Grunt intro on the client): the client reached Tuchanka before the host,
+// so its own Kismet ran the shuttle-in talk (krogru_shuttle_in_v_dlg). The host's ended when its Grunt talk began; ours went round
+// again, and the host's StartConversation_6 (krogru_kroganteam_grunt_m_dlg) was skipped here as "a conversation is already
+// running here": camera-only for 80 s. One full conversation runs at a time, so when the host starts another conversation than
+// ours and its dialogue state doesn't name ours, ours is over on the host: it ends here (BioConversationManager.RemoveConversation,
+// as KismetSync::LocalTalkGuard) and the host's starts. The same conversation, or one the host still runs, stays.
+bool CutsceneWatch::EndOurOtherTalkFor(const PendingStart& ps) {
+    EngineBridge& eb = EngineBridge::Get();
+    WorldSync& ws = WorldSync::Get();
+    if (!ps.op || !eb.IsA(ps.op, "SFXSeqAct_StartAmbientConv")) return false;
+    UObject* want = Field<UObject*>(ps.op, StartAmbientConv_Conv);
+    UObject* ctrl = ws.LocalTalk();
+    UObject* ours = ctrl ? Field<UObject*>(ctrl, ConvController_ConvData) : nullptr;
+    if (!want || !ours || want == ours || !eb.IsLiveObject(ours)) return false;
+    const int32_t ourRes = Field<int32_t>(ours, Conversation_ResRefID);
+    const int32_t wantRes = eb.IsLiveObject(want) ? Field<int32_t>(want, Conversation_ResRefID) : 0;
+    const DialogueStatePacket& host = ws.RemoteDialogue();
+    if (host.active && host.conversationResRef == ourRes) return false;   // the host is still in ours
+    UObject* wi = eb.WorldInfo();
+    UObject* mgr = wi ? Field<UObject*>(wi, BioWorldInfo_ConversationManager) : nullptr;
+    Parms::RemoveConversation rc{ ctrl, {} };
+    const bool ended = mgr && eb.Call(mgr, "RemoveConversation", "BioConversationManager", &rc);
+    const bool clear = ended && !ws.LocalConversationRunning();
+    Log("CutsceneWatch: the host's conversation op " + ps.path + " (conversation " + std::to_string(wantRes) + ") meets our own conversation " +
+        std::to_string(ourRes) + " (" + eb.NameWithNumber(ours) + "), which the host isn't in (host: " +
+        (host.active ? "conversation " + std::to_string(host.conversationResRef) : std::string("none")) + "): " +
+        (!ended ? "RemoveConversation FAILED" : clear ? "ours ended here; the host's starts" : "ours ended, but a conversation still runs here"));
+    return clear;
+}
+
 void CutsceneWatch::ClientApplyOpStarts(double now) {
     if (m_starts.empty()) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -637,7 +667,7 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
         if (!ins.Data || input >= ins.Count) { Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": input " + std::to_string(input) + " doesn't exist here"); continue; }
         std::string skip;
         if (ps.kind != 2 && isInterp && input == 0 && (Field<uint32_t>(ps.op, Interp_Flags) & Interp_bIsPlaying)) skip = "it is already playing here";
-        else if (ps.kind == 2 && ws.LocalConversationRunning()) skip = "a conversation is already running here";
+        else if (ps.kind == 2 && ws.LocalConversationRunning() && !EndOurOtherTalkFor(ps)) skip = "a conversation is already running here";
         // v0.18.22 (WORKLIST_2026-10-27 S7: 21:48:45 "the host's hub scene with Liara T'Soni: we keep walking (banner)", then the
         // conversation started here anyway and stayed 2-3 lines behind): a player told to keep walking doesn't play it
         else if (ps.kind == 2 && InHub() && HubSceneNotWatching()) skip = "we were told to keep walking (the host's hub scene isn't ours to watch)";

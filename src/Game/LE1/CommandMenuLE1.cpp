@@ -28,6 +28,7 @@
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "GameState.hpp"
+#include "HudArcLE1.hpp"
 #include "MedigelLE1.hpp"
 #include "PortCombat.hpp"
 #include "PortSquad.hpp"
@@ -81,6 +82,7 @@ int PowerIndex(const std::string& name) {
 
 bool AllowHudEvent(UObject* handler, const void* parms) {
     const auto* p = static_cast<const Parms::HudHandleEvent*>(parms);
+    if (p) HudArcLE1::OnHudEvent(p->nCommand);   // v0.21.222: 18, the menu fills its columns from an unswapped update; v0.21.223: all logged
     if (!p || (p->nCommand != 3 && p->nCommand != 20)) return true;
     if (p->nCommand == 20) return !MedigelLE1::RequestHeal("the HUD's first aid");   // v0.21.204: a client asks the host
     NetManager& net = NetManager::Get();

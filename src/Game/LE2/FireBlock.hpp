@@ -29,14 +29,19 @@ namespace ME3Coop {
 namespace ClientEndGameLE2 {
 inline std::atomic<bool> g_on{ false };
 inline std::atomic<UFunction*> g_endGameActivated{ nullptr }, g_signalEndGame{ nullptr }, g_spawnGameOver{ nullptr };
+inline std::atomic<bool> g_gameOverHere{ false };   // v0.21.101 (ME2 519): SpawnGameOverGUI ran here while we aren't a client (Tick sends it)
 void OnDropped(UObject* object, UFunction* function);   // PortGameLE2 (game thread): logs it
 inline bool Drop(UObject* object, UFunction* function) {
-    if (!g_on.load(std::memory_order_relaxed)) return false;
+    if (!g_on.load(std::memory_order_relaxed)) {
+        if (function && function == g_spawnGameOver.load(std::memory_order_relaxed)) g_gameOverHere.store(true, std::memory_order_relaxed);
+        return false;
+    }
     if (function != g_endGameActivated.load(std::memory_order_relaxed) && function != g_signalEndGame.load(std::memory_order_relaxed) &&
         function != g_spawnGameOver.load(std::memory_order_relaxed)) return false;
     OnDropped(object, function);
     return true;
 }
 void Tick();   // PortGameLE2: resolves the functions, sets g_on
+void MissionFailTick();   // v0.21.101 (ME2 519): the host's mission-failed word, sent (host) / shown (client)
 } // namespace ClientEndGameLE2
 } // namespace ME3Coop

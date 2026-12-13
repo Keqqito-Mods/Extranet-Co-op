@@ -29,6 +29,9 @@ public:
     void Tick();
     void OnSessionEnded();
     bool HostDowned() const { return m_downed; }
+    // ME1 v0.21.224 (DownPoseLE1): client: the host's vitals say he is down; his last down ended in his death (health 0)
+    bool HostDownSeen() const { return m_hostDowned; }
+    bool HostDiedSeen() const { return m_hostDiedSeen; }
     bool DiedHere(const APawn* p) const { return p && p == m_diedPawn; }   // v0.21.65: host: this Shepard died by the co-op revive's Die
     // Host: what the vitals carry. Client: what they brought (PortSquad::ApplyVitals).
     int MedigelForVitals() const;
@@ -59,7 +62,7 @@ private:
     float m_lastHealth = -1.0f;
     APawn* m_diedPawn = nullptr;               // compared only, never dereferenced
     // client
-    bool m_hostDowned = false;
+    bool m_hostDowned = false, m_hostDiedSeen = false;
     int16_t m_hostMedigel = -1;
     uint16_t m_hostBleedTenths = 0;
     double m_hostVitalsMs = 0, m_holdSinceMs = 0, m_lastAskMs = 0;

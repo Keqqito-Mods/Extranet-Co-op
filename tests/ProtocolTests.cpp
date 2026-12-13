@@ -142,7 +142,7 @@ static void TestRules() {
 #elif ME_GAME == 1
     CHECK(ME3LE_COOP_PROTOCOL_VERSION == 517);   // ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
 #else
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 518);   // ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 519);   // ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
     CHECK((MovementFlags::CoverActionMask & 0x03FF) == 0 && (MovementFlags::CoverActionMask >> MovementFlags::CoverActionShift) == 0xF && (MovementFlags::OwnVehicle & (MovementFlags::CoverActionMask | 0x03FF)) == 0);
     CHECK((MovementFlags::HostVehicle & (MovementFlags::OwnVehicle | MovementFlags::CoverActionMask | 0x03FF)) == 0 && MovementFlags::HostVehicle != 0);   // 518
 #endif
@@ -619,6 +619,17 @@ static void TestInject() {
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/true, true) == PacketVerdict::Accept);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size() - 1, /*fromHost=*/true, true) == PacketVerdict::BadSize);
+    // ME2 519: the host's mission-failed screen (H -> C)
+    CHECK(BuildInjectPacket("missionfailed failed=1 serial=2", s, err));
+    CHECK(s.bytes.size() == sizeof(HostMissionFailedPacket));
+    {
+        const auto* mf = reinterpret_cast<const HostMissionFailedPacket*>(s.bytes.data());
+        CHECK(mf->type == PacketType::HostMissionFailed && mf->failed == 1 && mf->serial == 2);
+    }
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/true, true) == PacketVerdict::Accept);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size() - 1, /*fromHost=*/true, true) == PacketVerdict::BadSize);
+    CHECK(!BuildInjectPacket("missionfailed serial=70000", s, err));
     // ME1 511: the host's Shepard's look (H -> C)
     CHECK(BuildInjectPacket("shepardlook armor=i12.m3.l5 helmet=1", s, err));
     CHECK(s.bytes.size() == sizeof(ShepardLookPacket));
