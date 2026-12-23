@@ -25,11 +25,21 @@ public:
     static CutsceneWatch& Get();
     void Tick();                               // game thread
     void SetForced(bool on);                   // probe `matineewatch on|off` (without a session)
+    // v0.21.106 (me3-qa 003298): the host's mission-failed screen is up (host: ours; client: the host's word came)
+    bool MissionFailedShown() const { return m_mfHostFailed || m_mfClientShown; }
     void ProbeList();                          // probe `matineewatch` alone: log the matinees playing now
     int PlayingCount(std::string* first = nullptr) const;   // v0.17.0: matinees playing now (ops scanned this world)
     int StopAllPlaying(bool direct = false);                  // v0.18.6 (T1.1): each playing matinee's Stop input; how many
                                                               // v0.18.105: direct = the native SeqAct_Interp.Stop() (S1)
     UObject* PlayingHolding(UObject* actor) const;           // v0.18.6 (T3): a playing matinee with a group on this actor
+    // v0.21.96 (me3-qa 003200): client: KismetSync ran a host event here (fired, or its last resort); for a second the chain
+    // wait counts it as a start here (StartedOpLeadingTo), so a host op start its chain leads to waits for that chain
+    void NoteStartedHere(UObject* op, double now) { if (op) m_ourStartMs[op] = now; }
+    // v0.21.102 (me3-qa 003245): an op we started here in the last withinMs (a host op start applied) that root's chain leads to
+    UObject* StartedHereFrom(UObject* root, double now, double withinMs);
+    // v0.21.103 (me3-qa 003258/003263, Tuchanka wormsign radio): a host conversation op we started here in the last withinMs
+    // that root's chain leads to (root itself not counted)
+    UObject* HostTalkStartedFrom(UObject* root, double now, double withinMs);
     std::string SceneLoadLine() const;                       // v0.18.15 (L6.2): client HUD: a host scene waits for its level here
     void HostSendFlashlight(UObject* op, bool on);           // v0.18.15 (L9): host: the level's flashlight op ran
     void SendOpCatchUp(uint8_t slot);                        // v0.18.15 (L11): host: a client's world loaded; current op states
@@ -49,6 +59,9 @@ public:
     // v0.17.0 (protocol 430, P2.3/P2.4): the host starts a cutscene matinee or conversation op; we start the same op if
     // our own Kismet hasn't within kOpStartDelayMs.
     void HandleOpStart(const struct KismetOpStartPacket& p);
+    // v0.21.77 (me3-qa 002839, E.3: Citadel II's BioD_Cat003_215Airlock door sends only host events, no op start): a host
+    // door-use or Used event in an airlock or decontamination level arms the far-player pull too (client)
+    void NoteHostEvent(const char* path);
     // v0.18.73 (QA, W34-9/H7: a client behind the host's talk): probe `oplag <s>` holds the host's next conversation op for s
     // seconds before it is applied (one-shot; a client only)
     std::string SetOpLag(double seconds);
@@ -124,7 +137,22 @@ private:
                           int32_t hostCount = 0;          // v0.18.101: the host's ActivateCount with this start
                           bool ranAsOften = false;        // v0.18.101: our own runs already reach the host's count
                           double streamAskedMs = 0;      // v0.18.15 (L6): we asked for its level (0 = not yet)
-                          bool byPathTried = false; };   // v0.18.15 (L9): looked up by its path once
+                          bool byPathTried = false;      // v0.18.15 (L9): looked up by its path once
+                          double chainWaitUntilMs = 0;   // v0.21.90: an op we just started here leads to it; its chain gets this long
+                          bool matineeWaited = false;     // v0.21.98: a matinee playing here that leads to it was waited for
+                          bool talkWaited = false; };     // v0.21.105: its conversation runs here; we waited for its own node
+    // v0.21.98 (me3-qa 003207, CineCrash: Convoy_pt1.SeqAct_Toggle_0 is SeqAct_Interp_1's Completed -> SetWeaponVisibility_0
+    // -> Toggle_0; our matinee ended ~1.9 s after the host's start came, so we started Toggle_0 and the matinee's chain ran it
+    // again 0.2 s later): a matinee playing here (not looping, not paused) whose output links lead to op, or null
+    UObject* PlayingMatineeLeadingTo(UObject* op);
+    static constexpr double kMatineeWaitMs = 20000.0;   // the longest a start waits for such a matinee (from its arrival)
+    // v0.21.90 (me3-qa 003167, Tuchanka CineCrash): an op we started here in the last second whose output links lead to op
+    // (the op it leads from, or null)
+    // v0.21.95 (me3-qa 003191): also a host event KismetSync still waits to run here (KismetSync::WaitingHostEvents); *fromEvent
+    // says which kind it was
+    UObject* StartedOpLeadingTo(UObject* op, double now, bool* fromEvent = nullptr);
+    bool ChainReaches(UObject* root, UObject* op);   // v0.21.95: root's output links (through sub-sequences) lead to op
+    int m_chainWaitLogs = 0;
     void AskLevelFor(PendingStart& ps, const char* kind, double now);   // v0.18.15 (L6.2/L6.3)
     // v0.21.69 (the user's two-PC run, 12 Dec: the client's own shuttle-in talk ran on and the Grunt talk never started there):
     // the host's conversation op meets another conversation of ours that the host isn't in: ours ends, the host's starts
@@ -158,6 +186,25 @@ private:
     int m_mode9Was = -1;
     bool m_clientGameOverDone = false;
     void GameOverWatch(double now);
+    // v0.21.82 (me3-qa 003009; ME2's HostMissionFailed, protocol 519, back-ported, ME3 protocol 461): the host tells its clients
+    // when its game-over screen is up and when its world changes after it; a client shows a notice (its own game never fails)
+    bool m_mfRegistered = false;
+    bool m_mfHostFailed = false;               // host: our game-over screen came up (until our world changes)
+    uint64_t m_mfHostEpoch = 0;
+    uint16_t m_mfSerial = 0;
+    double m_mfResendMs = 0;
+    bool m_mfClientShown = false;              // client: the host's word came
+    uint64_t m_mfClientEpoch = 0;
+    uint16_t m_mfClientSerial = 0;
+    void MissionFailTick();
+    // v0.21.83 (15 Dec people session, Sur'Kesh: both clients stayed in GameMode_Movie, unable to move, for 8 minutes after the
+    // arrival movie's level left with the host's streaming): a client whose movie mode has no movie behind it turns it off
+    double m_mmNextMs = 0;
+    double m_mmOrphanSinceMs = 0;
+    uint64_t m_mmEpoch = 0;
+    int m_mmFixes = 0;
+    void MovieModeTick(double now);
+    void MissionFailSend(bool failed);
     Op* FindOp(UObject* op);
     bool MovesWorldActors(UObject* interp) const;
     void HostSendBindings(UObject* interp);
@@ -184,8 +231,12 @@ private:
     // use started (a use 5 s before) or that our Shepard speaks or listens in; later lines of the scene's own conversation
     // follow it. Each decision is logged with its inputs.
     bool HubTalkMatinee(UObject* op);
-    struct TalkInfo { std::string text, owner; bool matched = false, ours = false; float ownerUnits = -1.0f; };
+    // v0.21.78: spoke = our Shepard speaks (or spoke last) in it; heardAmbient = only as an ambient line's default listener nearby
+    struct TalkInfo { std::string text, owner; bool matched = false, ours = false, spoke = false, heardAmbient = false; float ownerUnits = -1.0f; };
     TalkInfo AmbientTalkInputs(UObject* op, const std::string& root);   // the conversations that run this line; are we in it
+    // v0.21.105 (me3-qa 003285): a conversation that runs this line (its Node_Data_Sequence, or its package) runs here, not ended
+    bool TalkRunsLine(UObject* op, const std::string& root);
+    static constexpr double kTalkLineWaitMs = 8000.0;   // the longest a host's line start waits for our own conversation's node
     void HostUseKeyTick(double now);                          // host in a hub: the Use key's press (the game's own use)
     uint8_t HubRecipients(UObject* op);        // host: the client slots that get this op (starts the scene if needed)
     bool SendOpPacket(const struct KismetOpStartPacket& p, UObject* op);   // missions: everyone; hubs: the scene's watchers (false: nobody)
@@ -206,6 +257,7 @@ private:
     void ClientPullTick(double now);
     double m_pullArmMs = 0;                 // client: the host's last airlock/decontamination op start (0 = none)
     std::string m_pullPath;
+    void ArmPull(const std::string& path, double now, bool fromEvent);   // v0.21.77
     double m_pullDoneMs = 0;
     double m_pullSceneMs = 0;               // v0.21.3: the last tick a scene ran here while armed (the arm waits through scenes)
     static constexpr float kPullUnits = 1000.0f;   // v0.21.2: farther from the host than this after its airlock: pulled through
@@ -233,6 +285,7 @@ private:
     // started one ourselves; a cinematic that plays a second time here gets checked against them after 3 s.
     std::unordered_map<uint32_t, double> m_hostStartMs;
     std::unordered_map<UObject*, double> m_ourStartMs;
+    std::unordered_map<UObject*, double> m_hostTalkStartMs;   // v0.21.103: host conversation ops started here (ForceActivateInput)
     std::unordered_map<UObject*, int32_t> m_putBacks;   // v0.18.101: our put-backs per op (ActivateCounts that are no run of the game's)
     int m_asOftenLogs = 0;
     struct ReplayCheck { UObject* op = nullptr; uint32_t hash = 0; double atMs = 0; int count = 0; };
@@ -245,7 +298,8 @@ private:
     // v0.18.6 (WORKLIST_2026-10-21 T8.3, the decontamination room kept running for a client after the host's sweep
     // stopped): client: the host's last input of each world op it sent (by path hash); our own Kismet's runs of such an
     // op are put back to the host's state.
-    struct HostOpState { uint8_t input = 0; double ms = 0; };
+    struct HostOpState { uint8_t input = 0; double ms = 0; int32_t hostCount = 0; };   // v0.21.100: hostCount, the host's ActivateCount with it
+    int m_sameRunLogs = 0;                     // v0.21.100
     std::unordered_map<uint32_t, HostOpState> m_hostOpInput;
     struct RideCheck { APawn* pawn = nullptr; UObject* car = nullptr; FVector carAt, pawnAt; double atMs = 0; bool retried = false; };
     std::vector<RideCheck> m_rideChecks;                     // v0.18.15 (L10)
@@ -257,9 +311,15 @@ private:
     double m_lastConvMs = 0;
     int m_revertLogs = 0;
     void RevertOwnToggle(Op& o, double now);
+    // v0.21.91 (me3-qa 003167/003173): a put-back runs the op with its output links off, so it doesn't run the chain after it again
+    struct PutBackMute { UObject* op = nullptr; std::vector<int> links; int32_t count = 0; uint32_t epoch = 0; double untilMs = 0; };
+    std::vector<PutBackMute> m_putBackMutes;
+    int m_muteLogs = 0;
+    void PutBackMuteTick(double now);
     bool LoopGate(UObject* op, uint8_t input, double now);   // false: part of a loop, don't send
     void LoopTick(double now);
     static constexpr double kOpStartDelayMs = 1500.0;
+    static constexpr double kChainWaitMs = 3000.0;     // v0.21.90 (003167)
     static constexpr double kConvStartDelayMs = 250.0;   // v0.18.6 (T8.1; T9 scripted shots too)
     static constexpr double kOpStartTtlMs = 12000.0;
     static constexpr double kStreamStartTtlMs = 25000.0;   // v0.18.15 (L6): a start whose level we asked for waits this long

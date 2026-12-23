@@ -198,8 +198,62 @@ void SquadMenu::Probe(const std::string& args) {
             (v.usable ? ", usable" : ", greyed: " + v.why) + "; gear:" + (g.empty() ? " none" : g) + " (" + v.gearStatus + "); powers:" + (pw.empty() ? " none" : pw) +
             "; outfits:" + (of.empty() ? " none" : of) + (v.outfitStatus.empty() ? "" : " (" + v.outfitStatus + ")"));
     }
+    // v0.21.130 (me3-qa 003531): the Gear and Abilities tabs' own client requests, by the rows `menuprobe picks` lists
+    else if (what == "picks") {
+        const SquadMenuView v = View();
+        for (const MenuGroup& x : v.groups) {
+            std::string s = "SquadMenu: picks group " + std::to_string(x.group) + " (" + x.groupName + "), current " + x.current + ":";
+            for (size_t i = 0; i < x.weapons.size(); ++i)
+                s += " w" + std::to_string(i) + "=" + x.weapons[i].loadoutName + (x.weapons[i].current ? "*" : "") + (x.weapons[i].loaded ? "" : "(not loaded)");
+            for (size_t i = 0; i < x.mods.size(); ++i) s += " m" + std::to_string(i) + "=" + x.mods[i].path + (x.mods[i].unlocked ? "" : "(locked)");
+            s += std::string("; mods now ") + (x.currentMods[0].empty() ? "-" : x.currentMods[0]) + " / " + (x.currentMods[1].empty() ? "-" : x.currentMods[1]);
+            Log(s);
+        }
+        std::vector<SquadPowerRow> rows;
+        int pts = 0;
+        std::string st;
+        SquadUpgrade::Get().Fill(rows, pts, st);
+        std::string s = "SquadMenu: picks powers (" + std::to_string(pts) + " talent points):";
+        for (size_t i = 0; i < rows.size(); ++i)
+            s += " p" + std::to_string(i) + "=" + rows[i].power + " r" + std::to_string(rows[i].rank) + (rows[i].nextCost >= 0 ? " next " + std::to_string(rows[i].nextCost) : "");
+        Log(s + (v.groups.empty() ? " (no gear rows: not a client playing a squadmate, or the host has sent none yet)" : ""));
+    }
+    else if (what == "equip" || what == "modreq") {   // equip <group> w<N> | modreq <group> m<N>|none [m<N>]
+        const SquadMenuView v = View();
+        const int group = atoi(a.c_str());
+        const MenuGroup* g = nullptr;
+        for (const MenuGroup& x : v.groups) if (x.group == group) g = &x;
+        auto index = [](const std::string& s, char k) { return s.size() > 1 && s[0] == k ? atoi(s.c_str() + 1) : -1; };
+        if (!g) { Log("SquadMenu: menuprobe " + what + ": no gear group " + a + " here (menuprobe picks)"); return; }
+        if (what == "equip") {
+            const int n = index(b, 'w');
+            if (n < 0 || n >= static_cast<int>(g->weapons.size())) { Log("SquadMenu: menuprobe equip: no weapon " + b + " in group " + a); return; }
+            SquadLoadout::Get().RequestWeapon(group, g->weapons[n].loadoutName);
+            Log("SquadMenu: menuprobe equip: asked the host for " + g->weapons[n].loadoutName + " in group " + a + " (" + g->groupName + ")");
+        } else {
+            std::string m[2];
+            const std::string pick[2] = { b, c };
+            for (int k = 0; k < 2; ++k) {
+                if (pick[k].empty() || pick[k] == "none") continue;
+                const int n = index(pick[k], 'm');
+                if (n < 0 || n >= static_cast<int>(g->mods.size())) { Log("SquadMenu: menuprobe modreq: no mod " + pick[k] + " for group " + a); return; }
+                m[k] = g->mods[n].path;
+            }
+            RequestMods(group, g->current, m[0], m[1]);
+        }
+    }
+    else if (what == "rank") {                          // rank p<N> [evolution 0|1|2]
+        std::vector<SquadPowerRow> rows;
+        int pts = 0;
+        std::string st;
+        SquadUpgrade::Get().Fill(rows, pts, st);
+        const int n = a.size() > 1 && a[0] == 'p' ? atoi(a.c_str() + 1) : -1;
+        if (n < 0 || n >= static_cast<int>(rows.size())) { Log("SquadMenu: menuprobe rank: no power " + a + " (menuprobe picks)"); return; }
+        SquadUpgrade::Get().RequestRank(rows[n].power, b.empty() ? 0 : atoi(b.c_str()));
+    }
     else Log("SquadMenu: menuprobe weapons <tag> | mods <tag> <weapon> | modset <tag> <weapon> <mod1|none> [mod2] | powers <tag> | "
-             "outfits <tag> | outfitset <tag> <id> | tex <path> | addpower|removepower <tag> <class path> | powerrecord <tag> | cheat | open [gear|abilities|outfits] | close | view");
+             "outfits <tag> | outfitset <tag> <id> | tex <path> | addpower|removepower <tag> <class path> | powerrecord <tag> | cheat | open [gear|abilities|outfits] | close | view | "
+             "picks | equip <group> w<N> | modreq <group> m<N>|none [m<N>] | rank p<N> [evolution] | outfit <id>");
 }
 
 void SquadMenu::ProbeWeapons(const std::string& tag) {
@@ -971,7 +1025,26 @@ void SquadMenu::Refresh(const std::string& why) {
         mp.ranks = pt.ranks;
         v.powers.push_back(std::move(mp));
     }
-    if (!pm && !v.shepard) v.powerStatus = "your squadmate isn't in this area (its powers show where it is)";
+    // v0.21.131 (me3-qa 003537): no pawn here (the launch's squad selection): the rows SquadUpgrade read from its save record
+    if (!pm && !v.shepard && !powerRows.empty()) {
+        for (const SquadPowerRow& r : powerRows) {
+            MenuPower mp;
+            mp.power = r.power;
+            mp.name = r.label;
+            mp.rank = r.rank;
+            mp.nextCost = r.nextCost;
+            mp.passive = r.passive;
+            SquadUpgrade::RecordEvolved(rec, r.power, mp.evolved);
+            for (int k = 0; k < 6; ++k) {
+                MenuRank mr;
+                if (k >= 3) { mr.evo1Name = "Rank " + std::to_string(k + 1) + " A"; mr.evo2Name = "Rank " + std::to_string(k + 1) + " B"; }
+                mp.ranks.push_back(mr);
+            }
+            v.powers.push_back(std::move(mp));
+        }
+        if (v.powerStatus.empty()) v.powerStatus = "your squadmate's saved ranks (its full rank text shows in a mission)";
+    }
+    else if (!pm && !v.shepard) v.powerStatus = "your squadmate isn't in this area (its powers show where it is)";
     if (!v.shepard) ExtraPowers::Get().FillView(pawn, v);   // v0.18.10 (B4 / S6)
 
     // S4 outfits: the game's appearance sets for our squadmate; unlocked through the plot conditional (our plot mirrors the host's)

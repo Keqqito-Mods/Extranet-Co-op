@@ -8,7 +8,10 @@
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "GameState.hpp"
+#include "LevelData.hpp"
 #include "PortGame.hpp"
+#include "PortScenes.hpp"
+#include "PortTalk.hpp"
 #include "PortWorld.hpp"
 
 namespace ME3Coop {
@@ -33,7 +36,10 @@ void PortPlot::Initialize() {
         PlotBoolWordsPacket p; memcpy(&p, d, sizeof(p)); ApplyWords(p);
     });
     net.RegisterHandler(PacketType::PlotResyncRequest, [this](uint8_t slot, const uint8_t*, size_t) {
-        if (NetManager::Get().IsHost() && slot != 0 && slot < kMaxPlayers) SendAll(slot);
+        if (NetManager::Get().IsHost() && slot != 0 && slot < kMaxPlayers) {
+            SendAll(slot);
+            PortScenes::Get().NoteClientWorld(slot);   // v0.21.293 (ME1): a player in a new world joins our running scene
+        }
     });
 }
 
@@ -43,7 +49,50 @@ void PortPlot::OnSessionEnded() {
     m_resyncEpoch = 0;
     m_holding = false;
     m_held.clear();
+#if ME_GAME == 1
+    m_tookInts.clear(); m_lateInts.clear(); m_lateIntsUntilMs = 0;
+    m_talkHeld.clear();
+#endif
 }
+
+#if ME_GAME == 1
+static bool Holds(uint8_t kind, int32_t index, int32_t value, bool have, const std::vector<uint32_t>& b,
+                  const std::vector<int32_t>& i, const std::vector<int32_t>& f);
+
+void PortPlot::OwnChainRuns() {
+    if (!NetManager::Get().IsClient() || !GameState::Get().Settings().plotSync.load() || m_holding) return;
+    const double now = EngineBridge::NowMs();
+    m_lateIntsUntilMs = now + 1000.0;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    const bool have = Read(b, i, f);
+    for (auto it = m_tookInts.rbegin(); it != m_tookInts.rend(); ++it) {
+        if (now - it->ms > 1500.0) break;
+        if (!Holds(PlotKind::Int, it->index, it->value, have, b, i, f)) continue;   // changed since: not ours to put back
+        if (!PortGame::PlotSetInt(it->index, it->old)) continue;
+        m_lateInts.emplace(it->index, it->value);   // the newest one stays
+        Log("PortPlot: the host's i" + std::to_string(it->index) + "=" + std::to_string(it->value) + " came before our own chain that changes it; back to " +
+            std::to_string(it->old) + " for 1 s");
+        if (static_cast<size_t>(it->index) < i.size()) i[static_cast<size_t>(it->index)] = it->old;
+    }
+    m_tookInts.clear();
+}
+
+void PortPlot::LateIntsTick(double now) {
+    if (m_lateIntsUntilMs <= 0) return;
+    if (m_resyncEpoch != EngineBridge::Get().WorldEpoch()) { m_lateIntsUntilMs = 0; m_lateInts.clear(); m_tookInts.clear(); return; }   // the whole table comes
+    if (now < m_lateIntsUntilMs) return;
+    m_lateIntsUntilMs = 0;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    const bool have = Read(b, i, f);
+    std::string line;
+    for (const auto& [index, value] : m_lateInts) {
+        const bool set = ApplyOne(PlotKind::Int, index, value, have, b, i, f);
+        line += " i" + std::to_string(index) + "=" + std::to_string(value) + (set ? " (ours differed)" : " (ours too)");
+    }
+    m_lateInts.clear();
+    if (!line.empty()) Log("PortPlot: the host's int(s) that waited for our own chain:" + line);
+}
+#endif
 
 bool PortPlot::Read(std::vector<uint32_t>& bools, std::vector<int32_t>& ints, std::vector<int32_t>& floats) {
     UObject* t = PortGame::PlotTable();
@@ -67,6 +116,10 @@ void PortPlot::Tick() {
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) { HostTick(now); return; }
     HoldTick(now);
+#if ME_GAME == 1
+    LateIntsTick(now);
+    TalkHoldTick(now);
+#endif
     // Client: after every load, the host's whole table (our save may be older than the host's world).
     if (net.IsHandshaken() && m_resyncEpoch != eb.WorldEpoch()) {
         m_resyncEpoch = eb.WorldEpoch();
@@ -159,10 +212,63 @@ bool PortPlot::ApplyOne(uint8_t kind, int32_t index, int32_t value, bool have, c
     return false;
 }
 
+#if ME_GAME == 1
+void PortPlot::HoldForLanding(const PlotDeltaPacket& p) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_holding || p.kind != PlotKind::Bool || eb.InMission() || !eb.WorldSettled() || !PortWorld::Get().SameMapAsHost()) return;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    if (!Read(b, i, f)) return;
+    for (uint8_t k = 0; k < p.count && k < kMaxPlotEntries; ++k) {
+        const PlotEntry& e = p.entries[k];
+        if (e.index < 0 || e.value == 0 || Holds(p.kind, e.index, e.value, true, b, i, f)) continue;
+        for (const LevelData::Gate* g : LevelData::GatesOnBool(static_cast<uint32_t>(e.index))) {
+            const std::string level = LevelData::Lower(g->level);
+            if (eb.StreamingLevelState(g->level) < 0) continue;   // another world's
+            // v0.21.304: the ship's own only in a scene of its story (the host's, or ours a moment behind it)
+            if (level.rfind("bioa_nor", 0) == 0 && !PortWorld::Get().HostInCinematic() && !PortWorld::Get().LocalCinematic() &&
+                !PortWorld::Get().BlackScreenUp()) continue;
+            HoldForLaunch();
+            m_holdOwnScene = true;
+            Log("PortPlot: the host's plot bool " + std::to_string(e.index) + " guards " + g->target + " (run once), and we have no mission squad yet: our own chain goes first");
+            return;
+        }
+    }
+}
+#endif
+
+#if ME_GAME == 1
+bool PortPlot::WaitForOurTalk(double now) const {
+    const double hostFor = PortTalk::Get().HostTalkForMs(now);
+    if (hostFor < 0 || EngineBridge::Get().InMission() || !PortWorld::Get().SameMapAsHost()) return false;
+    PortGame::ConvState c;
+    if (PortGame::ReadConversation(c) && c.active && c.entry >= 0 && PortTalk::Get().HostTalkIs(c.resRef)) return false;   // begun
+    return hostFor < 8000.0 || (hostFor < 15000.0 && PortWorld::Get().LocalCinematic());
+}
+
+void PortPlot::TalkHoldTick(double now) {
+    if (m_talkHeld.empty()) return;
+    if (m_resyncEpoch != EngineBridge::Get().WorldEpoch()) { m_talkHeld.clear(); return; }   // the whole table comes
+    if (now - m_talkHeldSinceMs < 15000.0 && WaitForOurTalk(now)) return;
+    std::vector<uint32_t> b; std::vector<int32_t> i, f;
+    const bool have = Read(b, i, f);
+    int changed = 0;
+    for (const auto& [index, value] : m_talkHeld)
+        if (ApplyOne(PlotKind::Bool, index, value, have, b, i, f)) ++changed;
+    m_applied += changed;
+    PortGame::ConvState c;
+    const bool on = PortGame::ReadConversation(c) && c.active && c.entry >= 0;
+    Log("PortPlot: the host's " + std::to_string(m_talkHeld.size()) + " bool(s) that waited for our copy of its talk: " + std::to_string(changed) +
+        " applied after " + std::to_string(static_cast<int>(now - m_talkHeldSinceMs)) + " ms; " +
+        (on ? "our conversation " + std::to_string(c.resRef) + " is at entry " + std::to_string(c.entry) : std::string("no conversation here")));
+    m_talkHeld.clear();
+}
+#endif
+
 void PortPlot::HoldForLaunch() {
     if (!NetManager::Get().IsClient() || !GameState::Get().Settings().plotSync.load()) return;
     const double now = EngineBridge::NowMs();
     if (!m_holding) { m_held.clear(); m_heldTotal = m_heldOurs = 0; }
+    m_holdOwnScene = false;
     m_holding = true;
     m_holdSinceMs = m_holdCineMs = m_holdCheckMs = now;
     m_holdEpoch = EngineBridge::Get().WorldEpoch();
@@ -183,12 +289,15 @@ void PortPlot::HoldTick(double now) {
             ++it;
         }
     }
-    if (PortWorld::Get().HostInCinematic()) m_holdCineMs = now;
+    if (PortWorld::Get().HostInCinematic() || (m_holdOwnScene && (PortWorld::Get().LocalCinematic() || PortWorld::Get().BlackScreenUp()))) m_holdCineMs = now;
     const char* why = nullptr;
     if (eb.WorldEpoch() != m_holdEpoch) why = "a new world";
     else if (now - m_holdSinceMs >= 120000.0) why = "120 s";
     else if (now - m_holdSinceMs >= 10000.0 && now - m_holdCineMs >= 3000.0) why = "the host's scene is over";
     if (!why) return;
+#if ME_GAME == 1
+    if (eb.WorldEpoch() == m_holdEpoch && now - m_holdSinceMs < 120000.0 && WaitForOurTalk(now)) return;   // v0.21.306
+#endif
     m_holding = false;
     int changed = 0;
     std::string first;
@@ -209,6 +318,9 @@ void PortPlot::HoldTick(double now) {
 
 void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
     if (!GameState::Get().Settings().plotSync.load()) return;
+#if ME_GAME == 1
+    HoldForLanding(p);   // v0.21.302
+#endif
     int changed = 0;
     std::vector<uint32_t> b; std::vector<int32_t> i, f;
     const bool have = Read(b, i, f);
@@ -224,7 +336,25 @@ void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
             ++held;
             continue;
         }
-        if (ApplyOne(p.kind, e.index, e.value, have, b, i, f)) ++changed;
+#if ME_GAME == 1
+        if (p.kind == PlotKind::Bool && !Holds(p.kind, e.index, e.value, have, b, i, f) && WaitForOurTalk(EngineBridge::NowMs())) {   // v0.21.306
+            if (m_talkHeld.empty()) m_talkHeldSinceMs = EngineBridge::NowMs();
+            m_talkHeld.insert_or_assign(e.index, e.value);
+            Log("PortPlot: the host's plot bool " + std::to_string(e.index) + "=" + std::to_string(e.value) + " waits until our copy of the host's talk has begun");
+            continue;
+        }
+        if (p.kind == PlotKind::Bool) m_talkHeld.erase(e.index);
+        if (p.kind == PlotKind::Int && m_lateIntsUntilMs > 0) { m_lateInts.insert_or_assign(e.index, e.value); continue; }   // v0.21.300
+#endif
+        if (ApplyOne(p.kind, e.index, e.value, have, b, i, f)) {
+            ++changed;
+#if ME_GAME == 1
+            if (p.kind == PlotKind::Int && have) {
+                if (m_tookInts.size() >= 32) m_tookInts.erase(m_tookInts.begin());
+                m_tookInts.push_back({ e.index, static_cast<size_t>(e.index) < i.size() ? i[static_cast<size_t>(e.index)] : 0, e.value, EngineBridge::NowMs() });
+            }
+#endif
+        }
     }
     if (held) {
         std::string first;
@@ -263,6 +393,23 @@ void PortPlot::ProbeInfo(const std::string& args) {
                        std::to_string(f.size()) + " floats; applied " + std::to_string(m_applied) + ", packets sent " + std::to_string(m_sent);
     std::istringstream in(args);
     std::string kind; int idx = -1;
+#if ME_GAME == 1
+    // v0.21.304 (me1-qa 003619): "host bool|int <index> <value>": on a client, taken as if the host had just sent it (tests of a host
+    // value that arrives before our own level script runs)
+    if (args.rfind("host ", 0) == 0) {
+        std::string word; int value = 0;
+        if (!(in >> word >> kind >> idx >> value) || idx < 0 || (kind != "bool" && kind != "int")) { Log("PortPlot: usage: coopplot host bool|int <index> <value>"); return; }
+        if (!NetManager::Get().IsClient()) { Log("PortPlot: coopplot host: only on a client in a session"); return; }
+        PlotDeltaPacket p{};
+        p.kind = kind == "int" ? PlotKind::Int : PlotKind::Bool;
+        p.count = 1;
+        p.entries[0].index = idx;
+        p.entries[0].value = value;
+        Log("PortPlot: probe: the host's " + kind + " " + std::to_string(idx) + "=" + std::to_string(value) + " taken now");
+        ApplyDelta(p);
+        return;
+    }
+#endif
     if (in >> kind >> idx && idx >= 0) {
         if (kind == "bool" && static_cast<size_t>(idx / 32) < b.size()) line += "; bool " + std::to_string(idx) + " = " + std::to_string((b[idx / 32] >> (idx % 32)) & 1);
         if (kind == "int" && static_cast<size_t>(idx) < i.size()) line += "; int " + std::to_string(idx) + " = " + std::to_string(i[idx]);

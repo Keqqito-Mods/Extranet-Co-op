@@ -33,6 +33,7 @@ public:
     void Tick();
     void OnSessionEnded();
     void SetWatch(bool on) { m_watch = on; }
+    void ProbeSettle(double ms) { m_settleMs = ms; }   // v0.21.312 (cooptest settle): how long the host waits before it sends a fired event
     void ProbeList(const std::string& filter);
     // One-PC test (sim client): the first event here whose path contains `filter` (not a Used event unless `uses`), as if
     // the host had fired it once more. False if none.
@@ -77,6 +78,7 @@ private:
         uint32_t hash = 0;
         std::string path;
         std::vector<int32_t> downstream;
+        std::vector<int32_t> targetCounts;   // ME2 v0.21.194: the same ops' ActivateCounts one by one, in link order (-1 = no op, or one running then)
         double pendingSinceMs = 0;
         int32_t pendingCount = 0;
         uint32_t impulseMask = 0;
@@ -107,6 +109,16 @@ private:
         bool galaxyKnown = false, isGalaxy = false;   // v0.19.152: a galaxy-map use (IsGalaxyUse)
         bool galaxyBlocked = false;      // v0.19.152: host: switched off while a client holds the helm
         bool galaxyOpened = false;       // v0.19.152: client: ours while we hold the helm (hubGroup set to 1)
+#if ME_GAME == 1
+        // v0.21.300 (the 19 Dec session's #7): a placeable use that starts a timed bar its user can cancel (TimedBarOf)
+        int8_t barState = 0;             // 0 not looked at yet, 1 none, 2 a bar
+        UObject* barSeq = nullptr;
+        UObject* barWon = nullptr; UObject* barOver = nullptr;   // its SeqAct_FinishSequence ops: "Succeeded", and its other output
+        int32_t barWonCount = 0, barOverCount = 0;
+        double barSinceMs = 0, barOverMs = 0;   // our own bar runs since; its other output came
+        uint32_t barMask = 0;
+        bool barDone = false;            // its success ran here in this world (ours, or another player's result)
+#endif
     };
     struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; bool waited = false; };
     struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; };   // v0.21.72: visibleMs 0 = level still hidden
@@ -116,11 +128,14 @@ private:
     void ScanSlice();
     void Snapshot(Entry& e) const;
     uint32_t FiredOutputs(const Entry& e) const;
+    uint32_t UnfiredOutputs(const Entry& e, const Entry& now) const;   // ME2 v0.21.194: outputs that surely did not fire (ME1 v0.21.310)
+    uint32_t SilentOutput(const Entry& e) const;                       // ME2 v0.21.194: the unlinked output that fired, if it can only be one of those
+    uint32_t TouchSide(const Entry& e, uint32_t mask) const;   // v0.21.281 (ME1): Touched or UnTouched when both feed one op
     uint32_t ImpulseMask(const Entry& e) const;
     const std::string& PersonalOf(Entry& e);
     void LeaveWorldCheck();          // ME2 v0.21.54: COOP_EXPECT A6.exitbox (client)
     bool PoiStartsStory(Entry& e);   // v0.21.24 (ME2): a point-of-interest use that shows no message but starts the level's story
-    void HostPoll(double now);
+    void HostPoll(double now, bool hubJustBegan = false);
     void ClientReportUses(double now);
     void LockerBlockTick(bool on);   // v0.19.107 (ME2, O7-1)
     void HostOnlyBlockTick(bool on);   // v0.20.75 (census A2)
@@ -129,11 +144,22 @@ private:
     uint64_t m_elevEpoch = 0;
     void AskHostOwnFire(Entry& e, uint32_t mask);                          // v0.20.75 (census A1): client
     void HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p);       // v0.20.75 (census A1): host
+#if ME_GAME == 1
+    bool SeqHasBar(UObject* seq);           // v0.21.300: a sub-sequence that runs a minigame-mode progress bar
+    bool TimedBarOf(Entry& e);
+    void BarStart(Entry& e, uint32_t mask, double now);
+    void BarTick(double now);               // our own bar: sent once it succeeds, never when cancelled
+    bool BarApply(Entry& e, const char* who);   // another player's success: its result only, no bar here
+    void BroadcastFire(Entry& e, uint32_t mask, const std::string& originator);
+#endif
     void HostRetryAsks(double now);   // ME2 v0.21.72 (me2-qa 002308): clients' damage events whose level is hidden here
     int m_hostOnlyBlocked = 0;
     int m_ownAskLogs = 0;
     int m_lockerBlocked = 0;
-    void ClientApplyPending(double now);
+    void ClientApplyPending(double now, bool touchesOnly = false);
+#if ME_GAME == 1
+    void ClientNoSquadTick(double now);   // v0.21.302
+#endif
     void TouchBlock(bool on);
     void HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p);
     Entry* Find(uint32_t hash, const std::string& path);
@@ -218,11 +244,17 @@ private:
     UClass* m_seqEventClass = nullptr;
     uint64_t m_epoch = 0;
     int m_cursor = 0;
+    double m_settleMs = 60.0;   // kOutputSettleMs, unless a probe changed it
     bool m_fullPass = false;
     bool m_watch = false;
     int m_sent = 0, m_applied = 0, m_logged = 0, m_problemLogs = 0;
     int m_touchBlocked = 0;
     double m_touchNextMs = 0;
+#if ME_GAME == 1
+    double m_lastMissionMs = 0;   // v0.21.311 (ME1): the last tick this world counted as a mission
+    double m_noSquadSinceMs = 0;   // v0.21.302: since when the host's mission events wait here while we have no mission squad
+    int m_noSquadStage = 0;        // 1 = its touches applied, 2 = all of them
+#endif
     std::unordered_map<std::string, double> m_lastPress;
     // v0.19.38 (me2-qa 000539): client: what our own personal use ran here (its linked ops, a conversation), 1.5 s and 6 s on
     struct OwnUseCheck { std::string path, ops; uint32_t mask = 0; double firedMs = 0; int step = 0; };

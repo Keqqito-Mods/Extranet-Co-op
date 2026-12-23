@@ -1,4 +1,5 @@
 #include "HammerLE2.hpp"
+#include "ChaseLE2.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -64,6 +65,16 @@ UObject* s_painVolume = nullptr;
 APawn* s_driver = nullptr;                // the pawn we drive with (protected while the section runs)
 bool s_driverHadDamage = false;
 
+// v0.21.136 (me2-qa 003223, Overlord BioP_Unc1Base2: the section 'ended' 0.7 s after it began and our copy of the host's Hammerhead
+// stayed behind, 'DIVERGE hammer1' for 13 min): EngineBridge::InMission asks for a squadmate in our squad, and this map's Kismet
+// takes the client's out for the drive. The host's word that it is in a mission counts too.
+// v0.21.138 (me2-qa 003232: the host never made its copy of the client's own Hammerhead, 'DIVERGE tag2' for the whole drive): the
+// host's squad empties too ('BioP_Unc1Base2 counts as a hub now' as the drive starts), so HostTick skipped it. The section itself
+// (the host's special mode, ours on the host, the roster's on a client) counts as well.
+bool InSectionWorld() {
+    PortSquad& sq = PortSquad::Get();
+    return EngineBridge::Get().InMission() || sq.HostSpecialMode() != 0 || (NetManager::Get().IsClient() && sq.HostInMission());
+}
 bool LiveVehicle(UObject* o) {
     EngineBridge& eb = EngineBridge::Get();
     // v0.19.181 (QA 001297: a destroyed copy still read as live until its samples stopped): bDeleteMe too
@@ -305,7 +316,7 @@ void HostTick(double now) {
     for (uint8_t slot = 1; slot < kMaxPlayers; ++slot) {
         HostPuppet& h = s_puppets[slot];
         const bool fresh = h.have && now - h.lastMs < 3000.0;
-        if (!src || !eb.InMission() || !fresh) {
+        if (!src || !InSectionWorld() || !fresh) {
             if (h.v) RemovePuppet(slot, !src ? "no Hammerhead section here" : "its player's samples stopped");
             if (!fresh) h.have = false;
             continue;
@@ -631,6 +642,7 @@ void Step(double now) {
         return;
     }
     if (now < s_nextStepMs || s_gaveUp) return;
+    if (ours && ours != src && !LiveVehicle(s_own) && !ChaseLE2::TaxiMayStart(src, now)) return;   // v0.21.203
     s_nextStepMs = now + kRetryMs;
     // the level's Kismet put our PC in the host's copy (QA 001211): leave it first; our pawn is then the host's Shepard copy
     if (ours == src) {
@@ -806,7 +818,9 @@ std::vector<std::pair<APawn*, AController*>> HostileAIs() {
     for (APawn* p : eb.CollectPawns()) {
         AController* c = eb.ControllerOf(p);
         if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "BioAiController") || eb.IsDead(p) || p == hostVehicle) continue;
-        bool skip = false;
+        // v0.21.139 (me2-qa 003242: 'split fire: SFXPawn_Miranda_0 turns to Player 2's Hammerhead'): in Overlord's drive the squad is
+        // empty, so the squad check skipped no one and our parked henchmen counted as hostile. A henchman is never one.
+        bool skip = eb.IsA(p, "SFXPawn_Henchman");
         for (APawn* m : PortGame::SquadMembers()) skip = skip || m == p;
         for (const HostPuppet& h : s_puppets) skip = skip || h.v == p;
         if (skip) continue;
@@ -1023,6 +1037,32 @@ bool RefillHostVehicle(double now) {
     return true;
 }
 
+APawn* OwnDriven() {
+    APawn* p = EngineBridge::Get().PlayerPawn();
+    return p && p == s_own && LiveVehicle(s_own) ? p : nullptr;
+}
+bool MoveBeside(APawn* v, APawn* other, float side) {   // as GotoForTest (v0.21.6): the actor, then its rigid body
+    EngineBridge& eb = EngineBridge::Get();
+    if (!LiveVehicle(v) || !other || !eb.IsLiveObject(other)) return false;
+    const FVector l = eb.Location(other);
+    const FRotator r = eb.Rotation(other);
+    const double yaw = (r.Yaw & 0xFFFF) * (6.283185307179586 / 65536.0);
+    const FVector to(l.X + static_cast<float>(std::sin(yaw) * side), l.Y - static_cast<float>(std::cos(yaw) * side), l.Z + 60.0f);
+    const uint8_t ph = Field<uint8_t>(v, Actor_Physics);
+    Parms::SetPhysics none{ Physics_None, {} };
+    eb.Call(v, "SetPhysics", "Actor", &none);
+    Parms::SetLocation loc{ { to.X, to.Y, to.Z }, 0 };
+    eb.Call(v, "SetLocation", "Actor", &loc);
+    Parms::SetPhysics back{ ph, {} };
+    eb.Call(v, "SetPhysics", "Actor", &back);
+    if (UObject* mesh = Field<UObject*>(v, Pawn_Mesh); mesh && eb.IsLiveObject(mesh)) {
+        Parms::SetRBPosition rp{ { to.X, to.Y, to.Z }, {} };
+        eb.Call(mesh, "SetRBPosition", "PrimitiveComponent", &rp);
+        Parms::SetRBLinearVelocity z{ { 0, 0, 0 }, 0 };
+        eb.Call(mesh, "SetRBLinearVelocity", "PrimitiveComponent", &z);
+    }
+    return (eb.Location(v) - to).Size() < 500.0f;
+}
 APawn* HostCopy() { return s_active ? LevelVehicle() : nullptr; }
 
 // v0.21.32 (automation item 1, DECISIONS 054549c3; the 26 Nov session's A5: the client kept its Hammerhead while the host's copy was
@@ -1205,6 +1245,65 @@ void GotoCheckTick(double now) {   // v0.21.6: where it is 1.5 s after the goto 
     Log(b);
 }
 
+// v0.21.202 (me2-qa, BioP_Exp1Lvl2's car chase): probe `hammer chase [s]`, read only. Each copy runs the chase itself (ME2 dump
+// BioD_Exp1Lvl2_100Carchase): Spectre_Car.SeqAct_Interp_1 (#20817) moves the target, InterpActor_48 (tag Interp_SpectreCar), and
+// SequenceReference_2.Sequence_1232 sets its speed (Spectre_Car.SeqVar_Float_13) by the distance to this copy's player (SeqVar_Float_2).
+double s_chaseUntilMs = 0, s_chaseNextMs = 0;
+void ChaseTick(double now) {
+    if (s_chaseUntilMs <= 0 || now < s_chaseNextMs) return;
+    s_chaseNextMs = now + 1000.0;
+    if (now + 1000.0 > s_chaseUntilMs) s_chaseUntilMs = 0;   // the last line
+    EngineBridge& eb = EngineBridge::Get();
+    UObject *move = nullptr, *car = nullptr, *rate = nullptr, *dist = nullptr;
+    UClass* interp = eb.FindClass("SeqAct_Interp");
+    UClass* actor = eb.FindClass("InterpActor");
+    UClass* number = eb.FindClass("SeqVar_Float");
+    TArray<UObject*>* objs = eb.GObjects();
+    auto is = [&](UObject* o, const char* end) {
+        const std::string p = eb.FullPath(o, 10);
+        const size_t n = std::strlen(end);
+        return p.find("100Carchase") != std::string::npos && p.size() > n && p.compare(p.size() - n, n, end) == 0;
+    };
+    for (int i = 0; objs && objs->Data && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o) continue;
+        if (!move && interp && eb.IsA(o, interp)) { if (!eb.IsPendingKill(o) && is(o, ".Spectre_Car.SeqAct_Interp_1")) move = o; }
+        else if (!car && actor && eb.IsA(o, actor)) { if (!eb.IsPendingKill(o) && is(o, ".PersistentLevel.InterpActor_48")) car = o; }
+        else if ((!rate || !dist) && number && eb.IsA(o, number) && !eb.IsPendingKill(o)) {
+            if (!rate && is(o, ".Spectre_Car.SeqVar_Float_13")) rate = o;
+            else if (!dist && is(o, ".Sequence_1232.SeqVar_Float_2")) dist = o;
+        }
+    }
+    if (!move && !car) { Log("HammerLE2: hammer chase: no car chase here (its level isn't loaded)"); return; }
+    std::string line = "HammerLE2: hammer chase: ";
+    char b[200];
+    if (move) {
+        const uint32_t f = Field<uint32_t>(move, Interp_Flags170);
+        std::snprintf(b, sizeof(b), "along %.2f, %s%s, play rate %.2f", Field<float>(move, Interp_Position), (f & 1u) ? "playing" : "not playing",
+                      (f & 2u) ? " (paused)" : "", Field<float>(move, Interp_PlayRate));
+        line += b;
+    } else line += "its matinee not found";
+    if (rate) { std::snprintf(b, sizeof(b), ", speed variable %.2f", Field<float>(rate, SeqVarFloat_FloatValue)); line += b; }
+    if (dist) { std::snprintf(b, sizeof(b), ", the level's distance %.0f", Field<float>(dist, SeqVarFloat_FloatValue)); line += b; }
+    if (car) {
+        const FVector c = eb.Location(static_cast<AActor*>(car));
+        std::snprintf(b, sizeof(b), "; target at (%.0f %.0f %.0f)", c.X, c.Y, c.Z);
+        line += b;
+        auto from = [&](APawn* p, const char* who) {
+            if (!p || !eb.IsLiveObject(p)) return;
+            const FVector l = eb.Location(p);
+            std::snprintf(b, sizeof(b), ", %.0f from %s %s (%.0f %.0f %.0f)", (l - c).Size(), who, Nm(p).c_str(), l.X, l.Y, l.Z);
+            line += b;
+        };
+        from(eb.PlayerPawn(), "our");
+        if (NetManager::Get().IsClient()) from(HostCopy(), "the host's copy");
+    } else line += "; target not found";
+    Log(line);
+}
+void ChaseForTest(double seconds) {
+    s_chaseNextMs = 0;
+    s_chaseUntilMs = EngineBridge::NowMs() + std::max(1.0, std::min(seconds, 600.0)) * 1000.0;
+}
 void MineTick(double now) {
     if (s_mineUntilMs <= 0) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -1255,8 +1354,10 @@ void Tick() {
     AimTick(EngineBridge::NowMs());   // v0.21.105: the 'hammer target <player> prefer|force' probe's hold
     SplitFireTick(EngineBridge::NowMs());   // v0.21.108: A4 split fire (host)
     MineTick(EngineBridge::NowMs());   // v0.21.3
+    ChaseTick(EngineBridge::NowMs());  // v0.21.202
+    ChaseLE2::Tick(EngineBridge::NowMs());   // v0.21.203
     GotoCheckTick(EngineBridge::NowMs());   // v0.21.6
-    const bool want = net.IsClient() && net.IsHandshaken() && eb.InMission() && PortSquad::Get().HostSpecialMode() != 0 &&
+    const bool want = net.IsClient() && net.IsHandshaken() && InSectionWorld() && PortSquad::Get().HostSpecialMode() != 0 &&
                       PortGame::SpecialSectionName(PortSquad::Get().HostSpecialMode()) != nullptr;
     if (!want) {
         if (s_active || s_own) End(net.IsClient() ? "the host's section ended" : "no session");

@@ -57,6 +57,7 @@ constexpr double kResendMs = 5000.0;
 constexpr double kStartWithoutAfterMs = 30000.0;
 constexpr double kClientStaleMs = 20000.0;      // no SquadScreen repeat for this long: the host's screen is gone
 constexpr double kCoverAfterLaunchMs = 30000.0;
+constexpr double kConfirmWaitMs = 10000.0;   // v0.21.115 (ME2): the longest our own screen's confirm waits for it to be ready
 constexpr float kLeftBehindDistance = 25000.0f;   // v0.21.64 (ME1 H5): PortSquad ignores a client position this far from Shepard
 constexpr const char* kSquadScreenLevel = "BioH_SelectGUI";   // ME2's squad screen level; ME1's worlds don't list it
 constexpr double kOpenStreamWaitMs = 20000.0;
@@ -185,13 +186,20 @@ std::string PortIntro::MemberTag(UObject* handler, int index) {
 
 bool PortIntro::EveryoneReady(std::string* who) const {
     NetManager& net = NetManager::Get();
+    // v0.21.143 (me2-qa 003292, BioP_N7DriveBy by open: the host's save for clients was refused the whole time its squad screen
+    // was up, the client could only come by that save, and the confirm was held for it for 15 min): a player still loading our
+    // world while our save for clients isn't made yet follows after the launch, so the confirm doesn't wait for it
+    const bool saveWaits = PortSave::Get().HostSaveWaiting();
     bool all = true;
     for (uint8_t s = 1; s < kMaxPlayers; ++s) {
         if (!net.IsSlotReady(s)) continue;
-        const bool ready = m_reported[s] && (m_progress[s] == IntroProgress::AtSquadScreen || m_progress[s] == IntroProgress::Launched ||
-                                             m_progress[s] == IntroProgress::GaveUp);
+        const bool viaSave = m_reported[s] && m_progress[s] == IntroProgress::Loading && saveWaits;
+        const bool ready = viaSave || (m_reported[s] && (m_progress[s] == IntroProgress::AtSquadScreen || m_progress[s] == IntroProgress::Launched ||
+                                                         m_progress[s] == IntroProgress::GaveUp));
         all = all && ready;
-        if (who) *who += (who->empty() ? "" : ", ") + Player(s) + " " + (m_reported[s] ? ProgressName(m_progress[s]) : "not answering yet");
+        if (who) *who += (who->empty() ? "" : ", ") + Player(s) + " " +
+                         (viaSave ? std::string("follows after the launch (it needs our save, which waits)")
+                                  : m_reported[s] ? ProgressName(m_progress[s]) : "not answering yet");
     }
     return all;
 }
@@ -205,6 +213,7 @@ void PortIntro::OnHandleEvent(UObject* handler, uint8_t command) {
     EngineBridge& eb = EngineBridge::Get();
     const int m1 = Field<int32_t>(handler, PartySelect_Member1), m2 = Field<int32_t>(handler, PartySelect_Member2);
     UObject* open = command == 1 ? OpenScreen() : nullptr;
+    if (command == 1) { m_openedHandler = handler; m_openedEpoch = eb.WorldEpoch(); m_openedMs = EngineBridge::NowMs(); }   // v0.21.115/.116
     Log("PortIntro: squad screen " + eb.NameWithNumber(handler) + ": HandleEvent(" + std::to_string(command) + ")" +
         (command == 1 ? std::string(" (opened)") : " (a squad was chosen; members before this call " + std::to_string(m1) + ", " + std::to_string(m2) + ")") +
         (open && open != handler ? " (a second squad screen: the GUI manager's is " + eb.NameWithNumber(open) + ")" : std::string()));
@@ -247,7 +256,7 @@ void PortIntro::OnFinalizeParty(UObject* handler, void* parms) {
             m_launchSeen = true;
             m_launchHandler = handler;
             m_launchSeenMs = EngineBridge::NowMs();
-            Log("PortIntro: the host's squad [" + squad + "] launches (" + (m_startWithout ? std::string("not waiting") : "everyone is ready") + ")");
+            Log("PortIntro: the host's squad [" + squad + "] launches (" + (m_startWithout ? std::string("not waiting") : "everyone is ready: " + who) + ")");
             return;
         }
         m_handler = handler;
@@ -392,7 +401,7 @@ void PortIntro::HostTick(double now) {
         }
         if (m_launchSeen) { m_canStartWithout = false; m_line = "Launching your squad..."; return; }   // ME2: the screen closes from its op next
         if (m_held && (allReady || m_startWithout)) {
-            ReleaseHeld(allReady ? "every player is ready" : "the host started without them");
+            ReleaseHeld(allReady ? ("every player is ready: " + who).c_str() : "the host started without them");
             m_line = "Launching your squad...";
             return;
         }
@@ -464,6 +473,8 @@ void PortIntro::HandleState(const IntroStatePacket& p) {
         m_party[0] = SafeString(p.party[0]);
         m_party[1] = SafeString(p.party[1]);
         m_haveParty = true;
+        m_hostLaunchMs = now;   // v0.21.116
+        m_reconfirms = 0;
         Log("PortIntro: the host launched with [" + Pretty(m_party[0]) + ", " + Pretty(m_party[1]) + "]" +
             (m_client == ClientState::Idle ? std::string(" (we weren't watching its squad selection)") : std::string()));
         if (m_client == ClientState::Idle) return;
@@ -486,7 +497,26 @@ void PortIntro::ClientLaunch() {
     m_clientSinceMs = EngineBridge::NowMs();
     m_clientEpoch = EngineBridge::Get().WorldEpoch();
     m_line = "The host launched the mission with " + Pretty(m_party[0]) + " and " + Pretty(m_party[1]) + ". You follow it in a moment.";
+    m_confirmPending = false;
     if (UObject* own = OpenScreen()) {
+        EngineBridge& eb = EngineBridge::Get();
+        const bool opened = own == m_openedHandler && m_openedEpoch == eb.WorldEpoch();
+        if (GameInfo::kGameId == 2 && (!opened || !eb.WorldSettled())) {   // v0.21.115 (002902)
+            m_confirmPending = true;
+            m_confirmPendingSinceMs = m_clientSinceMs;
+            Log(std::string("PortIntro: our own squad screen ") + eb.NameWithNumber(own) + " is there but not ready (opened " + (opened ? "yes" : "no") +
+                ", world settled " + (eb.WorldSettled() ? "yes" : "no") + "): its confirm with the host's squad waits (at most 10 s)");
+        } else {
+            ConfirmOwn(own, "the host's launch");
+        }
+    } else {
+        Log("PortIntro: no squad screen of ours is up; the cover lifts with the next world");
+    }
+    SendProgress(IntroProgress::Launched);
+}
+
+void PortIntro::ConfirmOwn(UObject* own, const char* why) {
+    {
         auto& infos = Field<TArray<uint8_t>>(own, PartySelect_MemberInfo);
         int idx[2] = { -1, -1 };
         for (int k = 0; k < 2; ++k)
@@ -495,16 +525,14 @@ void PortIntro::ClientLaunch() {
         Field<int32_t>(own, PartySelect_Member1) = idx[0];
         Field<int32_t>(own, PartySelect_Member2) = idx[1];
         Log("PortIntro: our own squad screen is up: picking the host's squad (members " + std::to_string(idx[0]) + ", " + std::to_string(idx[1]) + ")");
-        Confirm(own, true, "the host's launch");
+        Confirm(own, true, why);
         m_ownConfirmed = true;
+        m_ownConfirmMs = EngineBridge::NowMs();   // v0.21.116
         // v0.20.104 (ME1, the 8 Nov session's E1, X57): our own launch chain checks plot values the host's chain set ~1 s before
         // (REF_UNCWorldLoad's PMCheckState 5470): the host's arrived first, our chain took the "already done" branch into a
         // closed one-shot gate, and our loading movie and the opening movie never ran. The host's plot changes wait for our chain.
         if (GameInfo::kGameId == 1) PortPlot::Get().HoldForLaunch();
-    } else {
-        Log("PortIntro: no squad screen of ours is up; the cover lifts with the next world");
     }
-    SendProgress(IntroProgress::Launched);
 }
 
 // v0.19.53 (ME2, the 3 Nov session's E2: "Get host save" after the launch loaded the host's QuickSave made at squad selection,
@@ -533,12 +561,47 @@ void PortIntro::LateScreenTick(double now) {
     m_line = "The host already launched the mission with " + Pretty(m_party[0]) + " and " + Pretty(m_party[1]) + ". You follow it in a moment.";
 }
 
+// v0.21.116 (ME2, me2-qa 002905: our confirm at the host's launch went to BioSFHandler_PCPartySelection_0, then our world settled
+// and our own chain opened BioSFHandler_PCPartySelection_1, which nothing confirmed; 002902: our screen's HandleEvent(1) came 3 ms
+// after our confirm. Both times the screen stayed up and our squad kept Shepard alone, so the Tali claim was never swapped). A
+// squad screen that opens after our last confirm, within 2 min of the host's launch on the host's map, while the host isn't
+// choosing again, is confirmed with the host's squad 2 s after it opened (a world that settled; at most 3 per launch).
+void PortIntro::ReopenTick(double now) {
+    if (!m_haveParty || m_hostLaunchMs <= 0 || now - m_hostLaunchMs > 120000.0 || m_reconfirms >= 3) return;
+    if (m_client == ClientState::Watching || m_confirmPending || m_openedMs <= m_ownConfirmMs || now - m_openedMs < 2000.0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.WorldSettled() || m_openedEpoch != eb.WorldEpoch()) return;
+    const std::string hostMap = Lower(PortWorld::Get().HostMap());
+    if (hostMap.empty() || hostMap != Lower(eb.MapName())) return;   // another map: LateScreenTick's case
+    UObject* own = OpenScreen();
+    if (!own || own != m_openedHandler) return;
+    ++m_reconfirms;
+    Log("PortIntro: our own squad screen " + eb.NameWithNumber(own) + " opened " + std::to_string(static_cast<int>((m_openedMs - m_hostLaunchMs) / 1000.0)) +
+        " s after the host's launch, after our last confirm: confirmed again with the host's squad [" + Pretty(m_party[0]) + ", " + Pretty(m_party[1]) + "]");
+    ConfirmOwn(own, "our screen opened again after the host's launch");
+}
+
 void PortIntro::ClientTick(double now) {
     NetManager& net = NetManager::Get();
     EngineBridge& eb = EngineBridge::Get();
     if (!net.IsClient()) { if (m_client != ClientState::Idle) { m_client = ClientState::Idle; m_cover = false; m_line.clear(); } return; }
+    if (GameInfo::kGameId == 2) ReopenTick(now);   // v0.21.116
     if (m_client == ClientState::Idle) { LateScreenTick(now); return; }
     if (m_client == ClientState::Launched) {
+        if (m_confirmPending) {   // v0.21.115 (ME2, 002902): our own screen's confirm, once it opened and our world settled
+            UObject* own = OpenScreen();
+            const bool late = now - m_confirmPendingSinceMs > kConfirmWaitMs;
+            if (own && ((own == m_openedHandler && m_openedEpoch == eb.WorldEpoch() && eb.WorldSettled()) || late)) {
+                m_confirmPending = false;
+                char why[96];
+                snprintf(why, sizeof why, "the host's launch, %s %.1f s later", late ? "not ready yet" : "our screen ready",
+                         (now - m_confirmPendingSinceMs) / 1000.0);
+                ConfirmOwn(own, why);
+            } else if (!own && late) {
+                m_confirmPending = false;
+                Log("PortIntro: our own squad screen closed before its confirm (10 s after the host's launch); the cover lifts with the next world");
+            }
+        }
 #if ME_GAME == 1
         // v0.21.64 (ME1 H5): the host's launch moved the host's party within this world (the Normandy's airlock), and we
         // weren't taken along: 5 s after it, far from the host's Shepard and with no squad screen of ours, we wait for the
@@ -567,6 +630,7 @@ void PortIntro::ClientTick(double now) {
             Log(std::string("PortIntro: cover lifted (") + (ownClosed ? "our own squad screen closed; the mission goes on in this map" :
                 eb.WorldEpoch() != m_clientEpoch ? "a new world" : "30 s after the launch") + ")");
             m_ownConfirmed = false;
+            m_confirmPending = false;
             m_client = ClientState::Idle;
             m_cover = false;
             m_line.clear();

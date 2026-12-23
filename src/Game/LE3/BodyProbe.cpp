@@ -1309,6 +1309,59 @@ static void HelmetPrefProbe(const std::string& arg) {
 }
 
 // v0.21.69: see the header (physwatch)
+// v0.21.76 (me3-qa 002824, E.3 at Citadel II's Lot 9): the test keeps "testgod", "hostiles" and "savegate"
+void BodyProbe::TestKeepTick() {
+    if (!m_testGod && !m_hostiles && !m_saveGateOpen) return;
+    if (NetManager::Get().IsClient()) return;    // the host's world is the truth; a client's save block is SaveSync's
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_saveGateOpen) {
+        UObject* pc = eb.PC();
+        if (pc && eb.IsLiveObject(pc)) {
+            uint32_t& f = Field<uint32_t>(pc, BioPC_Flags_DA0);
+            if (f & BioPC_bKismetNoSave) {
+                if (!m_saveGateCleared) Log("BodyProbe: savegate: the level's Kismet save block (reason strref " +
+                                            std::to_string(Field<int32_t>(pc, BioPC_KismetNoSaveReason)) + ") cleared");
+                m_saveGateReason = Field<int32_t>(pc, BioPC_KismetNoSaveReason);
+                m_saveGateCleared = true;
+                f &= ~BioPC_bKismetNoSave;
+            }
+        }
+    }
+    APawn* me = eb.PlayerPawn();
+    if (m_testGod && me && eb.IsLiveObject(me) && !eb.IsDead(me)) eb.SetMin1Health(me, true);   // every tick: nothing else may clear it first
+    const double now = EngineBridge::NowMs();
+    if (now < m_testKeepNextMs) return;
+    m_testKeepNextMs = now + 250.0;
+    if (m_testGod && me && eb.IsLiveObject(me) && !eb.IsDead(me)) {
+        const float maxH = eb.GetMaxHealth(me);
+        if (maxH > 0.0f && eb.GetHealth(me) < maxH * 0.5f) eb.SetHealth(me, maxH);
+    }
+    if (!m_hostiles) return;
+    if (eb.WorldEpoch() != m_hostilesEpoch) { m_hostilesEpoch = eb.WorldEpoch(); m_hostilesDone.clear(); }
+    for (APawn* p : eb.CollectPawns()) {
+        if (!EnemyCensus::IsCombatPawn(p) || eb.IsDownOrDead(p)) continue;
+        const bool seen = std::find(m_hostilesDone.begin(), m_hostilesDone.end(), p) != m_hostilesDone.end();
+        if (m_hostiles == 2) {
+            if (seen) continue;
+            if (eb.SetAIEnabled(p, false)) {
+                m_hostilesDone.push_back(p);
+                ++m_hostilesFrozen;
+                Log("BodyProbe: hostiles freeze: " + eb.NameWithNumber(p) + " (" + eb.Name(eb.ClassOf(p)) + ") AI off (" + std::to_string(m_hostilesFrozen) + " so far)");
+            }
+            continue;
+        }
+        // kill: again every 250 ms until it is dead (a pawn still spawning can refuse damage)
+        const float amount = std::max(100000.0f, (eb.GetHealth(p) + eb.GetShields(p)) * 10.0f);
+        const bool ok = eb.ApplyDamage(p, amount, me);
+        if (!seen) {
+            m_hostilesDone.push_back(p);
+            ++m_hostilesKilled;
+            Log("BodyProbe: hostiles kill: " + eb.NameWithNumber(p) + " (" + eb.Name(eb.ClassOf(p)) + ") TakeDamage " + (ok ? "called" : "FAILED") +
+                " (" + std::to_string(m_hostilesKilled) + " so far)");
+        }
+    }
+}
+
 void BodyProbe::PhysWatchTick() {
     if (m_physUntilMs <= 0) return;
     const double now = EngineBridge::NowMs();
@@ -1341,6 +1394,7 @@ void BodyProbe::Tick() {
     }
     HiddenWatchTick();    // v0.21.46
     PhysWatchTick();      // v0.21.69
+    TestKeepTick();       // v0.21.76
     HelmetPrefTick();     // v0.21.46
     MeshAsWorldCheck();   // v0.18.62
     OutfitLiveTick();     // v0.18.75 (O7.1 probe)
@@ -1355,6 +1409,7 @@ void BodyProbe::Tick() {
             Log("BodyProbe: loadsave " + m_loadCheckFile + ": a new world started (map " + eb.MapName() + ")");
     }
     if (m_mbStage != 0) TickMakeBody();
+    if (m_downHold) TickDownHold();
     if (m_unityWatch) {
         if (m_unityWatchEpoch != eb.WorldEpoch()) m_unityWatch = nullptr;
         else SquadManager::Get().ProbeUnityWatch(m_unityWatch);
@@ -1593,8 +1648,14 @@ void BodyProbe::RunCommand(const std::string& line) {
             return;
         }
         int matches = 0;
-        UObject* t = who == "nearest" ? RecipeSteps::NearestHostEnemy() : FindActorArg(who, &matches);
-        if (!t) { Log(std::string(cmd == "goto" ? "GOTO FAILED " : "SHOOT FAILED ") + who + ": no such actor in this world (tag=<tag>, a full path, ActorName_N, nearest)"); return; }
+        UObject* t = nullptr;
+        if (who == "clear") {   // v0.21.127 (003514): the nearest host enemy in clear sight of the camera
+            int tried = 0;
+            t = RecipeSteps::ClearHostEnemy(&tried);
+            Log("BodyProbe: " + cmd + " clear: " + (t ? EngineBridge::Get().NameWithNumber(t) + " (the " + std::to_string(tried) + "th nearest host enemy)"
+                                               : "no host enemy in clear sight (" + std::to_string(tried) + " tried)"));
+        } else t = who == "nearest" ? RecipeSteps::NearestHostEnemy() : FindActorArg(who, &matches);
+        if (!t) { Log(std::string(cmd == "goto" ? "GOTO FAILED " : "SHOOT FAILED ") + who + (who == "clear" ? ": no host enemy in clear sight" : ": no such actor in this world (tag=<tag>, a full path, ActorName_N, nearest, clear)")); return; }
         if (matches > 1) Log("BodyProbe: " + cmd + ": " + std::to_string(matches) + " actors match '" + who + "'; using " + EngineBridge::Get().FullPath(t));
         RecipeSteps::Get().Shoot(t, who, a);
     }
@@ -1754,6 +1815,7 @@ void BodyProbe::RunCommand(const std::string& line) {
     else if (cmd == "bodytune") WalkBodies::Get().ProbeTune(arg);     // v0.7.0: deck= far= z= zs=
     else if (cmd == "shepcopy") WalkBodies::Get().ProbeShepardCopy(); // v0.7.0: toggle a Shepard copy in front of us
     else if (cmd == "enemyids") CombatSync::Get().ToggleIdLog();      // v0.7.0: log enemy id keys (factory|class|point#n or path)
+    else if (cmd == "intro") MissionIntro::Get().ProbeIntro(arg);              // v0.21.79 (B.7): status | startwithout [force]
     else if (cmd == "teamselect") MissionIntro::Get().ProbeTeamSelect(arg);   // v0.7.0 item 22: describe, "pick <squad1> [squad2]", "holdtest"
     else if (cmd == "coopcareer") {             // "<career> <file>": copy a save into Coop_<career> and load it from there (item 14)
         const size_t s2 = arg.find(' ');
@@ -2069,6 +2131,7 @@ void BodyProbe::RunCommand(const std::string& line) {
         PowerPets::Get().ProbeCopy(caster, cls.empty() ? "SFXPawn_CombatDrone" : cls);
     }
     else if (cmd == "storeinfo") StoreSync::Get().ProbeStores(arg);  // v0.14.0 (stage 9 F1): "[store data path]"
+    else if (cmd == "storebuy") StoreSync::Get().ProbeBuy(arg);      // v0.21.116: "[index]" Buy on the open store's item
     else if (cmd == "syncwatch") SyncActions::Get().ProbeSyncWatch(); // v0.8.0 item 27: log party custom action changes
     else if (cmd == "extraenemy") ExtraEnemies::Get().ProbeSpawn(arg);  // v0.8.0 item 30: "[netid]" copy that enemy (default: nearest)
     else if (cmd == "autolevel") SquadUpgrade::Get().ProbeAutoLevel(FindPawnByTag(arg));   // v0.8.0 item 25: "<tag>" (empty = Shepard)
@@ -2294,11 +2357,13 @@ void BodyProbe::RunCommand(const std::string& line) {
         struct I { const char* n; std::atomic<int>* v; int lo, hi; } ints[] = { { "extraPowerMax", &c.extraPowerMax, 0, 3 },
                                                                                { "voteSeconds", &c.voteSeconds, 1, 60 },   // v0.18.17 (M1)
                                                                                { "squadRegenDelaySec", &c.squadRegenDelaySec, 0, 60 },
-                                                                               { "squadRegenRefillSec", &c.squadRegenRefillSec, 0, 60 } };
+                                                                               { "squadRegenRefillSec", &c.squadRegenRefillSec, 0, 60 },
+                                                                               { "extraEnemyPct", &c.extraEnemyPct, 0, 100 },   // v0.21.138 (me3-qa): as the overlay's
+                                                                               { "extraEnemyMinPlayers", &c.extraEnemyMinPlayers, 2, static_cast<int>(kMaxPlayers) } };
         std::string now;   // v0.18.17 (M9.1): the value it has now, so the line shows what took
         for (auto& b : bools) if (name == b.n) { b.v->store(value != 0); now = b.v->load() ? "on" : "off"; }
         for (auto& i : ints) if (name == i.n) { i.v->store(std::max(i.lo, std::min(value, i.hi))); now = std::to_string(i.v->load()); }
-        Log("BodyProbe: setting " + arg + ": " + (!now.empty() ? "set, now " + now : std::string("unknown (dialogueVoting, extraPowers, extraPowerMax, powerCastFx, powerSync, "
+        Log("BodyProbe: setting " + arg + ": " + (!now.empty() ? "set, now " + now : std::string("unknown (dialogueVoting, extraEnemyMinPlayers, extraEnemyPct, extraPowers, extraPowerMax, powerCastFx, powerSync, "
             "squadRegenDelaySec, squadRegenRefillSec, voteSeconds)")));
     }
     else if (cmd == "hurtas") {                  // v0.18.10 (B6): "<tag> <amount> <SFXDamageType_...>": a TakeDamage of that type
@@ -2415,6 +2480,7 @@ void BodyProbe::RunCommand(const std::string& line) {
                 ". Watch: animation only, or a real cast (projectile, damage, cooldown " + std::to_string(Field<float>(power, PowerAction_CurrentCooldownTime)) + ")?");
         }
     }
+    else if (cmd == "gatehold") PlotSync::Get().ProbeGateHold(arg);   // v0.21.151: "[on|off]": a host bool waits for our own run-once gate
     else if (cmd == "plotsync") PlotSync::Get().ProbeStatus();        // v0.9.0 (5.3): table sizes and counters
     else if (cmd == "plotset") PlotSync::Get().ProbeSet(arg);         // v0.9.0 (5.3): "bool|int|float <index> <value>" in our own table
     else if (cmd == "plotwatch") PlotSync::Get().ProbeWatch(arg);     // v0.10.0: "[seconds]" log local plot changes (shop research)
@@ -2549,6 +2615,119 @@ void BodyProbe::RunCommand(const std::string& line) {
         m_physNextMs = now;
         Log(m_physUntilMs > 0 ? "BodyProbe: physwatch on for " + std::to_string(std::min(s, 120)) + " s" : std::string("BodyProbe: physwatch off"));
     }
+    else if (cmd == "testgod") {                 // v0.21.76: testgod on|off (host or alone)
+        m_testGod = (arg == "on");
+        if (!m_testGod) { APawn* me = EngineBridge::Get().PlayerPawn(); if (me && EngineBridge::Get().IsLiveObject(me)) EngineBridge::Get().SetMin1Health(me, false); }
+        Log(std::string("BodyProbe: testgod ") + (m_testGod ? "on: our pawn keeps at least 1 health and is refilled below half" : "off"));
+    }
+    else if (cmd == "hostiles") {                // v0.21.76: hostiles kill|freeze|off (host or alone)
+        const int mode = arg == "kill" ? 1 : arg == "freeze" ? 2 : 0;
+        if (mode == 0 && m_hostiles == 2) {      // put the frozen ones' AI back
+            EngineBridge& eb = EngineBridge::Get();
+            int n = 0;
+            if (eb.WorldEpoch() == m_hostilesEpoch)
+                for (APawn* p : eb.CollectPawns())
+                    if (std::find(m_hostilesDone.begin(), m_hostilesDone.end(), p) != m_hostilesDone.end() && eb.SetAIEnabled(p, true)) ++n;
+            Log("BodyProbe: hostiles off: AI back on for " + std::to_string(n) + " pawn(s)");
+        }
+        m_hostiles = mode;
+        m_hostilesDone.clear();
+        m_hostilesKilled = m_hostilesFrozen = 0;
+        m_hostilesEpoch = EngineBridge::Get().WorldEpoch();
+        m_testKeepNextMs = 0;
+        if (mode) Log(std::string("BodyProbe: hostiles ") + arg + ": every combat pawn now and as it spawns" + (NetManager::Get().IsClient() ? " (not on a client: nothing done)" : ""));
+        else if (arg != "off") Log("BodyProbe: hostiles kill|freeze|off");
+    }
+    else if (cmd == "savegate") {                // v0.21.76: savegate open|off (host or alone)
+        EngineBridge& eb = EngineBridge::Get();
+        if (arg == "open") m_saveGateOpen = true;
+        else {
+            m_saveGateOpen = false;
+            UObject* pc = eb.PC();
+            if (m_saveGateCleared && pc && !NetManager::Get().IsClient()) {   // put the level's block back as we found it
+                Field<uint32_t>(pc, BioPC_Flags_DA0) |= BioPC_bKismetNoSave;
+                Field<int32_t>(pc, BioPC_KismetNoSaveReason) = m_saveGateReason;
+            }
+            m_saveGateCleared = false;
+        }
+        std::string why;
+        TestKeepTick();
+        const bool can = eb.CanSave(&why);
+        Log(std::string("BodyProbe: savegate ") + (m_saveGateOpen ? "open: the level's Kismet save block is cleared every tick" : "off") +
+            "; CanSave -> " + (can ? "yes" : "no") + (why.empty() ? "" : " (" + why + ")"));
+    }
+    else if (cmd == "gamemode") {                // v0.21.84 (me3-qa, the v0.21.83 movie-mode watch): gamemode [on|off <0-16>]
+        // SFXGameModeManager.EnableMode/DisableMode(mode, optional Name) share one parms layout (SFXGame_f_structs.h)
+        EngineBridge& eb = EngineBridge::Get();
+        UObject* pc = eb.PC();
+        UObject* mgr = pc && eb.IsA(pc, "BioPlayerController") ? Field<UObject*>(pc, BioPC_GameModeManager2) : nullptr;
+        std::istringstream in(arg);
+        std::string verb; int mode = -1;
+        in >> verb >> mode;
+        if (!mgr || !eb.IsLiveObject(mgr)) { Log("BodyProbe: gamemode: no game mode manager"); return; }
+        if ((verb == "on" || verb == "off") && mode >= 0 && mode <= 16) {
+            Parms::GameModeDisable p{};
+            p.mode = static_cast<uint8_t>(mode);
+            const bool ok = eb.Call(mgr, verb == "on" ? "EnableMode" : "DisableMode", "SFXGameModeManager", &p);
+            Log("BodyProbe: gamemode: " + std::string(verb == "on" ? "EnableMode(" : "DisableMode(") + std::to_string(mode) + ") " +
+                (ok ? "called" : "FAILED") + "; game mode now " + std::to_string(eb.CurrentGameMode()));
+        } else {
+            Log("BodyProbe: gamemode: now " + std::to_string(eb.CurrentGameMode()) + " (gamemode on|off <0-16>)");
+        }
+    }
+    else if (cmd == "downcopy") {                // v0.21.86 (me3-qa, n40 note 3 'floating'): downcopy <slot 2-4> (host)
+        // A player's squadmate goes down only when the host's copy does (its vitals' 'downed'), and `hurtas` never downed it
+        // (003073). This takes the mod's 1-HP floor off that copy, gives it a lethal TakeDamage (the game's path: reactions,
+        // Kismet), and if it still stands calls BioPawn.Died, whose player-squad branch sends it to state 'Downed'. Revive
+        // as in play (Unity, medi-gel); the bleed-out rules follow.
+        EngineBridge& eb = EngineBridge::Get();
+        // v0.21.87 (me3-qa 003081: the copy was up again 0.3 s later with no Unity: SFXAICmd_Fallen resurrects a downed henchman
+        // as soon as its AI isn't in combat): `downcopy <player> [hold seconds 0-120, 30]` turns the copy's AI m_bCanResurrect off
+        // for the hold, so it stays down as in a fight; a copy still down when the hold ends gets the game's end-of-combat
+        // Resurrect (SFXAICmd_Resurrect: m_fPercentHealthOnResurrection, here 1.0). hold 0 = the game's own rule at once.
+        std::istringstream din(arg);
+        int slotNo = 0, holdSec = 30;
+        din >> slotNo >> holdSec;
+        holdSec = holdSec < 0 ? 0 : holdSec > 120 ? 120 : holdSec;
+        if (!NetManager::Get().IsHost() || slotNo < 2 || slotNo > static_cast<int>(kMaxPlayers)) { Log("BodyProbe: downcopy <player 2-4> [hold seconds 0-120] (host, in a session)"); return; }
+        const uint8_t slot = static_cast<uint8_t>(slotNo - 1);
+        APawn* p = SquadManager::Get().PawnForSlot(slot);
+        if (!p || !eb.IsLiveObject(p) || !eb.IsA(p, "BioPawn")) { Log("BodyProbe: downcopy: Player " + arg + " has no squadmate pawn here"); return; }
+        auto state = [&]() {
+            char b[200];
+            snprintf(b, sizeof(b), "health %.0f/%.0f, shields %.0f, 1-HP floor %d, bIsDowned %d, down or dead %d", eb.GetHealth(p), eb.GetMaxHealth(p),
+                     eb.GetShields(p), (Field<uint32_t>(p, BioPawn_FlagsE1C) & BioPawn_bMin1Health) ? 1 : 0,
+                     (Field<uint32_t>(p, BioPawn_FlagsE20) & BioPawn_bIsDowned) ? 1 : 0, eb.IsDownOrDead(p) ? 1 : 0);
+            return std::string(b);
+        };
+        const std::string before = state();
+        if (m_downHold) { m_downHoldUntilMs = 0; TickDownHold(); }   // an earlier hold ends first
+        UObject* ai = eb.ControllerOf(p);
+        const bool canHold = holdSec > 0 && ai && eb.IsLiveObject(ai) && eb.IsA(ai, "SFXAI_Core");
+        if (canHold) {
+            Field<uint32_t>(ai, SFXAICore_Flags828) &= ~SFXAICore_bCanResurrect;
+            m_downHold = p; m_downHoldAI = ai; m_downHoldEpoch = eb.WorldEpoch();
+            m_downHoldUntilMs = EngineBridge::NowMs() + holdSec * 1000.0;
+        }
+        eb.SetMin1Health(p, false);
+        const float total = std::max(eb.GetHealth(p), 0.0f) + std::max(eb.GetShields(p), 0.0f) + 1000.0f;
+        const bool dmg = eb.ApplyDamage(p, total, nullptr);
+        const std::string afterDamage = state();
+        std::string died = "not needed";
+        if (!(Field<uint32_t>(p, BioPawn_FlagsE20) & BioPawn_bIsDowned) && !eb.IsDead(p)) {
+            struct { Parms::Died d; uint8_t locals[0x20]; } buf{};   // Died's locals follow at 0x20-0x3C (SFXGame_f_structs.h)
+            Parms::Died& d = buf.d;
+            d.DamageType = eb.FindClass("SFXDamageType");
+            const FVector at = eb.Location(p);
+            d.HitLocation = { at.X, at.Y, at.Z };
+            const bool ok = eb.Call(p, "Died", "BioPawn", &buf);
+            died = ok ? std::string("called (returned ") + (d.ReturnValue ? "1, a permanent death" : "0, downed") + ")" : std::string("FAILED");
+        }
+        Log("BodyProbe: downcopy: Player " + std::to_string(slotNo) + "'s " + eb.NameWithNumber(p) + ": before " + before + "; TakeDamage " +
+            std::to_string(static_cast<int>(total)) + (dmg ? " called" : " FAILED") + " -> " + afterDamage + "; Died " + died + "; now " + state() +
+            (canHold ? "; held down " + std::to_string(holdSec) + " s (its AI's m_bCanResurrect off)"
+                     : holdSec > 0 ? std::string("; NOT held (no SFXAI_Core controller: the game may revive it at once)") : std::string("; no hold")));
+    }
     else if (cmd == "gravity0") {                // v0.21.74: as SFXAI_Henchman.ResetToIdle does: our squadmate's m_fGravityScaling = 0
         APawn* me = SquadManager::Get().PossessedPawn();
         EngineBridge& eb = EngineBridge::Get();
@@ -2565,9 +2744,10 @@ void BodyProbe::RunCommand(const std::string& line) {
             Log("BodyProbe: slowload armed: " + std::to_string(m_slowLoadMs) + " ms at the next new world");
         }
     }
-    else if (cmd == "manualsave") {              // v0.21.64 (me3-qa: Resume with a save made by hand as the newest): manualsave <n>
+    else if (cmd == "manualsave" || cmd == "forcesave") {   // v0.21.147: forcesave <n> = the same without asking CanSave (003786)
+                     // v0.21.64 (me3-qa: Resume with a save made by hand as the newest): manualsave <n>
         const bool number = !arg.empty() && arg.size() <= 4 && arg.find_first_not_of("0123456789") == std::string::npos;
-        SaveSync::Get().ProbeManualSave(number ? std::atoi(arg.c_str()) : 0);
+        SaveSync::Get().ProbeManualSave(number ? std::atoi(arg.c_str()) : 0, cmd == "forcesave");
     }
     else if (cmd == "panelwidth") {             // v0.16.8: "panelwidth <px>" (0 = off): styled boxes as in a window that wide
         const float px = static_cast<float>(std::atof(arg.c_str()));
@@ -2641,6 +2821,10 @@ void BodyProbe::RunCommand(const std::string& line) {
         float scale = 1.0f;
         if (arg == "nearest" && me) {   // v0.18.4 (D1 probes): the nearest live pawn outside the party, from ~600 units
             float bestD = 1e12f;
+            // v0.21.122 (003490: tag=SFXPawn_Trooper matched 7 here, the host has 6): on a client, host enemies only, as face nearest
+            if (NetManager::Get().IsClient()) {
+                if (UObject* h = RecipeSteps::NearestHostEnemy()) { target = h; bestD = (eb.Location(static_cast<AActor*>(h)) - eb.Location(me)).Size(); }
+            } else
             for (APawn* p : eb.CollectPawns()) {
                 if (p == me || eb.FNameToString(eb.TagOf(p)).rfind("hench_", 0) == 0 || eb.IsDownOrDead(p)) continue;
                 const float d = (eb.Location(p) - eb.Location(me)).Size();
@@ -2659,18 +2843,73 @@ void BodyProbe::RunCommand(const std::string& line) {
         if (matches > 1) Log("BodyProbe: tpnear: " + std::to_string(matches) + " actors match '" + arg + "'; using " + eb.FullPath(target) +
                              " (give tag=<tag> or the full path for another)");
         const FVector at = eb.Location(target);
-        const float offs[][3] = { {120, 0, 60}, {-120, 0, 60}, {0, 120, 60}, {0, -120, 60}, {0, 0, 120}, {200, 0, 100} };
+        const float offs[][3] = { {120, 0, 60}, {-120, 0, 60}, {0, 120, 60}, {0, -120, 60}, {85, 85, 60}, {-85, 85, 60}, {85, -85, 60},
+                                  {-85, -85, 60}, {0, 0, 120}, {200, 0, 100} };
+        // v0.21.124 (003502: the spot taken was in mid-air, Liara fell): a spot needs a floor within 400 units below it (a world
+        // trace down); the first accepted spot is kept, with a warning, only when none has one
+        // v0.21.127 (003511/003514: the spot was behind cover): a spot with a floor whose line to the target (world geometry,
+        // from 60 up) is clear wins; else the first spot with a floor, logged as blocked
+        bool firstSet = false, floorSet = false;
+        FVector first, floorSpot;
+        FVector camLoc, camOff; FRotator camRot; float camFov = 70.0f;
+        const bool haveCam = eb.GetCameraPOV(camLoc, camRot, camFov);
+        const double camYaw = camRot.Yaw * (6.283185307179586 / 65536.0);
+        if (haveCam) camOff = camLoc - eb.Location(me);
         for (auto& o : offs) {
-            Parms::SetLocation loc{ { at.X + o[0] * scale, at.Y + o[1] * scale, at.Z + o[2] }, 0, 0 };
+            const FVector spot(at.X + o[0] * scale, at.Y + o[1] * scale, at.Z + o[2]);
+            Parms::SetLocation loc{ { spot.X, spot.Y, spot.Z }, 0, 0 };
             eb.Call(me, "SetLocation", "Actor", &loc);
-            if (loc.ReturnValue) {
-                char line[200];
-                snprintf(line, sizeof(line), "BodyProbe: tpnear %s: moved to (%.0f, %.0f, %.0f)", arg.c_str(),
-                         at.X + o[0], at.Y + o[1], at.Z + o[2]);
-                Log(line);
-                Log("BodyProbe: tpnear: facing it: " + FaceActor(target));   // v0.18.28 (A4: 000399 left Shepard facing a wall)
-                return;
+            if (!loc.ReturnValue) continue;
+            Parms::ActorTrace down{};
+            down.TraceStart = { spot.X, spot.Y, spot.Z };
+            down.TraceEnd = { spot.X, spot.Y, spot.Z - 400.0f };
+            down.bTraceActors = 0;
+            // me3-qa 003704 (BioP_SPNov): the spot's "floor" stopped a zero-width line but not a body, and Garrus fell through it.
+            // A box as the trace (Extent) hits only what holds a pawn; a hit at the start is a spot inside something, not a floor
+            down.Extent = { 20.0f, 20.0f, 20.0f };
+            const bool floor = eb.Call(me, "Trace", "Actor", &down) && down.ReturnValue && down.HitLocation.Z < spot.Z - 1.0f;
+            if (!floor) { if (!firstSet) { firstSet = true; first = spot; } continue; }
+            // v0.21.130 (me3-qa 003528: a clear world line from +60, yet shoot clear found nothing): also a trace with actors from
+            // where the camera will be (its offset from the body now, turned to face the target), as shoot clear traces it
+            bool camClear = true;
+            if (scale > 1.0f && haveCam) {
+                const double ty = std::atan2(at.Y - spot.Y, at.X - spot.X), dy = ty - camYaw;
+                const FVector eye(spot.X + static_cast<float>(camOff.X * std::cos(dy) - camOff.Y * std::sin(dy)),
+                                  spot.Y + static_cast<float>(camOff.X * std::sin(dy) + camOff.Y * std::cos(dy)), spot.Z + camOff.Z);
+                const FVector to = at - eye;
+                const float dist = to.Size();
+                if (dist > 1.0f) camClear = RecipeSteps::SightHeight(eye + to * (std::min((spot - eye).Size() + 60.0f, dist * 0.5f) / dist), target, true) >= 0;
             }
+            if (scale > 1.0f && (!camClear || RecipeSteps::SightHeight(spot + FVector(0.0f, 0.0f, 60.0f), target, false) < 0)) {
+                if (!floorSet) { floorSet = true; floorSpot = spot; }
+                continue;
+            }
+            char line[200];
+            snprintf(line, sizeof(line), "BodyProbe: tpnear %s: moved to (%.0f, %.0f, %.0f)%s", arg.c_str(), spot.X, spot.Y, spot.Z,
+                     scale > 1.0f ? ", a clear line to it" : "");
+            Log(line);
+            Log("BodyProbe: tpnear: facing it: " + FaceActor(target));   // v0.18.28 (A4: 000399 left Shepard facing a wall)
+            return;
+        }
+        if (floorSet) {
+            Parms::SetLocation loc{ { floorSpot.X, floorSpot.Y, floorSpot.Z }, 0, 0 };
+            eb.Call(me, "SetLocation", "Actor", &loc);
+            char line[220];
+            snprintf(line, sizeof(line), "BodyProbe: tpnear %s: moved to (%.0f, %.0f, %.0f); no spot has a clear line to it (cover in the way)",
+                     arg.c_str(), floorSpot.X, floorSpot.Y, floorSpot.Z);
+            Log(line);
+            Log("BodyProbe: tpnear: facing it: " + FaceActor(target));
+            return;
+        }
+        if (firstSet) {
+            Parms::SetLocation loc{ { first.X, first.Y, first.Z }, 0, 0 };
+            eb.Call(me, "SetLocation", "Actor", &loc);
+            char line[240];
+            snprintf(line, sizeof(line), "BodyProbe: tpnear %s: moved to (%.0f, %.0f, %.0f), WARNING: no floor within 400 units under any spot "
+                     "(it will fall)", arg.c_str(), first.X, first.Y, first.Z);
+            Log(line);
+            Log("BodyProbe: tpnear: facing it: " + FaceActor(target));
+            return;
         }
         Log("BodyProbe: tpnear " + arg + ": every spot was refused");
     }
@@ -3461,6 +3700,27 @@ void BodyProbe::MakeBody(const std::string& name) {
     StreamLevelIn(def->level);                   // sets m_streamLevel (already-loaded levels are fine)
     m_mbStage = m_streamLevel ? 1 : 0;
     if (!m_streamLevel) { m_status = "Make body " + m_mbName + ": level " + def->level + " not found."; Log("BodyProbe: " + m_status); }
+}
+
+// v0.21.87: downcopy's hold. Ends at its time, when the copy is up again (Unity, a scene), or with its world; m_bCanResurrect
+// goes back on, and a copy still down gets the game's end-of-combat Resurrect.
+void BodyProbe::TickDownHold() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = m_downHold;
+    const bool live = m_downHoldEpoch == eb.WorldEpoch() && eb.IsLiveObject(p) && !eb.IsPendingKill(p);
+    const bool down = live && eb.IsDownOrDead(p);
+    if (live && down && EngineBridge::NowMs() < m_downHoldUntilMs) return;
+    if (live && eb.IsLiveObject(m_downHoldAI) && eb.ControllerOf(p) == m_downHoldAI) Field<uint32_t>(m_downHoldAI, SFXAICore_Flags828) |= SFXAICore_bCanResurrect;
+    std::string what = !live ? "its world or pawn is gone" : !down ? "it is up again (revived)" : "the hold is over";
+    if (live && down) {
+        Parms::Resurrect rr{ 1.0f, 0, 0 };
+        const bool ok = eb.Call(p, "Resurrect", "SFXPawn_Henchman", &rr);
+        what += std::string("; Resurrect(1.0) ") + (!ok ? "FAILED" : rr.ReturnValue ? "called, up" : "refused");
+    }
+    Log("BodyProbe: downcopy: hold ended for " + (live ? eb.NameWithNumber(p) : std::string("the copy")) + ": " + what);
+    m_downHold = nullptr;
+    m_downHoldAI = nullptr;
+    m_downHoldUntilMs = 0;
 }
 
 void BodyProbe::TickMakeBody() {

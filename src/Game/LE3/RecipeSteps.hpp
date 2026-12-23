@@ -46,6 +46,11 @@ public:
     void Shoot(UObject* target, const std::string& label, double ms);
     void Expect(const std::string& args);
     static UObject* NearestHostEnemy();                     // the nearest live host enemy here (its puppet on a client)
+    // v0.21.127 (003514): the nearest live host enemy with a clear line from the camera (its middle, +40 or +70); nullptr if none
+    static UObject* ClearHostEnemy(int* tried = nullptr);
+    // v0.21.127: the first of the target's middle, +40, +70 a trace from `from` reaches (the target hit, or nothing within 80 units
+    // short of it); -1: all blocked. actors: actors block too (else world geometry only); blockedBy: what stopped the first try
+    static int SightHeight(const FVector& from, UObject* target, bool actors, std::string* blockedBy = nullptr);
     void Wheel(const std::string& power);
     void Cover(const std::string& args);
 private:
@@ -88,6 +93,12 @@ private:
     UObject* m_shootTarget = nullptr;
     std::string m_shootLabel;
     double m_shootStartMs = 0, m_shootUntilMs = 0;
+    double m_shootPressMs = 0;          // v0.21.122 (003490): the last StartFire (a semi-automatic gun fires once a press)
+    int m_shootPresses = 0;
+    float m_shootHealth0 = -1.0f, m_shootShields0 = -1.0f;   // the target here when the shoot began
+    bool m_shootHitLogged = false;      // v0.21.123: the first tick the target's LastHitBy names our controller
+    float m_shootAimZ = 0.0f;           // v0.21.125: units above the target's middle we aim at (the first height in sight)
+    int m_shootRayLogs = 0;             // v0.21.126: view-ray checks logged this shoot (at the 2nd and 5th press)
     // wheel: 1 opening, 2 open (select), 3 selected (close)
     int m_wheelStep = 0;
     std::string m_wheelPower, m_wheelPicked;

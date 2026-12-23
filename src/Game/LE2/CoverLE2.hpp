@@ -10,6 +10,7 @@ namespace ME3Coop {
 namespace CoverLE2 {
 
 void Probe(const std::string& arg, APawn* named);   // game thread (the Stage 1 probe; named = its second word as a pawn)
+bool LeaveOwn(const char* why);       // game thread: our own pawn leaves cover the game's way (true: it was in cover)
 void Tick();                          // game thread, every tick (PortGameLE2::ProbeTick)
 
 } // namespace CoverLE2

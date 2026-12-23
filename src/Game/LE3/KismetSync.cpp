@@ -1,4 +1,5 @@
 #include "KismetSync.hpp"
+#include <vector>
 #include "CutsceneWatch.hpp"
 #include "CoopHud.hpp"
 
@@ -188,6 +189,7 @@ void KismetSync::Initialize() {
         KismetEventPacket p;
         memcpy(&p, d, sizeof(p));
         p.path[kMaxKismetPath - 1] = 0;
+        CutsceneWatch::Get().NoteHostEvent(p.path);   // v0.21.77 (E.3): a door event in an airlock arms the far-player pull
         HandleEvent(p);
     });
     NetManager::Get().RegisterHandler(PacketType::KismetOpResult, [this](uint8_t, const uint8_t* d, size_t) {   // v0.18.92 (C2)
@@ -249,6 +251,7 @@ void KismetSync::ResetWorld() {
     m_fullPassDone = false;
     m_logged = 0;
     m_pending.clear();
+    m_firedChecks.clear();   // v0.21.97
     m_ownerCache.clear();
     m_blockedUses = 0;                  // the world's events are gone with it
     m_useGated = 0;                     // v0.17.0
@@ -357,6 +360,7 @@ void KismetSync::ScanSlice() {
 void KismetSync::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     RestoreSwitchOutputs();                                 // v0.18.92 (C2): RandomSwitch links we turned off for one run
+    RestoreHeldEvents();                                    // v0.21.99 (003229): remote events we held back for one run
     OverRunTick(EngineBridge::NowMs());                     // v0.18.100
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); ResetWorld(); m_talkEndedMs = 0; }
     TalkEndHudCheck(EngineBridge::NowMs());                 // v0.21.65
@@ -407,6 +411,7 @@ void KismetSync::Tick() {
         else if (!gate && m_useGated) UseGate(false);
         if (gate) ClientUsePress(now);
         ClientApplyPending(now);
+        FiredCheckTick(now);                                     // v0.21.97
         ClientReportUses(now);
     }
     else if (m_useGated) UseGate(false);
@@ -1089,6 +1094,7 @@ void KismetSync::HandleEvent(const KismetEventPacket& p) {
 
 void KismetSync::ClientApplyPending(double now) {
     EngineBridge& eb = EngineBridge::Get();
+    m_waitingEvts.clear();
     if (m_pending.empty()) return;
     if (!SameMapName(WorldSync::Get().HostMap(), eb.MapName())) return;   // not in the host's mission yet
     std::vector<Pending> keep;
@@ -1135,23 +1141,121 @@ void KismetSync::ClientApplyPending(double now) {
                 continue;
             }
         }
-        if (now < pd.nextTryMs) { keep.push_back(pd); continue; }         // waiting for a retry slot
-        if (Activate(*e, pd.pkt.outputMask, "host", std::string(pd.pkt.originator))) { e->firedForHost = true; continue; }
+        if (now < pd.nextTryMs) {                                         // waiting for a retry slot
+            if (!e->isTouch && m_waitingEvts.size() < 32) m_waitingEvts.push_back(e->evt);   // v0.21.95
+            keep.push_back(pd);
+            continue;
+        }
+        if (Activate(*e, pd.pkt.outputMask, "host", std::string(pd.pkt.originator))) {
+            e->firedForHost = true;
+            CutsceneWatch::Get().NoteStartedHere(e->evt, now);           // v0.21.96 (003200)
+            NoteHostFired(*e, pd.pkt.outputMask, pd.pkt.triggerCount, now);   // v0.21.97 (003205)
+            continue;
+        }
         if (++pd.tries < 3) {                                             // ReTriggerDelay, still busy...
             pd.nextTryMs = now + kRetryMs;
+            if (!e->isTouch && m_waitingEvts.size() < 32) m_waitingEvts.push_back(e->evt);   // v0.21.95
             keep.push_back(pd);
         } else if (!e->isTouch) {   // touches (cover tutorial monitors) are positional: refusing them is normal
             ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);     // v0.15.0: the host's game ran it, so its outputs run
+            // v0.21.96 (me3-qa 003200: the last resort came 1483 ms after the host's Toggle_0 start, the event left the waiting
+            // list, and its chain reached Toggle_0 71 ms later; a start due in between had nothing to wait for)
+            CutsceneWatch::Get().NoteStartedHere(e->evt, now);
         }
     }
     m_pending.swap(keep);
+}
+
+// v0.21.97 (me3-qa 003205: 525 Combat.SFXSeqEvt_Touch_2 and 550 wormsign.SFXSeqEvt_Touch_0 "fired" here, OpNet host 1 /
+// here 0 for the events and their next ops). See KismetSync.hpp.
+void KismetSync::NoteHostFired(Entry& e, uint32_t outputMask, int32_t hostCount, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    FiredCheck c;
+    c.hash = e.hash;
+    c.path = e.path;
+    c.evt = e.evt;
+    c.epoch = eb.WorldEpoch();
+    // v0.21.102 (me3-qa 003229/003237/003244, Tuchanka's wormsign: the host's Touch_1 started SeqAct_Interp_1 in the frame its
+    // radio conversation started; here the check's 1.5 s put Interp_1 1.9 s after the radio's first line, and the radio's second
+    // line never played here, in all three runs): a player-only touch we block never ran its Activated here in any run since
+    // 003205 (every check line says "never ran"), so its check gives up after 400 ms; other events keep 1.5 s
+    c.waitMs = e.savedWho >= 0 ? 400.0 : 1500.0;
+    c.untilMs = now + c.waitMs;
+    c.mask = outputMask ? outputMask : 1u;
+    c.hostCount = hostCount;
+    c.evtCount = Field<int32_t>(e.evt, SeqOp_ActivateCount);
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    for (int i = 0; outs.Data && i < std::min(outs.Count, 32); ++i) {
+        if (!(c.mask & (1u << i))) continue;
+        auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        for (int k = 0; targets.Data && k < std::min(targets.Count, 16); ++k) {
+            UObject* op = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+            if (op && !eb.IsPendingKill(op)) c.next.emplace_back(op, Field<int32_t>(op, SeqOp_ActivateCount));
+        }
+    }
+    if (c.next.empty()) return;                  // nothing linked: nothing to check
+    // a player-only touch we block for our own pawn keeps the host's WhoTriggers until the check (Activate put TagList back)
+    if (e.savedWho >= 0) { Field<uint8_t>(e.evt, SeqEvent_WhoTriggers) = static_cast<uint8_t>(e.savedWho); c.reblock = true; }
+    // the same event twice (two host firings close together): the newer check replaces the older
+    for (auto it = m_firedChecks.begin(); it != m_firedChecks.end(); ++it)
+        if (it->evt == c.evt) { m_firedChecks.erase(it); break; }
+    if (m_firedChecks.size() < 64) m_firedChecks.push_back(std::move(c));
+}
+
+void KismetSync::FiredCheckTick(double now) {
+    if (m_firedChecks.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<FiredCheck> keep;
+    for (FiredCheck& c : m_firedChecks) {
+        if (c.epoch != eb.WorldEpoch() || !eb.IsLiveObject(c.evt) || eb.IsPendingKill(c.evt)) continue;   // went with its world
+        bool nextRan = false;
+        for (const auto& n : c.next)
+            if (eb.IsLiveObject(n.first) && Field<int32_t>(n.first, SeqOp_ActivateCount) > n.second) { nextRan = true; break; }
+        const bool evtRan = Field<int32_t>(c.evt, SeqOp_ActivateCount) > c.evtCount;
+        if (!nextRan && now < c.untilMs) { keep.push_back(c); continue; }
+        Entry* e = FindByHash(c.hash, c.path);
+        if (e && e->evt != c.evt) e = nullptr;
+        uint8_t& who = Field<uint8_t>(c.evt, SeqEvent_WhoTriggers);
+        const unsigned whoAtCheck = who;
+        if (c.reblock && e && e->savedWho >= 0) who = WT_TagList;   // blocked for our pawn again
+        if (nextRan) continue;
+        // v0.21.102 (me3-qa 003245, 820bossBridge: the host's Banter.StartConversation_3 start ran here 128 ms before the host's
+        // Touch_0 came; 1.5 s later this check started Touch_0's next ops and the conversation ran a second time here): the host's
+        // own start of an op this chain leads to already ran here, so its chain is the host's already
+        if (UObject* ran = CutsceneWatch::Get().StartedHereFrom(c.evt, now, 5000.0)) {
+            if (m_firedCheckLogs < 60) {
+                ++m_firedCheckLogs;
+                Log("KismetSync: host event " + c.path + " fired here, its next ops didn't run, but the host's start of " + eb.NameWithNumber(ran) +
+                    " (which its chain leads to) already ran here; not started again");
+            }
+            continue;
+        }
+        UObject* parent = Field<UObject*>(c.evt, SeqObj_ParentSequence);
+        const bool parentOn = parent && (Field<uint32_t>(parent, Sequence_Flags) & Sequence_bEnabled);
+        const bool evtOn = (Field<uint32_t>(c.evt, SeqEvent_Flags) & SeqEvent_bEnabled) != 0;
+        if (m_firedCheckLogs < 60) {
+            ++m_firedCheckLogs;
+            char line[200];
+            snprintf(line, sizeof(line), " (event Activated %s, count %d/%d, who %u%s, event %s, parent %s %s)",
+                     evtRan ? "ran" : "never ran", Field<int32_t>(c.evt, SeqEvent_TriggerCount), Field<int32_t>(c.evt, SeqEvent_MaxTriggerCount),
+                     whoAtCheck, c.reblock ? " (a player-only touch we block)" : "", evtOn ? "enabled" : "DISABLED",
+                     parent ? eb.NameWithNumber(parent).c_str() : "None", parent ? (parentOn ? "enabled" : "DISABLED") : "-");
+            Log("KismetSync: host event " + c.path + " fired here, but none of its " + std::to_string(c.next.size()) +
+                " next ops ran in " + std::to_string(static_cast<int>(c.waitMs)) + " ms" + line + (e ? "; starting them directly" : "; its entry is gone, left alone"));
+        }
+        if (e) {
+            CutsceneWatch::Get().NoteStartedHere(c.evt, now);    // the chain wait counts it from now
+            ForceOutputs(*e, c.mask, c.hostCount, "fired here but its next ops didn't run");
+        }
+    }
+    m_firedChecks.swap(keep);
 }
 
 // v0.15.0 (3-player session: host uses of Environmental_Control_Station and Truck_Lift were refused on both clients
 // with every check passing: enabled, count 0/0, no retrigger delay, Shepard 56 units away). After the third refusal,
 // the ops the host's event fired are started directly (SequenceOp.ForceActivateInput on each linked op's input),
 // and the event's count is set to the host's so our own Kismet doesn't run it a second time.
-void KismetSync::ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount) {
+void KismetSync::ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount, const char* why) {
     EngineBridge& eb = EngineBridge::Get();
     auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
     if (!outs.Data || outs.Count <= 0) return;
@@ -1179,7 +1283,7 @@ void KismetSync::ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount) 
     }
     if (m_problemLogs < kMaxProblemLogs) {
         ++m_problemLogs;
-        Log("KismetSync: host event " + e.path + " refused 3 times here; " +
+        Log("KismetSync: host event " + e.path + " " + (why ? why : "refused 3 times here") + "; " +
             (started ? "started its " + std::to_string(started) + " next ops directly (" + names + ")" : std::string("nothing linked to start")));
     }
 }
@@ -1416,6 +1520,57 @@ int KismetSync::ResultKind(UObject* op) {
     return 0;
 }
 
+// v0.21.104 (me3-qa 003278, v0.21.103, Tuchanka's 3_Sec cutscene 4.7 s late here): 850bossroad 3_Sec_Cutscene.SFXSeqEvt_Touch_1
+// -> BioSeqAct_PMCheckState_0 (bool 20513, "3sec bridge?"; only False is linked) -> PMExecuteTransition_1 (sets 20513) -> ...
+// -> SeqAct_Interp_1. Its touch is player-only, so here the fired check started PMCheckState_0 ~1 s after the host's run, by
+// when PlotSync had already set 20513 to the host's new 1: our check took the empty True branch and CutsceneWatch's 3 s chain
+// wait started the scene late. A plot check a mirrored event fires directly is answered by the host's outputs, like a
+// random pick: the host sends the outputs it fired (KismetOpResult); our copy takes them (PMCheckState is native: its
+// impulses are set before its script event, the 'already' path).
+// v0.21.106 (me3-qa 003296, v0.21.105, Tuchanka's Hammers_Rise thumpers 4 s late here): 850bossroad Hammers_Rise.SFXSeqEvt_Touch_1
+// -> BioSeqAct_ToggleSave_0 -> BioSeqAct_PMCheckState_12 (bool 19098; only False is linked) -> PMExecuteTransition_0 -> SeqAct_Interp_0.
+// The same race one op further down: a check up to kFedCheckHops ops after a mirrored event (through any op) is answered by the host.
+bool KismetSync::EventFedCheck(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op) return false;
+    const double now = EngineBridge::NowMs();
+    const uint64_t epoch = eb.WorldEpoch();
+    if (epoch != m_fedChecksEpoch || m_events.size() != m_fedChecksFor || now - m_fedChecksMs > 5000.0) {
+        m_fedChecks.clear();
+        m_fedChecksEpoch = epoch;
+        m_fedChecksFor = m_events.size();
+        m_fedChecksMs = now;
+        std::unordered_set<UObject*> seen;
+        std::vector<UObject*> level, next;
+        for (const Entry& e : m_events) {
+            if (e.evt && Alive(e) && seen.insert(e.evt).second) level.push_back(e.evt);
+        }
+        for (int hop = 0; hop < kFedCheckHops && !level.empty() && seen.size() < 20000; ++hop) {
+            next.clear();
+            for (UObject* from : level) {
+                auto& outs = Field<TArray<uint8_t>>(from, SeqOp_OutputLinks);
+                for (int l = 0; outs.Data && l < std::min(outs.Count, 16); ++l) {
+                    auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(l) * SeqOutputLink_Stride, SeqOutputLink_Links);
+                    for (int k = 0; targets.Data && k < std::min(targets.Count, 16); ++k) {
+                        UObject* to = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+                        if (!to || !eb.IsLiveObject(to) || !eb.IsA(to, "SequenceOp") || !seen.insert(to).second) continue;
+                        if (eb.IsA(to, "BioSeqAct_PMCheckState")) m_fedChecks.insert(to);
+                        next.push_back(to);
+                    }
+                }
+            }
+            level.swap(next);
+        }
+    }
+    return m_fedChecks.count(op) != 0;
+}
+
+int KismetSync::ResultOpKind(UObject* op) {
+    const int kind = ResultKind(op);
+    if (kind || !op) return kind;
+    return EngineBridge::Get().IsA(op, "BioSeqAct_PMCheckState") && EventFedCheck(op) ? 2 : 0;
+}
+
 void KismetSync::OnOpResult(const KismetOpResultPacket& p) {
     if (!p.outputMask) return;
     const double now = EngineBridge::NowMs();
@@ -1452,7 +1607,7 @@ void KismetSync::OnResultOpActivated(UObject* op) {
     NetManager& net = NetManager::Get();
     EngineBridge& eb = EngineBridge::Get();
     if (!op || !net.IsHost() || net.ConnectedClientCount() <= 0 || !eb.InMission() || !GameState::Get().Settings().kismetSync.load()) return;
-    const int kind = ResultKind(op);
+    const int kind = ResultOpKind(op);   // v0.21.104
     if (!kind) return;
     auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
     const int n = outs.Data ? std::min(outs.Count, 32) : 0;
@@ -1483,7 +1638,7 @@ bool KismetSync::OnResultOpActivating(UObject* op) {
     NetManager& net = NetManager::Get();
     EngineBridge& eb = EngineBridge::Get();
     if (!op || !net.IsClient() || !eb.InMission() || !GameState::Get().Settings().kismetSync.load()) return true;
-    const int kind = ResultKind(op);
+    const int kind = ResultOpKind(op);   // v0.21.104
     if (!kind) return true;
     const double now = EngineBridge::NowMs();
     const std::string path = NormalizePath(eb.FullPath(op, 12));
@@ -1536,6 +1691,19 @@ bool KismetSync::OnResultOpActivating(UObject* op) {
     return true;
 }
 
+void KismetSync::RestoreHeldEvents() {
+    if (m_heldEvents.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    for (const HeldEvent& h : m_heldEvents) {
+        if (h.epoch != eb.WorldEpoch() || !eb.IsLiveObject(h.evt) || eb.IsPendingKill(h.evt)) continue;   // went with its world
+        auto& outs = Field<TArray<uint8_t>>(h.evt, SeqOp_OutputLinks);
+        for (int i : h.links)
+            if (outs.Data && i < outs.Count)
+                Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) &= ~(SeqOutputLink_bDisabled | SeqOutputLink_bHasImpulse);
+    }
+    m_heldEvents.clear();
+}
+
 void KismetSync::RestoreSwitchOutputs() {
     if (m_switchRestore.empty()) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -1562,7 +1730,32 @@ void KismetSync::OnEventActivated(UObject* evt) {
     Entry& e = m_events[it->second];
     if (e.evt != evt || e.hostCount <= 0) return;
     const int32_t local = Field<int32_t>(evt, SeqEvent_TriggerCount);
-    if (local <= e.hostCount || local <= e.overLogged) return;
+    if (local <= e.hostCount) return;
+    // v0.21.99 (me3-qa 003229): our own chain fired a remote event the host's run of which we already applied here: a double run.
+    // Its outputs get their impulses after Activated (003229: none yet here), so with the links off this run reaches nothing.
+    // v0.21.101 (me3-qa 003239, 600memorial: our own Combat.RemoteEvent_1 ran as the host's did, so the host's came as "already
+    // fired here"; the host's second Touch_2 then ran it again here only, and Load_Mordin_Wrex_Wreav twice): any remote event the
+    // host gave us a count for, not only one we fired for it
+    if (eb.IsA(evt, "SeqEvent_RemoteEvent")) {
+        HeldEvent h;
+        h.evt = evt;
+        h.epoch = eb.WorldEpoch();
+        auto& houts = Field<TArray<uint8_t>>(evt, SeqOp_OutputLinks);
+        for (int i = 0; houts.Data && i < std::min(houts.Count, 32); ++i) {
+            uint32_t& fl = Field<uint32_t>(houts.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags);
+            if (!(fl & SeqOutputLink_bDisabled)) { fl |= SeqOutputLink_bDisabled; h.links.push_back(i); }
+        }
+        Field<int32_t>(evt, SeqEvent_TriggerCount) = e.hostCount;   // the host's next fire of it is still "not fired here"
+        if (!h.links.empty() && m_heldEvents.size() < 64) m_heldEvents.push_back(h);
+        if (m_heldLogs < 30) {
+            ++m_heldLogs;
+            Log("KismetSync: our own " + e.path + " fired past the host's count of it (here " + std::to_string(local) +
+                ", host " + std::to_string(e.hostCount) + (e.firedForHost ? ", the host's run was applied here" : ", the host's came as already fired here") +
+                "); held back: its " + std::to_string(h.links.size()) + " output links are off for this run (the host's own next fire still runs here)");
+        }
+        return;
+    }
+    if (local <= e.overLogged) return;
     e.overLogged = local;
     auto& outs = Field<TArray<uint8_t>>(evt, SeqOp_OutputLinks);
     uint32_t mask = 0;

@@ -440,6 +440,21 @@ void KeyTick(double now) {
     s_keyStep = s_keyStep == 1 ? 2 : 0;
 }
 
+// v0.21.191 (me2-qa 003596/003604/003607: Kismet's ForcePlayerIntoCover held the host's Shepard, and each goto was undone within
+// seconds): BioPlayerController.LeaveCover = BioPawn.LeaveCover, then GotoState PlayerWalking. Leave() clears only the pawn.
+bool LeaveOwn(const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    APawn* me = eb.PlayerPawn();
+    if (!pc || !me || !eb.IsA(pc, "BioPlayerController") || !eb.IsA(me, "BioPawn")) return false;
+    const std::string before = StateName(pc);
+    if (!LinkOf(me) && before != "PlayerInCover" && before != "PlayerInAimBack") return false;
+    const bool ok = eb.Call(pc, "LeaveCover", "BioPlayerController", nullptr);
+    Log("CoverLE2: our " + Nm(me) + " leaves cover (" + why + "): LeaveCover " + (ok ? "called" : "NOT found") + ", controller state " +
+        before + " -> " + StateName(pc) + "; " + Bytes(me));
+    return true;
+}
+
 void Probe(const std::string& arg, APawn* named) {
     EngineBridge& eb = EngineBridge::Get();
     char cmd[16] = {0}, who[64] = {0};
@@ -513,6 +528,10 @@ void Probe(const std::string& arg, APawn* named) {
         int a = 0;
         std::sscanf(arg.c_str(), "%*15s %*63s %d", &a);
         EnterAt(p, CoverType_Standing, static_cast<uint8_t>(a < 0 || a > CoverAction_Max ? 0 : a), "probe");
+        return;
+    }
+    if (c0 == "leave" && p == eb.PlayerPawn()) {   // v0.21.191: ours needs its controller's state changed too
+        if (!LeaveOwn("probe")) Log("CoverLE2: leave: our " + Nm(p) + " is not in cover (controller state " + StateName(eb.PC()) + ")");
         return;
     }
     if (c0 == "leave") { Leave(p, "probe"); return; }

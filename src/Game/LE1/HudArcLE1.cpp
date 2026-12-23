@@ -78,10 +78,14 @@ void UpdateDetour(UObject* self) {
     int32_t* idx = &Field<int32_t>(self, Hud_ShepardIndex);   // Shepard, hench 1, hench 2
     const int k = idx[1] == mine ? 1 : idx[2] == mine ? 2 : 0;
     if (k == 0) { s_orig(self); return; }
+    // v0.21.286 (me1-qa 003474, 003446: while we play Kaidan our squad HUD showed Ashley's face twice): the small slots' faces come from
+    // the member's hench icon (BioSFHandler_HUD.DeriveNameIconRef, EHUDHenchNameIconRefs: Ashley 1, Kaidan 2 ..., SFXGame.txt #20740),
+    // and Shepard, swapped into our slot, has none. Our slot now keeps us (our own face and bars); only the big arc moves to us.
+    // Shepard's bars are in the co-op list at the top right.
     const int32_t a = idx[0], b = idx[k];
-    idx[0] = b; idx[k] = a;
+    idx[0] = b;
     s_orig(self);
-    if (idx[0] == b && idx[k] == a) { idx[0] = a; idx[k] = b; }   // the game's own numbers back (unless the update changed them)
+    if (idx[0] == b && idx[k] == b) idx[0] = a;   // the game's own number back (unless the update changed them)
     s_swapped.fetch_add(1, std::memory_order_relaxed);
 }
 

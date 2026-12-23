@@ -101,6 +101,22 @@ void Load() {
             WritePrivateProfileStringW(L"Migrations", L"UseFollowsGame", L"1", ini.c_str());
         }
     }
+#if ME_GAME == 1
+    // ME1 v0.21.322 (the user, 22 Dec: G stays the grenade key, the ping gets another): every ini written before holds the old default
+    // Ping=G; switched once, so a G chosen later stays.
+    {
+        wchar_t mig[8] = {0};
+        GetPrivateProfileStringW(L"Migrations", L"PingOffGrenadeKey", L"", mig, 8, ini.c_str());
+        if (mig[0] == 0) {
+            if (c.keyPing.load() == 'G') {
+                c.keyPing.store(kDefaultPingKey);
+                WritePrivateProfileStringW(L"Keys", L"Ping", Widen(KeyName(kDefaultPingKey)).c_str(), ini.c_str());
+                Log("Config: [Keys] Ping=G (the old default, ME1's grenade key) is now Ping=" + KeyName(kDefaultPingKey));
+            }
+            WritePrivateProfileStringW(L"Migrations", L"PingOffGrenadeKey", L"1", ini.c_str());
+        }
+    }
+#endif
     const std::string enabled = readOrDefault(L"Gamepad", L"Enabled", c.padEnabled.load() ? "1" : "0");
     c.padEnabled.store(enabled != "0");
     struct { const wchar_t* name; std::atomic<uint32_t>* value; } pads[] = { { L"Use", &c.padUse }, { L"Ping", &c.padPing } };

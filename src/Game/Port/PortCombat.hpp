@@ -90,9 +90,15 @@ private:
     // R1.4: spawner ids (ME3 item 19): a pawn an actor factory spawned is "factory path|class#n" on every machine
     void FactoryTick();
     std::unordered_map<APawn*, std::string> m_factoryKey;
+    std::unordered_set<APawn*> m_rebindKeyLogged;   // v0.21.157 (ME2): factory-keyed pawns not matched by position (logged once)
     std::unordered_map<std::string, int> m_factoryOrdinal;         // "factory|class" -> pawns keyed so far
     std::unordered_map<UObject*, int32_t> m_factoryCount;          // factory -> SpawnedCount last looked at
+    std::unordered_map<UObject*, int32_t> m_factoryActivations;    // v0.21.151: factory -> ActivateCount last looked at
     std::unordered_map<APawn*, double> m_firstSeenMs;              // a path id is cached once the pawn is 1 s old
+    std::unordered_map<APawn*, FVector> m_firstSeenAt;             // v0.21.159: where it was then (a factory's pawn runs off its spawn point)
+    std::unordered_map<APawn*, uint64_t> m_pawnName;               // v0.21.160: its object name when first seen (a new pawn at a freed address)
+    void ForgetIfReused(APawn* pawn);
+    std::unordered_map<UObject*, std::string> m_factoryLastBase;   // v0.21.159: a factory's last key base (its pawn class), for a missed search
     bool m_clientActive = false;
     double m_lastSnapshotMs = 0, m_lastReconcileMs = 0, m_firstSnapshotMs = 0;
     double m_holdReportsUntilMs = 0;   // ME1 v0.21.2: HoldReportsUntil
@@ -130,12 +136,15 @@ private:
         const void* appliedPawn = nullptr;   // v0.20.71 (ME1 QA's 000892): the pawn the applied values were set on
     };
     std::unordered_map<uint32_t, RemoteEnemy> m_remote;
+    std::unordered_map<uint32_t, bool> m_lastWordAlive;   // v0.21.284: client: the host's last snapshot entry per id, alive (this world)
+    std::unordered_set<uint32_t> m_aliveOrphanLogged;     // v0.21.284: logged once each
     std::unordered_set<APawn*> m_puppets;
     std::unordered_set<APawn*> m_hidden;
     std::unordered_set<APawn*> m_preHidden;                        // v0.21.156: of m_hidden, the ones already hidden by the game then
     std::unordered_map<uint32_t, double> m_orphanSince;
     // v0.19.22 (docs/LE2/WORKLIST_2026-10-31 items 1-4)
     std::unordered_set<uint32_t> m_everMatched;                    // client: ids the host has sent for a pawn of ours
+    std::unordered_map<APawn*, double> m_hiddenHereMs;            // ME2 v0.21.126: client: a matched copy hidden here, shown on the host, since
     std::unordered_set<APawn*> m_keptLogged;                       // client: "not hidden: ..." logged once per pawn
     std::unordered_map<APawn*, std::pair<double, std::string>> m_keepCache;   // client: a keep verdict, rechecked after 2 s
     bool KeepVisible(APawn* pawn, uint32_t id, double missingMs, std::string& why);
@@ -161,7 +170,9 @@ private:
     struct RecentDeath { EnemySnapshotEntry entry{}; double untilMs = 0; };
     std::unordered_map<uint32_t, RecentDeath> m_recentDeaths;        // host, v0.21.198: dead pawns that left the pawn list
     std::unordered_map<std::string, int> m_factoryByPoint;         // "factory|class" keyed by spawn point (first 3 logged)
-    struct FactoryPending { int n = 0; double untilMs = 0; };
+    // maxAgeMs, notBeforeMs: v0.21.152 (a restart: 1 s, and first seen no earlier than the look before the activation was noticed)
+    struct FactoryPending { int n = 0; double untilMs = 0; double maxAgeMs = 3000.0; double notBeforeMs = 0; };
+    double m_factoryLookMs = 0;                                    // v0.21.152: the last FactoryTick's time
     std::unordered_map<UObject*, FactoryPending> m_factoryPending; // factory -> spawns not keyed yet (by spawn point)
     std::unordered_map<uint32_t, double> m_logMs;
     // v0.19.142 (ME2 QA 001047/001052 summed the logged reports only): every report sent (client) or applied (host) per enemy since
@@ -171,6 +182,7 @@ private:
     std::string TakeReportSum(uint32_t id, float dh, float ds);
     bool DueLog(uint32_t id);
     int m_rebinds = 0;
+    int m_reuseLogs = 0;                                           // v0.21.160
     std::vector<std::string> m_myPowers;
     std::string m_lastPowerResult;
     double m_lastPowerListMs = 0;

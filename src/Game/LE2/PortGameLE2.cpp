@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
@@ -20,6 +21,7 @@
 #include "PortBorrow.hpp"
 #include "PortScenes.hpp"
 #include "PortWorld.hpp"
+#include "StateNet.hpp"
 #include "Stage1Probe.hpp"
 #include "PowerWheelRoute.hpp"
 #include "LevelKeep.hpp"
@@ -132,8 +134,152 @@ bool IsPartyPawn(APawn* pawn) {
 
 bool HubBodyMode() { return false; }          // ME2's hub squadmates are possessed (row P12)
 bool IsHubBody(APawn*) { return false; }
-void HostBodyTick(bool, const FVector&, const FRotator&, const FVector&, APawn*) {}   // v0.20.45 (ME1 F3)
-APawn* HostBody() { return nullptr; }
+// v0.21.122 (the user, 15 Dec ~08:00, DECISIONS: "see if you can work out the issue with adding bodies"; me2-code's verdict 15 Dec
+// 12:59 after probe shepbody SB1-SB4, 002984-003003): on a client playing its own Shepard as the fallback (the host has no squad
+// here, e.g. Arrival), the host's Shepard had no body on this screen. A second Shepard body stands for it, as ME1's F3 hub body does:
+// spawned on and owned by the WorldInfo (its Outer the persistent level; both old ME2 spawn crashes, 000108 and 001211, were other
+// spawns), dressed as our Shepard (our copy of the host's: the joined save), never damaged, no collision, no controller,
+// moved by the puppet mover to the host's received transform. PortSquad::HostBodyTick decides when (FallbackHostBody, below).
+static APawn* s_hostBody = nullptr;
+static uint64_t s_hostBodyEpoch = 0;
+static bool s_hostBodyShown = false;
+static double s_hostBodyNextTryMs = 0, s_hostBodyNextDressMs = 0;
+static int s_hostBodyTries = 0;
+static bool HostBodyLive() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_hostBody && (eb.WorldEpoch() != s_hostBodyEpoch || !eb.IsLiveObject(s_hostBody) || eb.IsPendingKill(s_hostBody))) {
+        s_hostBody = nullptr; s_hostBodyShown = false;
+    }
+    return s_hostBody != nullptr;
+}
+APawn* HostBody() { return HostBodyLive() ? s_hostBody : nullptr; }
+static const bool s_fallbackBodyRegistered = (PortGame::RegisterFallbackHostBody(true), true);
+// v0.21.141 (PortGame::SoloCombatMap; me2-qa 003260): Arrival's maps (BioP_ArvLvl1-5, Shepard alone against the Project's guards).
+static bool ArrivalMap() {
+    const std::string& m = EngineBridge::Get().MapName();
+    return m.size() >= 8 && (m[0] | 0x20) == 'b' && (m[1] | 0x20) == 'i' && (m[2] | 0x20) == 'o' && (m[3] | 0x20) == 'p' && m[4] == '_' &&
+           (m[5] | 0x20) == 'a' && (m[6] | 0x20) == 'r' && (m[7] | 0x20) == 'v';
+}
+// v0.21.147 (me2-qa 003303, BioP_N7DriveBy: the level stored the squad for the Hammerhead drive, so the host sent no enemy snapshots
+// and the client's geth copies stood at their spawn spots for 9 min while the host's moved): a world that had a mission squad keeps
+// enemy authority and the census (as N7Ruins, whose squad stays listed through the drive, always had)
+bool LE2MissionWorldNow();   // EngineBridgeGame.cpp
+static bool SoloCombatHere() {
+    if (ArrivalMap()) return true;
+    if (!LE2MissionWorldNow()) return false;
+    static uint64_t s_loggedEpoch = 0;
+    if (s_loggedEpoch != EngineBridge::Get().WorldEpoch()) {
+        s_loggedEpoch = EngineBridge::Get().WorldEpoch();
+        Log("PortGame (ME2): " + EngineBridge::Get().MapName() + "'s squad is stored (a vehicle section); its enemies stay the host's as in the mission");
+    }
+    return true;
+}
+static const bool s_soloCombatRegistered = (PortGame::RegisterSoloCombatMap(&SoloCombatHere), true);
+
+// The game's own steps (shepbody look, 002994/002999): GameInfo.SpawnDefaultPawnFor gives a new player pawn its MorphHead (without
+// one UpdateBodyAppearance takes the pawn type's default face); SFXPawn_Player.CopyPawnAppearance (the outfit screen's call) copies
+// the outfit IDs and updates; OverrideHelmetID (ForceShowHelmet's breather helmet) and bUseCasualAppearance it leaves out. Only when
+// something differs, so a change of our Shepard's outfit or helmet (a vacuum level's breather) reaches the body within a second.
+static void DressHostBody(APawn* body, APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsA(body, "SFXPawn_Player") || !me || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_Player")) return;
+    UObject* morph = Field<UObject*>(me, BioPawn_MorphHead);
+    if (morph && !eb.IsLiveObject(morph)) morph = nullptr;
+    const uint8_t* a = reinterpret_cast<const uint8_t*>(me) + PlayerPawn_CasualID;
+    const uint8_t* c = reinterpret_cast<const uint8_t*>(body) + PlayerPawn_CasualID;
+    const uint32_t casualMe = Field<uint32_t>(me, PlayerPawn_FlagsDB0) & PlayerPawn_bUseCasualAppearance;
+    const bool same = std::memcmp(a, c, 13 * 4) == 0 && Field<UObject*>(body, BioPawn_MorphHead) == morph &&
+                      (Field<uint32_t>(body, PlayerPawn_FlagsDB0) & PlayerPawn_bUseCasualAppearance) == casualMe &&
+                      Field<uint8_t>(body, PlayerPawn_CombatAppearance) == Field<uint8_t>(me, PlayerPawn_CombatAppearance);
+    if (same) return;
+    if (morph) Field<UObject*>(body, BioPawn_MorphHead) = morph;   // shared: ours keeps it
+    Parms::CopyPawnAppearance cp{ me };
+    const bool ok = eb.Call(body, "CopyPawnAppearance", "SFXPawn_Player", &cp);
+    Field<int32_t>(body, PlayerPawn_OverrideHelmetID) = Field<int32_t>(me, PlayerPawn_OverrideHelmetID);
+    uint32_t& f = Field<uint32_t>(body, PlayerPawn_FlagsDB0);
+    f = (f & ~PlayerPawn_bUseCasualAppearance) | casualMe;
+    const bool up = eb.Call(body, "UpdateAppearance", "SFXPawn_Player", nullptr);
+    Log("PortGame: host body: dressed as " + eb.NameWithNumber(me) + " (helmet " + std::to_string(Field<int32_t>(me, PlayerPawn_HelmetID)) + ", override " +
+        std::to_string(Field<int32_t>(me, PlayerPawn_OverrideHelmetID)) + ", casual " + (casualMe ? "1" : "0") + "): " + (ok && up ? "ok" : "a call FAILED"));
+}
+
+static APawn* SpawnHostBody(APawn* me, const FVector& pos, const FRotator& rot) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!me || !eb.IsA(me, "SFXPawn_Player")) { Log("PortGame: host body: our pawn is no SFXPawn_Player; none spawned"); return nullptr; }
+    UObject* wi = eb.WorldInfo();
+    UObject* wiOuter = wi ? Field<UObject*>(wi, Object_Outer) : nullptr;
+    if (!wi || !wiOuter || !eb.IsLiveObject(wiOuter) || !eb.IsA(wiOuter, "Level")) { Log("PortGame: host body: the WorldInfo's outer is no Level; none spawned"); return nullptr; }
+    UObject* type = ActorTypeOf(me);
+    if (!type) { Log("PortGame: host body: our Shepard has no pawn type; none spawned (a spawn without one crashed ME2, 000108)"); return nullptr; }
+    UObject* arch = Field<UObject*>(me, Object_ObjectArchetype);   // never the live pawn as the template
+    if (arch == me || (arch && !eb.IsLiveObject(arch))) arch = nullptr;
+    Parms::ActorSpawn sp{};
+    sp.SpawnClass = eb.ClassOf(me);
+    sp.SpawnOwner = wi;
+    sp.SpawnLocation = { pos.X, pos.Y, pos.Z };
+    sp.SpawnRotation = { 0, rot.Yaw, 0 };
+    sp.ActorTemplate = arch;
+    sp.pActorType = type;
+    sp.bNoCollisionFail = 1;
+    eb.Call(wi, "Spawn", "Actor", &sp);
+    APawn* body = static_cast<APawn*>(sp.ReturnValue);
+    if (!body || !eb.IsLiveObject(body)) { Log("PortGame: host body: Actor.Spawn returned None"); return nullptr; }
+    Field<uint32_t>(body, Actor_Flags27C) &= ~Actor_bCanBeDamaged;
+    Field<FNameRaw>(body, Actor_Tag) = Field<FNameRaw>(eb.ClassOf(body), Object_Name);   // not our Shepard's tag
+    if (eb.ControllerOf(body)) Field<AController*>(body, Pawn_Controller) = nullptr;   // never ours
+    Parms::SetCollision sc{ 0u, 0u, 0u };
+    eb.Call(body, "SetCollision", "Actor", &sc);
+    DressHostBody(body, me);
+    Log("PortGame: host body: " + eb.NameWithNumber(body) + " (" + eb.Name(eb.ClassOf(body)) + ", template " + (arch ? eb.Name(arch) : "none") +
+        ", on the WorldInfo) spawned for the host's Shepard; it follows the host's position");
+    return body;
+}
+
+void HostBodyTick(bool want, const FVector& pos, const FRotator& rot, const FVector& vel, APawn*) {
+    EngineBridge& eb = EngineBridge::Get();
+    const bool live = HostBodyLive();
+    if (eb.WorldEpoch() != s_hostBodyEpoch && !live) { s_hostBodyEpoch = eb.WorldEpoch(); s_hostBodyTries = 0; s_hostBodyNextTryMs = 0; }
+    const double now = EngineBridge::NowMs();
+    if (!want) {
+        if (live) {
+            std::string map = eb.MapName();
+            for (char& ch : map) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+            if (map == "entrymenu") {   // as ME1 (v0.20.50): never a spawned body in the menu world
+                Parms::BoolReturn d{};
+                eb.Call(s_hostBody, "Destroy", "Actor", &d);
+                Log("PortGame: host body: destroyed (we are at the main menu)");
+                s_hostBody = nullptr; s_hostBodyShown = false;
+                return;
+            }
+        }
+        if (live && s_hostBodyShown) {
+            Parms::SetHidden h{ 1u };
+            eb.Call(s_hostBody, "SetHidden", "Actor", &h);
+            s_hostBodyShown = false;
+            Log("PortGame: host body: hidden");
+        }
+        return;
+    }
+    APawn* me = eb.PlayerPawn();
+    if (!live) {
+        if (!me || s_hostBodyTries >= 3 || now < s_hostBodyNextTryMs) return;
+        ++s_hostBodyTries;
+        s_hostBodyNextTryMs = now + 10000.0;
+        s_hostBody = SpawnHostBody(me, pos, rot);
+        s_hostBodyEpoch = eb.WorldEpoch();
+        s_hostBodyShown = false;
+        s_hostBodyNextDressMs = now + 1000.0;
+        if (!s_hostBody) { if (s_hostBodyTries >= 3) Log("PortGame: host body: 3 spawns failed in this world; no host body"); return; }
+    }
+    if (!s_hostBodyShown) {
+        Parms::SetHidden h{ 0u };
+        eb.Call(s_hostBody, "SetHidden", "Actor", &h);
+        s_hostBodyShown = true;
+        Log("PortGame: host body: shown");
+    }
+    if (now >= s_hostBodyNextDressMs) { s_hostBodyNextDressMs = now + 1000.0; DressHostBody(s_hostBody, me); }
+    eb.ApplyPuppetTransform(s_hostBody, pos, FRotator(0, rot.Yaw, 0), vel);
+}
 // v0.19.67 (ME3 v0.18.57 X1 back-port): the Normandy's briefing levels in the ME2 dump (E:\ME LE 2 Dump): the comm room's briefing
 // table BioD_Nor_104Comm, the Illusive Man's QEC calls BioD_Nor_104aCommIM, the debriefs BioD_Nor_110DebriefLeadVixen ..
 // BioD_Nor_122DebriefCR3 (incl. 117DebriefStart) and Arrival's BioD_Nor_Hackett.
@@ -155,7 +301,34 @@ bool IsHubSquadmate(APawn* pawn) {
 // RESEARCH_LE2 B6: PlayerController.Possess with the squadmate's AI running crashed ME2 within seconds
 // (MassEffect2.exe+0x9c408f); with EnableAI(false, 64) first it worked, and EnableAI(true, 64) after the hand-back.
 void BeforePossess(APawn* pawn) { EngineBridge::Get().SetAIEnabled(pawn, false); }
-void AfterHandBack(APawn* pawn) { EngineBridge::Get().SetAIEnabled(pawn, true); }
+// v0.21.134 (me2-qa 003175/003184, Thane's recruitment BioP_TwrAsA, a client crash 2 of 2: MassEffect2+0xA28BED reading 0x0, 8 s
+// after the host's story borrowed the client's Miranda): our own arrival scene had set its conversation up while our PlayerController
+// played Miranda, so its m_pConversationPlayer named her; at the hand-back she got her henchman AI back, and when the talk began
+// (BioSeqAct_StartConversation's UpdateOp, Kismet scheduler 0x725f50 -> slot 127) the game cast her Controller to a
+// BioPlayerController, checked it once to set m_bIsStoppedForConv (+0xB7C bit 0x4000), then called an event on it anyway
+// (image from 003184, UBioConversation at the function's this: +0x2C0 owner, +0x2C8 player, +0x300 MatineeSequence). Each live
+// conversation still naming the pawn we hand back as its player takes the pawn our PlayerController has now.
+static void RetargetConversationPlayer(APawn* from) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* to = eb.PlayerPawn();
+    UClass* cls = eb.FindClass("BioConversation");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!from || !to || to == from || !cls || !objs || !objs->Data) return;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || eb.ClassOf(o) != cls || eb.IsPendingKill(o)) continue;
+        AActor*& player = Field<AActor*>(o, Conversation_Player);
+        if (player != static_cast<AActor*>(from)) continue;
+        player = to;
+        Log("PortGame (ME2): conversation " + eb.NameWithNumber(o) + " named " + eb.NameWithNumber(from) + " as its player; it has " +
+            eb.NameWithNumber(to) + " now (the pawn our PlayerController plays after the hand-back)");
+    }
+}
+
+void AfterHandBack(APawn* pawn) {
+    EngineBridge::Get().SetAIEnabled(pawn, true);
+    RetargetConversationPlayer(pawn);
+}
 // ---- Squad ranks (RUNT 000100-000101): the live SFXPowerLevelUpHelper of the global Kismet sequence
 // (Show_Squad_Level_Weapons.SFXSeqAct_CanSpendTallentPoints_0) in every level. Initialize + SetPawn list the pawn's wheel
 // powers; IncreaseRank + ApplyChanges raise the pawn's own power and spend BioPawn.TalentPoints (3 -> 4 cost 4, points
@@ -1238,6 +1411,19 @@ bool SetDoorState(AActor* door, uint8_t state) {
     return eb.Call(door, "SetDoorState", "SFXDoor", &s);
 }
 
+// v0.21.126 (the 15 Dec people session, ME2 #4): SFXDoor.OnUse(User) is what a press runs (SFXGame.txt #23786: the module's OnUsed
+// delegate): TriggerInteraction(User) fires the door's SFXSeqEvt_SFXDoorInteraction outputs (UsedWhenUnlocked on a closed door: the
+// Double Cross talk in BioD_PrsCvA_104bLastCheckIn), then SetDoorState(1, User) when m_bOpenWhenInteractedWhileUnlocked
+static bool PressDoorLE2(AActor* door, AActor* user) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!door || !user || !eb.IsA(door, "SFXDoor") || !eb.IsLiveObject(user)) return false;
+    Parms::DoorOnUse p{};
+    p.User = user;
+    if (!eb.Call(door, "OnUse", "SFXDoor", &p)) return false;
+    return Field<uint8_t>(door, Door_CurrentDoorState) == 1;   // 1 Open (set at once, or pending while it moves: then SetDoorState pends too)
+}
+static const bool s_doorPressRegistered = (PortGame::RegisterDoorPress(&PressDoorLE2), true);
+
 // v0.19.71 (user decision 5 Nov ~10:20: every game its own squad menu; ME2's variation: outfits are the squad screen's
 // appearances). The ME2 dump (SFXGame.txt BioSFHandler_PartySelection): each squadmate's outfit is the plot int named by its
 // lstMemberInfo AppearanceLabel ("AppearanceVixen", ...; SetCharacterAppearance sets it with SetIntByName, as the cheat
@@ -1860,9 +2046,36 @@ static bool AddStreamStateLE2(UObject* wi, const FNameRaw& name) {
     Parms::SetStreamingState s{ name, 1u };
     return EngineBridge::Get().Call(wi, "SetStreamingState", "BioWorldInfo", &s);
 }
+// v0.21.193 (me2-qa 003660, BioP_Exp1Lvl1's office airlock: the client's Miranda had touched BioTriggerStream_5 at 20:38:51 under its
+// default state, which shows 300Atrium/270/310; the host's terminal chain then set officeload..officestart, and its own
+// BioSeqAct_SetStreamingState ops retouched the trigger, so the host showed 420OfficeHall/430OfficeBomb/450Downstairs; our names
+// changed too, but no trigger picked again, and the client kept the atrium for minutes): ME2 dump SFXGame.txt #17084
+// BioSeqAct_SetStreamingState.Activated = the name change, then the native RetouchTriggers (#17079). We call it on a live op of
+// that class in our world (any one: it takes no parameters and writes nothing to the op).
+static std::string RetouchStreamTriggersLE2() {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* cls = eb.FindClass("BioSeqAct_SetStreamingState");
+    TArray<UObject*>* objs = eb.GObjects();
+    UObject* wi = eb.WorldInfo();
+    if (!cls || !objs || !objs->Data || !wi) return "no BioSeqAct_SetStreamingState class or world";
+    static UObject* s_op = nullptr;
+    static uint64_t s_epoch = 0;
+    if (s_epoch != eb.WorldEpoch() || !s_op || !eb.IsLiveObject(s_op) || !eb.IsA(s_op, cls)) {
+        s_op = nullptr;
+        s_epoch = eb.WorldEpoch();
+        for (int32_t i = 0; i < objs->Count && !s_op; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || Field<void*>(o, Object_Class) != cls || eb.IsPendingKill(o)) continue;
+            if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            s_op = o;
+        }
+    }
+    if (!s_op) return "no BioSeqAct_SetStreamingState op in this world";
+    return eb.Call(s_op, "RetouchTriggers", "BioSeqAct_SetStreamingState", nullptr) ? std::string() : "the RetouchTriggers call failed";
+}
 static const PortGame::StreamStateSupport kStreamStatesLE2{ BioWorldInfo_WorldStreamingStates, WorldStreamingState_Size,
     WorldStreamingState_Name, WorldStreamingState_Flags, BioTriggerStream_StreamingStates, BioStreamingState_Size,
-    BioStreamingState_StateName, &AddStreamStateLE2 };
+    BioStreamingState_StateName, &AddStreamStateLE2, &RetouchStreamTriggersLE2 };
 static const bool s_streamStatesRegistered = (PortGame::RegisterStreamStateSupport(&kStreamStatesLE2), true);
 
 // v0.21.36 (me2-qa 001939: after PortTalk ended a client's leftover conversation with BioConversation.EndConversation, its 4-reply wheel
@@ -1870,8 +2083,33 @@ static const bool s_streamStatesRegistered = (PortGame::RegisterStreamStateSuppo
 // #18550: the conversation panel's input off, SetVisible(false)), called after the end.
 static bool EndStaleConversationLE2(UObject* conv, std::string& how) {
     EngineBridge& eb = EngineBridge::Get();
+    // v0.21.178 (me2-qa 003447, BioP_EndGm3: our copy of the host's 2267, caught up by SkipNode, crashed in its EndConversation at
+    // MassEffect2.exe+0xa4293a, a loop over the talk's actors calling a virtual on one that was gone): the talk's actor fields
+    // (m_SpeakerList aSpeaker, m_aExtraParticipants, owner/player/speaker/previous speaker/listener) lose any actor that is no
+    // longer a live object before the end runs
+    int dropped = 0;
+    if (conv && eb.IsLiveObject(conv)) {
+        auto dead = [&](UObject* a) { return a && !eb.IsLiveObject(a); };
+        auto& extra = Field<TArray<UObject*>>(conv, Conversation_ExtraParticipants);
+        if (extra.Data && extra.Count > 0 && extra.Count < 256) {
+            int w = 0;
+            for (int r = 0; r < extra.Count; ++r) { if (dead(extra.Data[r])) { ++dropped; continue; } extra.Data[w++] = extra.Data[r]; }
+            for (int r = w; r < extra.Count; ++r) extra.Data[r] = nullptr;
+            extra.Count = w;
+        }
+        auto& speakers = Field<TArray<uint8_t>>(conv, Conversation_SpeakerList);
+        for (int k = 0; speakers.Data && k < speakers.Count && k < 64; ++k) {
+            UObject*& a = *reinterpret_cast<UObject**>(speakers.Data + static_cast<size_t>(k) * DialogSpeaker_Size + DialogSpeaker_Actor);
+            if (dead(a)) { a = nullptr; ++dropped; }
+        }
+        for (size_t off : { Conversation_Owner, Conversation_Player, Conversation_Speaker, Conversation_PrevSpeaker, Conversation_Listener }) {
+            UObject*& a = Field<UObject*>(conv, off);
+            if (dead(a)) { a = nullptr; ++dropped; }
+        }
+    }
     const bool ended = conv && eb.IsLiveObject(conv) && eb.Call(conv, "EndConversation", "BioConversation", nullptr);
     how = ended ? "BioConversation.EndConversation" : "BioConversation.EndConversation FAILED";
+    if (dropped) how += " (" + std::to_string(dropped) + " gone actor(s) taken out of the talk first)";
     UObject* pc = eb.PC();
     Parms::ObjectReturn r{};
     UObject* mgr = (pc && eb.IsLiveObject(pc) && eb.Call(pc, "GetScaleFormManager", "PlayerController", &r)) ? static_cast<UObject*>(r.ReturnValue) : nullptr;
@@ -2264,10 +2502,24 @@ void ReplayTick() {
     // v0.19.135 (001002/001004: no `run now` line ever; a keep that outlives its scene held our streaming): run them when the keep is
     // over, or 30 s after the first one was held, whichever comes first
     if (s_held.empty()) return;
+    EngineBridge& eb0 = EngineBridge::Get();
     const bool keeping = PortScenes::Get().KeepingSceneLevels();
     const bool stopped = EngineBridge::NowMs() < s_noHoldUntilMs;   // v0.21.75
-    if (keeping && !stopped && EngineBridge::NowMs() - s_firstHeldMs < 30000.0) return;
-    if (keeping && !stopped) Log("PortGame (ME2): our held stream-trigger events have waited 30 s; run now although a level is still kept");
+    // v0.21.196 (me2-qa 003677, 003672: Liara's office not shown here for 72 s of her talk): the story took our Miranda back 0.3 s after
+    // three of her trigger events were held; run 10 s later, they did nothing: BioTriggerStream.Touch/UnTouch (SFXGame.txt #21863, #21867)
+    // stream only for a pawn whose IsPlayerPawn() is true. After a hand-back our PlayerController plays the Shepard copy, which has no
+    // collision and touches nothing itself, so a trigger our squadmate entered is run by DoTouch, the part of Touch that
+    // IsPlayerPawn() guards. v0.21.198 (me2-qa 003688: .196 ran DoUntouch for the copy too and ended Liara's talk here): the native
+    // DoUntouch (MassEffect2.exe+0xaf79f0) looks at the pawn's Location: the copy still stood outside every trigger there, so it dropped
+    // BioTriggerStream_16's levels, the talk's own with them. DoTouch (+0xaec310) takes no pawn or place and replaces its tier's
+    // current trigger itself, so a trigger she left needs nothing. We watch the host's story then, whose own triggers have already run, so they wait
+    // only until the host's ops due here have started (kOpStartDelayMs 1.5 s), not until 10 s after the kept scene
+    APawn* const plays = eb0.PlayerPawn();
+    const bool handedBack = plays && s_held.front().pawn && plays != s_held.front().pawn && EngineBridge::NowMs() - s_firstHeldMs > 2500.0;
+    if (keeping && !stopped && !handedBack && EngineBridge::NowMs() - s_firstHeldMs < 30000.0) return;
+    if (keeping && !stopped)
+        Log(handedBack ? "PortGame (ME2): our squadmate was handed back: its held stream-trigger events run now although a level is still kept"
+                       : "PortGame (ME2): our held stream-trigger events have waited 30 s; run now although a level is still kept");
     EngineBridge& eb = EngineBridge::Get();
     std::vector<HeldEvent> held;
     held.swap(s_held);
@@ -2287,8 +2539,17 @@ void ReplayTick() {
         bool ok = false;
         if (h.lastTouch) { h.touch.Other = me; ok = eb.Call(h.trigger, "Touch", "Actor", &h.touch); }
         else { Parms::UnTouchEvent u{ me }; ok = eb.Call(h.trigger, "UnTouch", "Actor", &u); }
-        Log("PortGame (ME2): " + std::string(stopped ? "no longer held" : keeping ? "after 30 s" : "the scene is over") + ": our " + eb.NameWithNumber(me) +
-            (h.lastTouch ? " entering " : " leaving ") + eb.NameWithNumber(h.trigger) + " run now: " + (ok ? "OK" : "FAILED"));
+        std::string forPlayer;   // v0.21.196
+        if (plays && plays != me && eb.IsLiveObject(plays)) {
+            UObject* tier = Field<UObject*>(h.trigger, BioTriggerStream_TierInfo);
+            const uint32_t tf = tier && eb.IsLiveObject(tier) ? Field<uint32_t>(tier, BioTierInfo_Flags) : 0;
+            if ((tf & BioTierInfo_Enabled) && !(tf & BioTierInfo_IsGlobal)) {
+                forPlayer = "; we play " + eb.NameWithNumber(plays) + " now: " + (!h.lastTouch ? "its levels are left as they are" :
+                            eb.Call(h.trigger, "DoTouch", "BioTriggerStream", nullptr) ? "its levels streamed for it: OK" : "its levels streamed for it: FAILED");
+            } else forPlayer = "; we play " + eb.NameWithNumber(plays) + " now; the trigger's tier is off or global: nothing streamed";
+        }
+        Log("PortGame (ME2): " + std::string(stopped ? "no longer held" : !keeping ? "the scene is over" : handedBack ? "handed back" : "after 30 s") + ": our " +
+            eb.NameWithNumber(me) + (h.lastTouch ? " entering " : " leaving ") + eb.NameWithNumber(h.trigger) + " run now: " + (ok ? "OK" : "FAILED") + forPlayer);
     }
 }
 
@@ -2317,6 +2578,145 @@ namespace PortGame {
 // its last line was a door 6 s before). What our possessed squadmate's level and our PlayerController do around such a ride
 // is logged on every change (4 times a second while we play a squadmate): the level's streaming flags, whether our
 // PlayerController still has that pawn and its PlayerInput, and the game mode.
+// v0.21.126 (the 15 Dec people session, ME2 #3: "Player 2 saw weapon select screens and had to manually clear"): after a client's
+// confirm, its own pre-mission chain shows Powers, then Squad Weapons (BioP_PrsCvA.txt Show_Squad_Level_Weapons: SFXSeqAct_ChooseLoadout_0
+// after SFXSeqAct_ShowCharacterRecordGUI_0). A client's weapons are the co-op squad menu's (benches off for clients, as its lockers:
+// PortKismet::LockerBlockTick), so its Squad Weapons screen is closed 1 s after it opens, as its Exit does (SFXGame.txt #29251
+// CharacterMenuHandler(false): m_bFinished; Update hides the menu and fires Out, the chain goes on). The Powers screen stays
+// (talent points at the launch, the user's decision of 6 Nov).
+// v0.21.154 (me2-qa 003325, N7Spdr3: the client sat in its own Powers screen through the whole fight; the recipe's late Escape closed
+// it at 11:39:37, we closed the Squad Weapons screen after it, and the routine's "Don't let Shepard move" (BioP_N7Spdr3.txt
+// Sequence_693.BioSeqAct_BioToggleCinematicMode_1) left us in Cinematic: its "Restore player control" (_0) comes only after the
+// arrival matinee SeqAct_Interp_0, which had played and ended here 7 minutes before. STUCK cinematic, no HUD, a fixed camera to the end):
+// after our own Squad Weapons close in a mission, for 60 s: a Cinematic game mode here for 5 s, the host in play (StateNet mode None),
+// no cinematic of ours playing -> the routine's leftover cleared as a conversation's (SetCinematicMode(false), DisableMode). Up to 3 tries.
+static double s_lateChainFromMs = 0, s_lateChainCineMs = 0;
+static int s_lateChainTries = 0;
+// v0.21.155 (me2-qa 003330, N7Mmnt4: after the recipe's late Escape our routine went on past Squad Weapons, its SeqAct_Interp_0 played, and
+// its end (BioP_N7mmnt4.txt Main_Sequence.SequenceReference_0 'LevelLoadedFinished' -> SeqAct_ActivateRemoteEvent_4, re_LevelStartupFinished)
+// fired the level's start a second time here, 7 minutes after the host's (replayed here at 12:40:47): Setup, the countdown, Combat_Encounter_1's
+// SpawnEnemies all 'host 1, here 2', three 10 s stalls, hidden enemies). ActivateRemoteEvent is native in ME2 (no script Activated: the skip
+// table can't see it), so each of our re_LevelStartupFinished events that has fired already is capped at its count (MaxTriggerCount) for 60 s
+// when we close our own Squad Weapons screen in a mission: a first startup (count 0, ours before the host's) is never capped.
+struct StartupCap { UObject* evt; int32_t oldMax; };
+static std::vector<StartupCap> s_startupCaps;
+static double s_startupCapMs = 0;
+
+static void StartupCapRestore(const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    int n = 0;
+    for (const StartupCap& c : s_startupCaps)
+        if (c.evt && eb.IsLiveObject(c.evt) && eb.IsA(c.evt, "SeqEvent_RemoteEvent")) { Field<int32_t>(c.evt, SeqEvent_MaxTriggerCount) = c.oldMax; ++n; }
+    if (!s_startupCaps.empty()) Log("PortGame (ME2): our start-event cap lifted (" + std::to_string(n) + " event(s)): " + why);
+    s_startupCaps.clear();
+    s_startupCapMs = 0;
+}
+
+static void StartupCapArm(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!s_startupCaps.empty()) StartupCapRestore("capped again");
+    UClass* cls = eb.FindClass("SeqEvent_RemoteEvent");
+    UClass* act = eb.FindClass("SeqAct_ActivateRemoteEvent");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data) return;
+    // v0.21.157 (me2-qa 003335: re_PlayIntroCine, the persistent level's other start event (BioP_N7mmnt4.txt Main_Sequence
+    // .SeqAct_ActivateRemoteEvent_0), ran a second time here too: 'host 1, here 2' on Combat_Encounter_1's SpawnEnemies): every event
+    // named by an ActivateRemoteEvent at the top of the map's own Main_Sequence (the level's start, outside the routine), plus
+    // re_LevelStartupFinished
+    std::vector<uint64_t> names;
+    FNameRaw lsf{};
+    if (eb.FindName("re_LevelStartupFinished", lsf)) names.push_back((static_cast<uint64_t>(static_cast<uint32_t>(lsf.Number)) << 32) | lsf.Index);
+    const std::string top = eb.MapName() + ".TheWorld.PersistentLevel.Main_Sequence.";
+    for (int i = 0; act && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, act) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        const std::string path = eb.FullPath(o, 8);
+        if (_strnicmp(path.c_str(), top.c_str(), top.size()) != 0 || path.find('.', top.size()) != std::string::npos) continue;
+        const FNameRaw en = Field<FNameRaw>(o, SeqActRemote_EventName);
+        const uint64_t k = (static_cast<uint64_t>(static_cast<uint32_t>(en.Number)) << 32) | en.Index;
+        if (std::find(names.begin(), names.end(), k) == names.end()) names.push_back(k);
+    }
+    if (names.empty()) return;
+    std::string list;
+    for (int i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        const FNameRaw en = Field<FNameRaw>(o, SeqEvtRemote_EventName);
+        const uint64_t k = (static_cast<uint64_t>(static_cast<uint32_t>(en.Number)) << 32) | en.Index;
+        if (std::find(names.begin(), names.end(), k) == names.end()) continue;
+        const int32_t count = Field<int32_t>(o, SeqEvent_TriggerCount);
+        if (count < 1) continue;
+        int32_t& mx = Field<int32_t>(o, SeqEvent_MaxTriggerCount);
+        s_startupCaps.push_back({ o, mx });
+        mx = count;
+        if (list.size() < 600) list += (list.empty() ? "" : ", ") + eb.FullPath(o, 4) + " " + eb.FNameToString(en) + " (count " + std::to_string(count) + ")";
+    }
+    if (s_startupCaps.empty()) return;
+    s_startupCapMs = now;
+    Log("PortGame (ME2): our own pre-mission routine goes on after the level has started here: the level's start events capped at their counts for 60 s, "
+        "so the routine's end doesn't start the level again: " + list);
+}
+
+static void StartupCapTick(double now) {
+    if (s_startupCapMs <= 0) return;
+    if (!NetManager::Get().IsActive() || !EngineBridge::Get().InGame()) { s_startupCaps.clear(); s_startupCapMs = 0; return; }
+    if (now - s_startupCapMs > 60000.0) StartupCapRestore("60 s after our Squad Weapons close");
+}
+
+static void LateChainArm(double now) { s_lateChainFromMs = now; s_lateChainCineMs = 0; s_lateChainTries = 0; StartupCapArm(now); }
+
+static void LateChainTick(double now) {
+    if (s_lateChainFromMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!net.IsActive() || !net.IsClient() || !eb.InGame() || now - s_lateChainFromMs > 60000.0 || s_lateChainTries >= 3) { s_lateChainFromMs = 0; return; }
+    const int mode = eb.CurrentGameMode();
+    if (!PortGame::IsCinematicMode(mode)) { s_lateChainCineMs = 0; return; }
+    if (s_lateChainCineMs <= 0) s_lateChainCineMs = now;
+    if (now - s_lateChainCineMs < 5000.0 * (s_lateChainTries + 1)) return;
+    int32_t hm[3] = { 0, 0, 0 };
+    if (!StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, hm) || hm[0] != 0) return;   // the host isn't in play
+    std::string ours;
+    if (PortScenes::Get().OurCinematicPlaying(&ours)) return;
+    ++s_lateChainTries;
+    std::string how;
+    const bool ok = PortGame::ClearConversationLeftovers(how);
+    Log("PortGame (ME2): Cinematic game mode " + std::to_string(static_cast<int>((now - s_lateChainFromMs) / 1000.0)) + " s after we closed our own Squad "
+        "Weapons screen, the host in play, no cinematic of ours: our pre-mission routine's leftover " + (ok ? "cleared (" : "clearing FAILED (") + how +
+        "); game mode now " + PortGame::ModeName(eb.CurrentGameMode()) + " (try " + std::to_string(s_lateChainTries) + ")");
+    if (!PortGame::IsCinematicMode(eb.CurrentGameMode())) s_lateChainFromMs = 0;
+}
+
+static void ClientLoadoutCloseTick() {
+    static double s_lastMs = 0;
+    static UObject* s_op = nullptr;
+    static double s_sinceMs = 0;
+    const double now = EngineBridge::NowMs();
+    if (now - s_lastMs < 500.0) return;
+    s_lastMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!net.IsActive() || !net.IsClient() || !net.IsHandshaken() || !eb.InGame()) { s_op = nullptr; return; }
+    UClass* cls = eb.FindClass("SFXSeqAct_ChooseLoadout");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data) return;
+    UObject* active = nullptr;
+    for (int i = 0; i < objs->Count && !active; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (Field<uint32_t>(o, SeqOp_Flags) & 0x1u) active = o;   // bActive: its menu is up
+    }
+    if (!active) { s_op = nullptr; return; }
+    if (active != s_op) { s_op = active; s_sinceMs = now; return; }
+    if (now - s_sinceMs < 1000.0) return;
+    Parms::ChooseLoadoutMenu p{ 0u, 0 };
+    const bool ok = eb.Call(active, "CharacterMenuHandler", "SFXSeqAct_ChooseLoadoutBase", &p);
+    Log("PortGame (ME2): closed our own Squad Weapons screen (" + eb.FullPath(active, 6) + "): a co-op player's weapons come from the "
+        "squad menu" + (ok ? "" : " (the call FAILED)"));
+    s_sinceMs = now + 4000.0;   // one try every 5 s while it stays up
+    if (ok && (eb.InMission() || PortGame::SoloCombatMap())) LateChainArm(now);
+}
+
 static void PossessWatchTick() {
     static double s_lastMs = 0;
     static std::string s_last;
@@ -2743,6 +3143,7 @@ void BackportLE2::ProbeCamState(const std::string& arg) {
 }
 
 // v0.19.68 (ME3 v0.18.21 S2 back-port): see FireBlock.hpp.
+static double s_guiOffMs = 0;   // v0.21.203: when to look at the game mode after a skipped game-over screen (0: not)
 void ClientEndGameLE2::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     static double s_nextTryMs = 0;
@@ -2754,6 +3155,21 @@ void ClientEndGameLE2::Tick() {
         if (!g_spawnGameOver.load()) g_spawnGameOver.store(eb.FindFunction("SpawnGameOverGUI", "BioSPGame"));
     }
     g_on.store(NetManager::Get().IsClient());
+    // v0.21.203 (me2-qa 003778: a frozen picture for 2 min): SignalEndGame (SFXGame.txt #21442) turned game mode 7 (GUI) on before its
+    // timer's screen, which we skip. ClientDeathLE2 turns it off for a dead pawn; ours alive (a driver) kept it: off here
+    if (s_guiOffMs > 0 && EngineBridge::NowMs() >= s_guiOffMs) {
+        s_guiOffMs = 0;
+        APawn* me = eb.PlayerPawn();
+        UObject* pc = eb.PC();
+        if (g_on.load() && me && eb.IsLiveObject(me) && !eb.IsDownOrDead(me) && eb.CurrentGameMode() == 7 && pc && eb.IsA(pc, "BioPlayerController")) {
+            UObject* mgr = Field<UObject*>(pc, BioPC_GameModeManager2);
+            struct { uint8_t Mode; uint8_t pad0[3]; FNameRaw ModeSpecifier; uint8_t pad[0x10]; } m{};   // as ClientDeathLE2's ModeParms
+            m.Mode = 7;
+            const bool ok = mgr && eb.IsLiveObject(mgr) && eb.Call(mgr, "DisableMode", "SFXGameModeManager", &m);
+            Log(std::string("PortGame (ME2): the skipped game over had left the GUI mode on with our pawn alive: turned off ") + (ok ? "OK" : "FAILED") +
+                "; game mode now " + std::to_string(eb.CurrentGameMode()));
+        }
+    }
     MissionFailTick();
 }
 
@@ -2772,6 +3188,8 @@ bool s_mfClientShown = false;             // client: the host's word is on scree
 uint64_t s_mfClientEpoch = 0;
 uint16_t s_mfClientSerial = 0;
 double s_mfRefreshMs = 0;
+bool s_overHere = false;                  // v0.21.201: our own game over screen came up in the world of s_overEpoch, hosting or not
+uint64_t s_overEpoch = 0;
 constexpr const char* kMissionFailedText = "The host's mission failed: waiting for the host";
 void MissionFailSend(bool failed) {
     HostMissionFailedPacket p{};
@@ -2806,6 +3224,7 @@ void ClientEndGameLE2::MissionFailTick() {
         });
     }
     const double now = EngineBridge::NowMs();
+    if (!net.IsClient() && g_gameOverHere.load()) { s_overHere = true; s_overEpoch = eb.WorldEpoch(); }
     if (net.IsHost()) {
         if (g_gameOverHere.exchange(false)) {
             if (!s_mfHostFailed) {
@@ -2838,7 +3257,29 @@ void ClientEndGameLE2::MissionFailTick() {
     }
 }
 
+// v0.21.201 (ME1's 003762, me1-code): the mission has failed here and no save is loaded yet. BioPlayerController.CanSave (SFXGame.txt
+// #14252) refuses in combat and for a dead Shepard, but not for the failure itself, and GUI mode 7 allows saving (002673): a mission
+// failed by its script, with Shepard alive out of combat, could be saved for a joiner. SFXGame.SignalEndGame (#21442) sets the timer
+// SpawnGameOverGUI (m_fGameOverPauseTime, 3 s); from the screen on, s_overHere holds until our world changes.
+bool PortGame::GameOver() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_overHere && s_overEpoch == eb.WorldEpoch()) return true;
+    static double s_askedMs = 0;
+    static bool s_pending = false;
+    const double now = EngineBridge::NowMs();
+    if (now - s_askedMs < 250.0) return s_pending;
+    s_askedMs = now;
+    s_pending = false;
+    UObject* wi = eb.WorldInfo();
+    UObject* game = wi ? Field<UObject*>(wi, WorldInfo_Game) : nullptr;
+    Parms::IsTimerActive p{};
+    if (game && eb.IsLiveObject(game) && eb.IsA(game, "BioSPGame") && eb.FindName("SpawnGameOverGUI", p.inTimerFunc) &&
+        eb.Call(game, "IsTimerActive", "Actor", &p)) s_pending = p.ReturnValue != 0;
+    return s_pending;
+}
+
 void ClientEndGameLE2::OnDropped(UObject* object, UFunction* function) {
+    if (function == g_spawnGameOver.load()) s_guiOffMs = EngineBridge::NowMs() + 250.0;   // v0.21.203
     static std::unordered_map<UObject*, int> s_logged;   // once per op or game object (the game may ask again and again)
     if (s_logged.size() > 64) return;
     if (s_logged[object]++ > 0) return;
@@ -2924,7 +3365,7 @@ void FireBlockLE2::Tick() {
 }
 
 namespace PortGame {
-void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

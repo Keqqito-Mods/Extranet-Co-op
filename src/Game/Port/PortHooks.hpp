@@ -41,8 +41,12 @@ bool GuardPlayerOp(UObject* object, const void* parms);   // PortScenes (game th
 // report, counting it twice. Class pointers set by PortScenes while that holds, else null.
 // v0.19.118 (census N7): and SFXSeqAct_SaveGame (ME2) anywhere in a session: saves are the host's (its latent Update still fires the outputs).
 // census N5 (ME2): and SFXSeqAct_ExplodingPlaceable (an exploding object's blast damage) in missions, as the damage ops.
-constexpr int kSkipOpClasses = 4;
+constexpr int kSkipOpClasses = 5;   // v0.21.153: ME2's BioSeqAct_KillPawn
 extern std::atomic<const void*> g_skipOpClass[kSkipOpClasses];
+// v0.21.169 (ME2, me2-qa 003402-003408): a client's own plot transitions inside a level's SEQ_DEBUG_* sequence (a directly opened map's
+// default plot set-up, BioP_EndGm1's SEQ_DEBUG_SetDefaultVariables) are skipped: the host ran them and its plot reaches us (PortPlot)
+extern std::atomic<const void*> g_debugTransitionClass;
+bool IsDebugSequenceOp(UObject* op);                 // PortScenes: the op's sequence is named SEQ_DEBUG_*
 void OnSkippedOp(UObject* op);                       // PortScenes: the log line
 // v0.19.121 (census C for the ports): random picks follow the host in missions (PortOpResult). Before Activated, a client's copy
 // may take the host's outputs (false = its script is skipped); after Activated the host sends the outputs it fired.
@@ -124,6 +128,7 @@ inline bool Allow(UObject* object, const Sdk::FNameRaw& fname, const void* parms
         bool skip = false;
         for (int i = 0; i < kSkipOpClasses && !skip; ++i)
             skip = cls && cls == g_skipOpClass[i].load(std::memory_order_relaxed);
+        if (!skip && cls && cls == g_debugTransitionClass.load(std::memory_order_relaxed)) skip = IsDebugSequenceOp(object);   // v0.21.169
         const bool hostPick = !skip && !OpResultActivating(object);   // v0.19.121: the host's outputs set, its script skipped
         OpNet::Note(object, skip || hostPick);   // v0.19.119 (census #4, both ports): counted here, skipped or not
         if (skip) { OnSkippedOp(object); return false; }

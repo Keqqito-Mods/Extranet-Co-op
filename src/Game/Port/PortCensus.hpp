@@ -10,6 +10,7 @@
 // Game thread only.
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -64,9 +65,14 @@ private:
     static bool PlotBoolHere(uint32_t idx, int& bit);   // v0.20.79
     int m_standInsThisMap = 0, m_logs = 0;
     std::set<std::string> m_sourceLevelsLogged;
+    // v0.21.179 (me2-qa 003450, PtyMtL: the car ride's level, shown here for the host's enemies, stayed after the host unloaded it):
+    // the levels we showed for host enemies (package -> how many checks in a row the host had it out)
+    std::map<std::string, int> m_censusShown;
+    void ReleaseShownLevels();
     bool m_holdRooms = false, m_holdLogged = false;   // v0.20.70
     struct OrphanAsk { int count = 0; double lastMs = 0; };
     std::unordered_map<uint32_t, OrphanAsk> m_orphanAsks;   // v0.20.103 (client): our hidden pawns named to the host
+    std::set<uint32_t> m_storedSquadLogged;                 // v0.21.148 (client): squadmate ids whose level stays closed, logged once
     std::set<uint32_t> m_roomAskLogged;                     // v0.20.103 (host): ids a client asked about, logged once
 };
 

@@ -36,6 +36,8 @@ bool OnActivated(void* op, void* cls);
 extern std::atomic<uint32_t> g_handleInputName;
 extern std::atomic<void*> g_handlerClass;
 bool OnHandleInput(void* handler, const void* parms);
+// v0.21.236 (H1 keyboard/pad Zoom Out, diagnostic): every HandleEvent command the galaxy map's panel sends, logged
+void NoteHandleEvent(void* handler, const void* parms);
 // Reads the host's galaxy map now (no engine call while closed).
 Where Read();
 // Probe `galaxy [info|tables]`: the camera's raw fields, the selected actors and the 2DA name lookups.

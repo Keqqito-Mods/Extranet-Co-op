@@ -112,8 +112,10 @@ void PortSave::Initialize() {
         const bool cantSave = where == HostMenuWhere::CantSaveHere;
         Log(std::string("PortSave: the host is ") + (where == HostMenuWhere::MainMenu ? "at the main menu" : where == HostMenuWhere::CharacterCreation ?
             "creating a character" : cantSave ? "in a game where it can't save yet, and its last save is from elsewhere" : "in a game again") +
-            (where != HostMenuWhere::InGame && m_awaitingSave ? (cantSave ? "; we wait for its save" : "; we load when it loads a save") : ""));
-        if (where != HostMenuWhere::InGame && m_awaitingSave)
+            (where != HostMenuWhere::InGame && m_awaitingSave ? (cantSave ? (m_awaitFellBack ? "; we play from its last save, and its next save still brings us in" : "; we wait for its save") : "; we load when it loads a save") : ""));
+        // v0.21.192 (me2-qa 003641): after our fallback load of its last save we play; the host's next save still brings us in, but
+        // "you join as soon as it can" is not shown
+        if (where != HostMenuWhere::InGame && m_awaitingSave && !(cantSave && m_awaitFellBack))
             GameState::Get().SetStatus(where == HostMenuWhere::MainMenu ? "The host is at the main menu; you load when it loads a save."
                                      : cantSave ? "The host's game can't save here yet; you join as soon as it can."
                                                 : "The host is creating a character; you load when it starts the game.");
@@ -313,6 +315,11 @@ bool PortSave::AnnounceSave(const HostSaveInfo& info, uint8_t kind) {
     m_lastAnnouncedWrite = info.writeTime;
     m_lastAnnounceMs = EngineBridge::NowMs();
     if (m_reloadPending) m_announcedSinceReload = true;
+    if (p.kind == SaveChangeKind::Saved) {   // v0.21.145
+        m_savedInfo = info;
+        m_savedEpoch = EngineBridge::Get().WorldEpoch();
+        m_savedMap = EngineBridge::Get().MapName();
+    }
     RecordSpot(info, p.kind == SaveChangeKind::Saved ? "saved" : "loaded");   // v0.19.9 (D2)
     Log(std::string("PortSave: host ") + (p.kind == SaveChangeKind::Saved ? "saved " : "loaded ") + info.career + "/" +
         info.file + (info.fromEngine ? "" : info.lastKnown ? " (the save we play from; the engine's isn't on disk)" : " (newest on disk - engine save unknown)") + "; announced to clients");
@@ -397,11 +404,11 @@ void PortSave::HandleSaveChanged(const HostSaveChangedPacket& p) {
 }
 
 // v0.4.4 (stage 3 run 2: joining took a manual save on the host and a manual load here).
-void PortSave::AwaitHostSave(const std::string& why) {
+void PortSave::AwaitHostSave(const std::string& why, bool fallBack) {
     m_awaitingSave = true;
     m_awaitWhy = why;
     m_awaitSinceMs = EngineBridge::NowMs();
-    m_awaitFellBack = false;
+    m_awaitFellBack = !fallBack;
     Log("PortSave: waiting for the host's save (" + why + ")");
     GameState::Get().SetStatus("Waiting for the host to save (" + why + "). It downloads and loads by itself. "
                                "If nothing happens, the host may be in combat or a cutscene; or use Diagnostics > Get host save.");
@@ -556,11 +563,13 @@ void PortSave::HostRequestSave(const std::string& why) {
     m_saveWhy = why;
     m_saveWantedSinceMs = EngineBridge::NowMs();
     m_saveWantedWrite = m_lastWriteTime;
-    m_saveReasonLogged.clear();
+    m_saveReasonLogged = "\x01";   // v0.21.142 (me2-qa 003261): not a reason, so the first refusal is logged even without one
+    m_followWaitTold = false;
     m_menuWaitTold = nullptr;   // v0.15.0
     m_quickSaveMs = 0;
     m_joinHoldChecked = false;  // v0.19.9 (D2): the first check of a new request is logged either way
     m_joinHoldNearLogged = false;
+    m_joinTookLast = false;
 }
 
 void PortSave::HostSaveRequestTick(double now) {
@@ -607,7 +616,21 @@ void PortSave::HostSaveRequestTick(double now) {
             return;
         }
     }
-    if (now - m_saveWantedSinceMs > 600000.0) {
+    // v0.21.142 (me2-qa 003261, Arrival's BioP_ArvLvl3 by `open`, Shepard captive: the game refused every save for 10 min, the request
+    // was dropped and the client stayed on the old map with no word): a map follow keeps trying after the 10 minutes; the clients are told
+    // once. It ends with a save, a new request (the next map) or no client left. Joins keep their 10 minutes (user decision 26 Oct).
+    if (m_saveWhy.rfind("the host reached ", 0) == 0 && NetManager::Get().ConnectedClientCount() == 0) {
+        m_saveWanted = false;
+        Log("PortSave: no client left; stopped saving for clients (" + m_saveWhy + ")");
+        return;
+    }
+    if (now - m_saveWantedSinceMs > 600000.0 && m_saveWhy.rfind("the host reached ", 0) == 0) {
+        if (!m_followWaitTold) {
+            m_followWaitTold = true;
+            Log("PortSave: the game hasn't let us save for 10 min; clients keep waiting (" + m_saveWhy + ")");
+            PortHud::Get().SendChat("[co-op] The host's game can't save here yet, so your game stays where it is. It follows the host as soon as the host's game can save.");
+        }
+    } else if (now - m_saveWantedSinceMs > 600000.0) {
         m_saveWanted = false;
         if (m_joinHold) Log("PortSave: the joining player stops waiting; it loads our last save");
         m_joinHold = false;
@@ -620,11 +643,26 @@ void PortSave::HostSaveRequestTick(double now) {
     m_lastSaveAttemptMs = now;
     std::string reason;
     bool can = eb.CanSave(&reason);
+    // v0.21.317 (me1-qa 003762: a player joined on the host's failure screen; the QuickSave of the dead game replaced the career's own
+    // and brought the player into it): no save until the host has loaded one; the joiner waits (HostMenuStateTick). ME2: v0.21.201
+    if (can && PortGame::GameOver()) { can = false; reason = "the mission failed; the host loads a save first"; }
     if (can && m_probeCantSave) { can = false; reason = "the probe says no (cooptest cantsave)"; }
     if (!can) {
         if (reason != m_saveReasonLogged) {
             m_saveReasonLogged = reason;
             Log("PortSave: can't save for clients yet: " + (reason.empty() ? std::string("(no reason given)") : reason));
+        }
+        // v0.21.145 (me2-qa 003297, BioP_N7DriveBy by open: the game wrote its ChapterSave there at 03:34:29, 5 s before this world
+        // settled and the map went out, so the client, not waiting yet, took it as a plain save; then the game refused every save
+        // for the whole drive): a map follow the game refuses is answered with our save made in this same world and map, sent
+        // again now that the clients wait for it (2 s after the map went out, so it arrives after the map)
+        if (m_saveWhy.rfind("the host reached ", 0) == 0 && m_savedInfo.valid && m_savedEpoch == eb.WorldEpoch() &&
+            SameNoCase(m_savedMap, eb.MapName()) && now - m_saveWantedSinceMs > 2000.0 &&
+            AnnounceSave(m_savedInfo, SaveChangeKind::Saved)) {
+            m_saveWanted = false;
+            Log("PortSave: saved for clients (" + m_saveWhy + "): the game won't save now, so our save made here at this world's start (" +
+                m_savedInfo.career + "/" + m_savedInfo.file + ") was sent again");
+            return;
         }
         // v0.19.9 (WORKLIST_2026-10-26d D2, ME3 v0.18.17 M5.1): a joining player waits for this save rather than load a last
         // save made in another part of the map. ME3 v0.18.20 Q1: once a joiner waits, it waits for this save (until a save
@@ -632,7 +670,10 @@ void PortSave::HostSaveRequestTick(double now) {
         if (m_saveWhy.size() > 7 && m_saveWhy.compare(m_saveWhy.size() - 7, 7, " joined") == 0) {
             std::string where;
             const bool elsewhere = LastSaveElsewhere(GetHostSaveInfo(), where);
-            const bool hold = elsewhere || m_joinHold;
+            // v0.21.192 (me2-qa 003641, PtyMtL: the joiner had loaded our AutoSave by its 15 s fallback at 17:34:26; at 17:35:58 a goto
+            // took Shepard 3419 units away and the hold came on, telling a client already playing that it waited, for 8 more minutes):
+            // once the joiner took our last save, a later move does not start the hold (our next save still brings it to us)
+            const bool hold = (elsewhere && !m_joinTookLast) || m_joinHold;
             if (hold != m_joinHold || !m_joinHoldChecked)
                 Log(std::string("PortSave: ") + (hold ? "the joining player waits for our save: our last save " + where
                                                      : "our last save " + where + "; the joining player may load it"));
@@ -929,6 +970,26 @@ void PortSave::SpotWorldTick(double now) {
             m_alwaysVisible.swap(keep);
         }
     }
+#if ME_GAME == 1
+    // v0.21.294 (me1-qa 003580: the host saved beside Chakwas, then hosted; the join said "our last save John04_32.pcsav wasn't saved
+    // or loaded in this game here", and the joiner waited the whole 10 minutes): before hosting, the disk is watched as the host's
+    // HostTick does once a session runs (every 3 s here); a save written in this world, its write time held for one poll, is where
+    // it was made. The first poll of a world is the baseline (a save from before this world is no save made here).
+    if (!NetManager::Get().IsActive() && m_spotSettledMs > 0 && now - m_spotSettledMs >= 3000.0 && now - m_soloPollMs >= 3000.0) {
+        m_soloPollMs = now;
+        if (m_soloWatchEpoch != eb.WorldEpoch()) { m_soloWatchEpoch = eb.WorldEpoch(); m_soloBaselined = false; }
+        const HostSaveInfo newest = NewestSaveOnDisk();
+        if (!m_soloBaselined) { m_soloBaselined = true; m_soloWrite = newest.valid ? newest.writeTime : 0; m_soloSettling = 0; }
+        else if (newest.valid && newest.writeTime > m_soloWrite) {
+            if (newest.writeTime != m_soloSettling) m_soloSettling = newest.writeTime;
+            else {
+                m_soloWrite = newest.writeTime;
+                RecordSpot(newest, "saved");
+                Log("PortSave: we saved " + newest.career + "/" + newest.file + " on " + map + " before hosting: a joiner may load it here");
+            }
+        }
+    }
+#endif
     if (m_spotDone) return;
     if (m_spotSettledMs <= 0) { m_spotSettledMs = now; return; }
     if (now - m_spotSettledMs < 3000.0) return;
@@ -984,8 +1045,9 @@ bool PortSave::LastSaveElsewhere(const HostSaveInfo& info, std::string& why) {
 void PortSave::HostMenuStateTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     const std::string map = eb.MapName();
+    const bool failed = m_saveWanted && PortGame::GameOver();   // v0.21.317 (ME2 v0.21.201): a joiner doesn't fall back to our last save meanwhile
     const uint8_t where = SameNoCase(map, "EntryMenu") ? HostMenuWhere::MainMenu : SameNoCase(map, "BioP_Char") ? HostMenuWhere::CharacterCreation
-                        : m_joinHold ? HostMenuWhere::CantSaveHere : HostMenuWhere::InGame;
+                        : m_joinHold || failed ? HostMenuWhere::CantSaveHere : HostMenuWhere::InGame;
     if (where == m_sentWhere && (where == HostMenuWhere::InGame || now - m_whereSentMs < 5000.0)) return;
     if (NetManager::Get().ConnectedClientCount() == 0) { m_sentWhere = 0xFF; return; }
     if (where != m_sentWhere) Log(std::string("PortSave: told the clients the host is ") + (where == HostMenuWhere::MainMenu ? "at the main menu" :
@@ -1038,6 +1100,24 @@ void PortSave::HandleSaveRequest(uint8_t slot) {
         Log("PortSave: no save file found to send");
         return;
     }
+    // v0.21.287 (ME1 people session 19 Dec, #1: the host had started a new career's intro; the joiners' 15 s fallback got the newest
+    // file on disk, another career's save from 4 days before on Therum, and sat in a Mako there until the host's first autosave):
+    // in a world of the host's own, a file that is neither the engine's save nor the last one we played from, and over an hour
+    // old, isn't where the host is. Nothing is sent; the host's next save (announced to every client) brings them in.
+    // v0.21.305 (me1-qa 003620: a new career's host sent another career's AutoSave, 755 s old, when the waiting client asked for one): ME1
+    // knows where each save it made or loaded in this game was made (m_spot, the joiner's wait uses it), so any age is refused there
+#if ME_GAME == 1
+    const bool notOurs = !m_spot.valid || m_spot.path != info.fullPath || m_spot.writeTime != info.writeTime;
+#else
+    const bool notOurs = info.ageSeconds > 3600;
+#endif
+    if (!info.fromEngine && !info.lastKnown && notOurs && EngineBridge::Get().WorldSettled() &&
+        !SameNoCase(EngineBridge::Get().MapName(), "EntryMenu")) {
+        Log("PortSave: Player " + std::to_string(slot + 1) + " asked for our save, but our game has none of its own yet (a new career?); "
+            "the newest on disk, " + info.career + "/" + info.file + ", is " + std::to_string(info.ageSeconds / 60) +
+            " min old and isn't where we are: not sent; our next save brings that player in");
+        return;
+    }
     // v0.20.51: the same player asking again for the file it was sent (its game didn't load it) gets a fresh save too
     if (slot < kMaxPlayers) {
         const double now = EngineBridge::NowMs();
@@ -1048,6 +1128,7 @@ void PortSave::HandleSaveRequest(uint8_t slot) {
         if (m_sentKey[slot] == key && now - m_sentMs[slot] < 600000.0) HostRequestSave("Player " + std::to_string(slot + 1) + "'s game didn't load " + name);
         m_sentKey[slot] = key;
         m_sentMs[slot] = now;
+        if (m_saveWanted && !m_joinHold && m_saveWhy == "Player " + std::to_string(slot + 1) + " joined") m_joinTookLast = true;   // v0.21.192
     }
     if (info.sizeBytes == 0 || info.sizeBytes > kMaxSaveFileBytes) {
         Log("PortSave: refusing to send " + info.file + " (size " + std::to_string(info.sizeBytes) + ")");
@@ -1075,7 +1156,9 @@ void PortSave::RequestHostSave(bool loadAfterDownload) {
     if (!NetManager::Get().IsClient() || !NetManager::Get().IsHandshaken()) return;
     m_loadAfterDownload = loadAfterDownload;
     NetManager::Get().SendToHost(CH_LOBBY, SaveStateRequestPacket{}, true);
-    GameState::Get().SetStatus("Requested the host's save...");
+    // me1-qa 003697: Get host save pressed while we wait for the host's first save: the host refuses it, so keep saying why we wait
+    const bool waiting = m_awaitingSave && !m_awaitFellBack && m_hostWhere == HostMenuWhere::CantSaveHere;
+    GameState::Get().SetStatus(waiting ? "The host's game can't save here yet; you join as soon as it can." : "Requested the host's save...");
 }
 
 void PortSave::OnHostSaveAdvertised(const std::string& career, const std::string& file, uint32_t size, uint32_t age) {
@@ -1120,6 +1203,17 @@ void PortSave::HandleSaveResponse(const uint8_t* data, size_t size) {
         return;
     }
 
+#if ME_GAME == 1
+    // v0.21.305 (me1-qa 003620: asked twice 7 s apart, the client loaded the same save a second time as soon as the first load's world had
+    // settled, and crashed in that second world): the same file again while its load still runs is dropped
+    const std::string loadKey = career + "/" + file + "|" + std::to_string(hdr.crc32);
+    if (m_loadAfterDownload && loadKey == m_lastLoadKey && (m_menuLoad.pending || m_loadCheck.active || !EngineBridge::Get().WorldSettled())) {
+        m_loadAfterDownload = false;
+        Log("PortSave: the host's " + career + "/" + file + " came again while we are still loading it: not loaded twice");
+        return;
+    }
+    if (m_loadAfterDownload) m_lastLoadKey = loadKey;
+#endif
     const std::wstring root = SaveRoot();
     if (root.empty()) return;
     const std::wstring careerDir = root + L"\\" + Widen(LocalCareer(career));   // v0.6.0: Coop_ folder if set
@@ -1161,6 +1255,13 @@ void PortSave::HandleSaveResponse(const uint8_t* data, size_t size) {
     if (m_client.known && SameNoCase(career, m_client.career) && SameNoCase(file, m_client.file)) m_client.haveCopy = true;
     if (m_loadAfterDownload) {
         m_loadAfterDownload = false;
+        // v0.21.291 (me1-qa 003561, ME1: a 'Get host save' load during a join's wait, then the 15 s fallback fetched and loaded the same
+        // save again from the main menu): a load of the host's last save while we wait counts as the fallback; its next save still
+        // brings us in
+        if (m_awaitingSave && !m_awaitFellBack) {
+            m_awaitFellBack = true;
+            Log("PortSave: loading the host's last save while we wait for its new one (" + m_awaitWhy + "): no fallback load after it");
+        }
         LoadNow(career, file, "Host save received.");
         return;
     }

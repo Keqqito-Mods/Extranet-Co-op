@@ -10,6 +10,7 @@
 #include "GameState.hpp"
 #include "Network/NetManager.hpp"
 #include "PortGame.hpp"
+#include "PortWorld.hpp"
 #include "PortSquad.hpp"
 #include "HammerLE2.hpp"
 #include "LevelKeep.hpp"
@@ -48,6 +49,15 @@ double s_nextTryMs = 0;
 int s_tries = 0;
 bool s_revived = false;                    // v0.19.167: phase 1 done (Resurrect), phase 2 places and possesses it once it's up
 double s_possessAtMs = 0;
+// v0.21.163 (me2-qa 003384: 214 deaths 4 s apart on ShipWreck, each ~50 ms after getting up "where it fell", a deadly spot): the last
+// spot a pawn of ours stood on, alive and walking, for 2 s; a death within 2 s of our own get-up there puts the next one on it
+FVector s_safeAt{};
+bool s_haveSafe = false;
+double s_walkSinceMs = 0;
+double s_upAtMs = 0;           // our last get-up
+FVector s_upWhere{};
+bool s_upFell = false;         // that get-up was "where it fell"
+int s_quickDeaths = 0;
 std::string s_map;
 
 std::string Nm(UObject* o) {
@@ -245,6 +255,12 @@ bool GetUp(APawn* p, double now) {
     }
     // beside the host's Shepard copy (when we play a squadmate it's PortSquad's LocalShepard)
     std::string where = "where it fell";
+    if (alive && s_quickDeaths > 0 && s_haveSafe) {   // v0.21.163: it died again right after getting up where it fell
+        Parms::SetLocation loc{ { s_safeAt.X, s_safeAt.Y, s_safeAt.Z + 20.0f }, 0 };
+        if (eb.Call(p, "SetLocation", "Actor", &loc))
+            where = "on our last safe spot (" + std::to_string(static_cast<int>(s_safeAt.X)) + ", " + std::to_string(static_cast<int>(s_safeAt.Y)) +
+                    ", " + std::to_string(static_cast<int>(s_safeAt.Z)) + "; it died within 2 s of getting up where it fell)";
+    }
     APawn* host = PortSquad::Get().LocalShepard();
     if (alive && host == p) {   // v0.19.165: we are the host's Shepard copy (the Hammerhead's driver): beside the host's vehicle copy
         if (APawn* copy = HammerLE2::HostCopy()) { HammerLE2::PlaceBeside(p, copy, 450.0f); where = "beside the host's Hammerhead"; }
@@ -273,7 +289,7 @@ bool GetUp(APawn* p, double now) {
     Log("ClientDeathLE2: " + Nm(p) + (alive ? ": alive" : ": still dead") + (possessed ? ", ours" : ", NOT ours") + ", " + where +
         (modeOff ? ", the game-over GUI mode off" : "") + "; game mode now " + std::to_string(eb.CurrentGameMode()) +
         " (try " + std::to_string(s_tries) + ")");
-    (void)now;
+    if (alive && possessed) { s_upAtMs = now; s_upWhere = eb.Location(p); s_upFell = where == "where it fell"; }
     return alive && possessed;
 }
 } // namespace
@@ -290,6 +306,7 @@ void Tick() {
         static double s_emptySinceMs = 0;
         static int s_emptyLogs = 0;
         static double s_sceneMs = 0;   // v0.21.68: the last tick in a conversation or cinematic mode
+        static double s_menuMs = 0;    // v0.21.117: the last tick in a menu mode (the pre-mission Powers / Squad Weapons screens)
         // v0.21.79 (me2-qa 002381: V263.armed 3 s after the join's claim of Miranda, who held nothing when we took her): a squadmate taken less
         // than 5 s ago is armed after 1 s, and that is no fault when it works
         static APawn* s_takenPawn = nullptr;
@@ -298,6 +315,7 @@ void Tick() {
         if (mine != s_takenPawn) { s_takenPawn = mine; s_takenMs = now; }
         const int mode = eb.CurrentGameMode();
         if (PortGame::IsCinematicMode(mode) || PortGame::IsConversationMode(mode)) s_sceneMs = now;
+        if (PortGame::IsMenuMode(mode)) s_menuMs = now;
         // v0.21.71 (me2-qa 002299: V263.armed at 15:13:02, 3 s after the launch's arrival matinee let our Garrus go with the game mode
         // never Cinematic): a matinee holding our pawn (PHYS_Interpolating) is a scene too; its weapon tracks
         // (SFXInterpTrackSetWeaponInstant) and anim control can leave it empty-handed
@@ -313,10 +331,16 @@ void Tick() {
             // conversations put their participants' weapons away (BioConversation.m_bRemoveWeapons, native; SFXGame.txt #6654), and the
             // client's copy of the host's talk ends without the game's own end (it is given back and cleared), so nothing draws it
             // again. Empty-handed within 5 s of a scene's end is that case: armed at once, not a fault. Otherwise the 3 s net below.
-            if (s_sceneMs > 0 && now - s_sceneMs < 5000.0) {
+            // v0.21.117 (me2-qa 002956, Jacob's loyalty mission: V263.armed 3 s after the client closed its pre-mission Powers and
+            // Squad Weapons screens, game mode back to 0 at 21:04:46.8; Shepard's copy was empty-handed at the same moment): closing
+            // the squad weapons screen re-equips the squad and leaves our possessed squadmate holding nothing. Within 5 s of a menu
+            // mode it is armed at once too.
+            const bool afterScene = s_sceneMs > 0 && now - s_sceneMs < 5000.0;
+            const bool afterMenu = s_menuMs > 0 && now - s_menuMs < 5000.0;
+            if (afterScene || afterMenu) {
                 std::string how;
                 const bool armed = ArmNow(mine, how);
-                if (s_emptyLogs < 10) { ++s_emptyLogs; Log("ClientDeathLE2: our " + Nm(mine) + " holds no weapon as a scene ends (the conversation put it away): " + how + (armed ? "" : " (NOT armed; the 3 s net follows)")); }
+                if (s_emptyLogs < 10) { ++s_emptyLogs; Log("ClientDeathLE2: our " + Nm(mine) + " holds no weapon as " + (afterScene ? "a scene ends (the conversation put it away): " : "a menu closes (the squad weapons screen re-equips): ") + how + (armed ? "" : " (NOT armed; the 3 s net follows)")); }
             }
         }
         else if (s_emptySinceMs > 0 && now - s_emptySinceMs >= (s_emptySinceMs - s_takenMs < 5000.0 ? 1000.0 : 3000.0)) {
@@ -352,7 +376,20 @@ void Tick() {
             if (mine != s_fallPawn || z > s_topZ) { s_fallPawn = mine; s_topZ = z; }
             TransformSample hs;
             APawn* host = PortSquad::Get().LocalShepard();
-            if (s_topZ - z > 1000.0f && eb.Velocity(mine).Z < -800.0f && now >= s_nextPutMs && host && host != mine && eb.IsLiveObject(host) &&
+            // v0.21.166 (me2-qa 003398): with the host on another map its samples are that map's: our last safe spot instead
+            const bool otherMap = !PortWorld::Get().HostMap().empty() && !PortWorld::Get().SameMapAsHost();
+            if (otherMap && s_topZ - z > 1000.0f && eb.Velocity(mine).Z < -800.0f && now >= s_nextPutMs) {
+                s_nextPutMs = now + 10000.0;
+                bool ok = false;
+                if (s_haveSafe) {
+                    Parms::SetLocation loc{ { s_safeAt.X, s_safeAt.Y, s_safeAt.Z + 20.0f }, 0 };
+                    ok = eb.Call(mine, "SetLocation", "Actor", &loc) && loc.ReturnValue;
+                    if (ok) Field<FVector>(mine, Actor_Velocity) = FVector(0, 0, 0);
+                }
+                s_fallPawn = nullptr;
+                if (s_putLogs < 20) { ++s_putLogs; Log("ClientDeathLE2: our " + Nm(mine) + " fell " + std::to_string(static_cast<int>(s_topZ - z)) +
+                    " units with the host on another map: " + (s_haveSafe ? (ok ? "put on our last safe spot" : "our last safe spot REFUSED") : std::string("no safe spot known"))); }
+            } else if (!otherMap && s_topZ - z > 1000.0f && eb.Velocity(mine).Z < -800.0f && now >= s_nextPutMs && host && host != mine && eb.IsLiveObject(host) &&
                 PortSquad::Get().RemoteSample(0, now, hs) && hs.vel[2] > -500.0f) {   // not while the host falls too
                 LevelKeepLE2::StopHolding("our squadmate falls out of the level");
                 const float fell = s_topZ - z;
@@ -434,6 +471,13 @@ void Tick() {
         // phase 2 (Possess, mode 7 off) never ran: the death view stayed): only before our own revive; after it, phase 2 decides
         if (s_dead && me == s_dead && !s_revived) { Log("ClientDeathLE2: " + Nm(me) + " is up again"); Reset(); }
         s_last = me;
+        // v0.21.163: a safe spot is one we stood on, walking, for 2 s, away from our last get-up spot
+        if (!s_dead) {
+            if (Field<uint8_t>(me, Actor_Physics) != Physics_Walking) s_walkSinceMs = 0;
+            else if (s_walkSinceMs == 0) s_walkSinceMs = now;
+            else if (now - s_walkSinceMs >= 2000.0) { s_safeAt = eb.Location(me); s_haveSafe = true; }
+            if (s_quickDeaths > 0 && s_upAtMs > 0 && now - s_upAtMs > 10000.0) s_quickDeaths = 0;
+        }
         if (!s_dead) return;
     }
     // dead here: our pawn, or (unpossessed by its death) the last one we had
@@ -443,6 +487,12 @@ void Tick() {
         s_dead = p;
         s_deadSinceMs = now;
         s_tries = 0;
+        s_walkSinceMs = 0;
+        if (s_upFell && s_upAtMs > 0 && now - s_upAtMs < 2000.0) {   // v0.21.163
+            if (s_quickDeaths++ < 3)
+                Log("ClientDeathLE2: died again " + std::to_string(static_cast<int>(now - s_upAtMs)) + " ms after getting up where it fell; " +
+                    (s_haveSafe ? "the next get-up is on our last safe spot" : "no safe spot known yet"));
+        } else s_quickDeaths = 0;
         Log("ClientDeathLE2: our " + Nm(p) + " died on our screen (game mode " + std::to_string(eb.CurrentGameMode()) + "); up again beside the host in " +
             std::to_string(static_cast<int>(kGetUpMs / 1000)) + " s (the host's copy never died)");
         GameState::Get().SetStatus("You went down on your screen. You get up beside the host in a few seconds.");

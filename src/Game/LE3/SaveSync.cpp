@@ -346,7 +346,9 @@ bool SaveSync::SaveFromDescriptor(const std::string& career, uint8_t type, int32
 
 // v0.21.64 (me3-qa, the probe "manualsave <n>"): a new save made by hand in the current career, as the Save menu makes one
 // (SFXSFHandler_Save: bCanWriteSaveToStorage, then BioPlayerController.SaveGame(index); SFXGame.txt #15744). Never over a file.
-void SaveSync::ProbeManualSave(int32_t index) {
+// v0.21.147 (003786, the probe "forcesave <n>"): force = without asking CanSave, to see whether a save made during BioP_End002's
+// opening (game mode 10) loads on a client. A probe only: the mod itself never saves past CanSave.
+void SaveSync::ProbeManualSave(int32_t index, bool force) {
     EngineBridge& eb = EngineBridge::Get();
     auto refuse = [](const std::string& why) { Log("SaveSync: manualsave refused: " + why); };
     if (index < 1 || index > 9999) return refuse("give a save number, 1 to 9999");
@@ -364,12 +366,13 @@ void SaveSync::ProbeManualSave(int32_t index) {
     if (attr != INVALID_FILE_ATTRIBUTES) return refuse(career + "/" + file + " exists already");
     if (err != ERROR_FILE_NOT_FOUND) return refuse(career + "/" + file + " can't be checked (error " + std::to_string(err) + ")");
     std::string why;
-    if (!eb.CanSave(&why)) return refuse("the game's CanSave says no" + (why.empty() ? std::string() : " (" + why + ")"));
+    const bool can = eb.CanSave(&why);
+    if (!can && !force) return refuse("the game's CanSave says no" + (why.empty() ? std::string() : " (" + why + ")"));
     Field<uint32_t>(engine, Sdk::SFXEngine_FlagsDEC) |= Sdk::SFXEngine_bCanWriteSaveToStorage;
     Sdk::Parms::SaveGameByIndex p{};
     p.SaveIndex = index;
     const bool ok = eb.Call(eb.PC(), "SaveGame", "BioPlayerController", &p);
-    Log("SaveSync: manualsave " + career + "/" + file + ": " + (ok ? "called (CanSave yes)" : "FAILED, BioPlayerController.SaveGame can't be called"));
+    Log("SaveSync: manualsave " + career + "/" + file + ": " + (ok ? (can ? "called (CanSave yes)" : "called, FORCED (CanSave no: " + why + ")") : "FAILED, BioPlayerController.SaveGame can't be called"));
 }
 
 // v0.21.63 (R2431-1, 002431: the host loaded an older save, died and pressed Resume; it came back in that save, the clients were

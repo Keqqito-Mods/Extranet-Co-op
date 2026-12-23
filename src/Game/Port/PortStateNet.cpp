@@ -158,6 +158,9 @@ void ReportEntry(const Entry& e) {
             p = body;
         }
     if (!p || !eb.IsLiveObject(p)) return;
+    // v0.21.118 (me2-qa 002969, Arrival by `open`): a client playing its own Shepard as the fallback (the host has no squad here)
+    // walks it freely: it isn't the host's copy, so player1 isn't compared then
+    if (e.slot == 0 && net.IsClient() && p == eb.PlayerPawn()) return;
     ReportPawnState(e.name, p, true);
 }
 

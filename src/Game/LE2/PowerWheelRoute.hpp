@@ -29,6 +29,7 @@ namespace ME3Coop {
 namespace PowerWheelRoute {
 
 void Tick();                                          // game thread (PortGame::ProbeTick)
+void GuardWheelController(const char* when);         // v0.21.167: game thread; also right after the game's PlayerTick
 void Probe(const std::string& args);                  // probe `powerwheel [dump|setup|bind|order <power>|keys on|off]`
 // The detour (LE2 EngineBridgeGame.cpp): IsWatched before the call (cheap compares), OnAfter after it.
 bool IsWatched(const Sdk::FNameRaw& fname);

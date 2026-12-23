@@ -19,6 +19,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "EngineBridge.hpp"
@@ -52,6 +53,10 @@ public:
     // "" for a world use. Static: also used on the host for its own events.
     static std::string ScreenUseOf(UObject* evt);
     void SetScanWithoutSession(bool on) { m_scanAlways = on; }   // storywatch probe: scan with no session
+    // v0.21.95 (me3-qa 003191, Tuchanka's CineCrash): client: the host events found here that still wait to run (a retry, or
+    // the refusals before ForceOutputs); their chains will run here. CutsceneWatch waits for them before starting a host op
+    // they lead to. Refreshed every tick; game thread.
+    const std::vector<UObject*>& WaitingHostEvents() const { return m_waitingEvts; }
 
     // v0.18.2 (P6, user decisions 2026-10-19 17:45/17:51; HubUses.cpp): a co-op player's uses in hubs, sorted by effect.
     // Group 1 (nothing lasting: ambient lines, repeatable chats, models, codex, datapads) runs in the client's own game,
@@ -75,6 +80,11 @@ public:
     // v0.18.92 (docs/LE3/WORKLIST_2026-11-07_census.md C2, protocol 455): in a mission the host's checks and random picks
     // (CheckIfInVolume, IsVolumeEmpty, ConeCheck, SwitchWeighted, RandomSwitch) decide for every screen.
     static int ResultKind(UObject* op);           // 0 not one of them, 1 a script op, 2 SeqAct_RandomSwitch (native pick)
+    // v0.21.104 (me3-qa 003278): a BioSeqAct_PMCheckState one of our mirrored events fires directly (its result follows the
+    // host's too, as a native pick: ResultOpKind gives 2 for it)
+    static constexpr int kFedCheckHops = 4;
+    bool EventFedCheck(UObject* op);
+    int ResultOpKind(UObject* op);
     bool OnResultOpActivating(UObject* op);       // client, before SequenceOp.Activated: false = skip it (host outputs set)
     void OnResultOpActivated(UObject* op);        // host, after SequenceOp.Activated: send the outputs it fired
     // v0.18.92 (C4, user decision 7 Nov ~18:35, option a): a client's teleport of "the player" doesn't move the squadmate it
@@ -130,14 +140,38 @@ private:
     struct HostOpResult { uint32_t mask = 0; double ms = 0; };
     std::unordered_map<uint32_t, std::vector<HostOpResult>> m_opResults;   // normalized path hash -> host results, oldest first
     std::unordered_map<uint32_t, std::vector<double>> m_ownRuns;            // v0.18.93: our runs that had no host result yet
+    std::unordered_set<UObject*> m_fedChecks;   // v0.21.104: EventFedCheck's set, rebuilt per world, event count or 5 s
+    uint64_t m_fedChecksEpoch = 0;
+    size_t m_fedChecksFor = 0;
+    double m_fedChecksMs = 0;
     struct SwitchRestore { UObject* op = nullptr; uint64_t epoch = 0; std::vector<int> links; };
     std::vector<SwitchRestore> m_switchRestore;   // RandomSwitch outputs we disabled for one run (restored next tick)
     void RestoreSwitchOutputs();
+    // v0.21.99 (me3-qa 003229, Tuchanka: the host's Objectives.RemoteEvent_21 and Combat.RemoteEvent_0 were applied here, then the
+    // wormsign chain we started fired them again, so their chains ran twice here; QA 000949 saw the same in Liara_Introduction):
+    // client: a remote event we already fired for the host, fired again here past the host's count, has its output links off for
+    // that run (restored next tick) and its count put back to the host's, so the host's own next fire of it still runs here
+    struct HeldEvent { UObject* evt = nullptr; uint64_t epoch = 0; std::vector<int> links; };
+    std::vector<HeldEvent> m_heldEvents;
+    int m_heldLogs = 0;
+    void RestoreHeldEvents();
     void OnOpResult(const KismetOpResultPacket& p);
     int m_resultLogs = 0, m_resultMissLogs = 0, m_resultSendLogs = 0, m_teleportLogs = 0;
     uint32_t m_resultsSent = 0, m_resultsTaken = 0, m_resultsMissed = 0;
     void ScanSlice();                   // incremental GObjects scan for SequenceEvents
     void ResetWorld();
+    // v0.21.97 (me3-qa 003205/003196: host touches logged "-> fired" here, but the event's Activated and its next ops never
+    // ran here; 87 of 102 SFXSeqEvt_Touch firings since 003126). After a host event fired here, its next ops' ActivateCounts
+    // are checked for 1.5 s; a player-only touch we block keeps the host's WhoTriggers until then. If neither the event nor a
+    // next op ran, its outputs are started directly (ForceOutputs) and the line says what the event looked like.
+    struct FiredCheck { uint32_t hash = 0; std::string path; UObject* evt = nullptr; uint64_t epoch = 0; double untilMs = 0;
+                        uint32_t mask = 0; int32_t hostCount = 0; int32_t evtCount = 0; bool reblock = false;
+                        double waitMs = 1500.0;   // v0.21.102: 400 ms for a player-only touch we block
+                        std::vector<std::pair<UObject*, int32_t>> next; };
+    std::vector<FiredCheck> m_firedChecks;
+    int m_firedCheckLogs = 0;
+    void NoteHostFired(Entry& e, uint32_t outputMask, int32_t hostCount, double now);
+    void FiredCheckTick(double now);
     void SnapshotDownstream(Entry& e) const;
     uint32_t FiredOutputs(const Entry& e) const;   // compares downstream counts with the snapshot
     uint32_t ImpulseMask(const Entry& e) const;
@@ -183,7 +217,7 @@ private:
     std::unordered_map<std::string, double> m_lastPressFrom;   // host: "slot|path" -> time (one fire per press)
     bool m_shipBlockLogged = false;
     void ClientApplyPending(double now);
-    void ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount);   // v0.15.0: last resort for a refused host event
+    void ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount, const char* why = nullptr);   // v0.15.0: last resort for a refused host event
     // v0.4.8 (stage 3 run 8): a client using something started the scene only in its own game.
     void ClientReportUses(double now);                                  // client: our Used events -> host
     void HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p);  // host: fire it here
@@ -275,6 +309,7 @@ private:
 
     struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; };
     std::vector<Pending> m_pending;     // client: events not found / world not ready yet
+    std::vector<UObject*> m_waitingEvts;   // v0.21.95: found here, still waiting to run (not touches); see WaitingHostEvents
 
     bool m_watch = false;
     bool m_scanAlways = false;          // v0.13.0 storywatch

@@ -47,9 +47,20 @@ bool IsHubBody(APawn* pawn);
 // v0.20.45 (ME1 F3): in ME1's hubs a client's Shepard is its own hidden walker, so the host had no body on a client's screen. A
 // copy of our Shepard (spawned from its archetype with our actor type, as probe "shepcopy") stands for the host there, moved to
 // the host's transform; its own light environment lights nothing (E62-1/E62-2), so its parts take lightFrom's. want = false
-// hides it; a new world drops it. ME2: nothing (its hub squadmates are possessed).
+// hides it; a new world drops it. ME2: not in hubs (its hub squadmates are possessed), but see FallbackHostBody.
 void HostBodyTick(bool want, const FVector& pos, const FRotator& rot, const FVector& vel, APawn* lightFrom);
 APawn* HostBody();
+// v0.21.122 (ME2, DECISIONS 15 Dec ~08:00, the Arrival fallback): a game that registers true gets the host body outside ME1's hub
+// mode too: on a client playing its own Shepard as the fallback (the host has no squad there, LocalShepard() is our player pawn), so
+// the host's Shepard has a body on that screen. PortSquad::HostBodyTick decides when. ME1 doesn't register (false).
+void RegisterFallbackHostBody(bool on);
+bool FallbackHostBody();
+// v0.21.141 (ME2, me2-qa 003260, Arrival's BioP_ArvLvl2: the host has no squad there, so InMission is false and enemy authority was
+// off: each screen ran its own guards, 'census 4 vs 6' and 'DIVERGE ... hidden host=0 client=1'): a map where the host fights
+// with no squad. PortCombat and PortCensus run there as in a mission. A game registers its test; ME1 doesn't (false).
+using SoloCombatMapFn = bool (*)();
+void RegisterSoloCombatMap(SoloCombatMapFn fn);
+bool SoloCombatMap();
 // v0.19.67 (ME2; ME3 v0.18.57 X1, user decision 4 Nov: "if it is a mission start/briefing it should pull the player in regardless
 // of location"; carried to ME2 by the 5 Nov back-port decision): a hub conversation whose op lies in such a level (its package name)
 // is sent to every player, however far (PortScenes::HubNearSlots). ME1: none yet (false).
@@ -187,6 +198,9 @@ void RegisterCoverSupport(const CoverSupport* support);
 // shows no banner, as before (ME2's Hammerhead).
 struct SpecialSupport {
     std::string (*line)() = nullptr;   // game thread (snapshot)
+    // v0.21.243 (ME1, me1-qa 002988/003033: Shepard's co-op HUD bars empty while the host drives the Mako): the pawn whose health
+    // the host sends for Shepard when its player pawn is this vehicle (ME1: the Mako's driver). nullptr = the pawn as it is (ME2).
+    APawn* (*vitalsPawn)(APawn* hostPawn) = nullptr;   // game thread
 };
 const SpecialSupport* GetSpecialSupport();
 void RegisterSpecialSupport(const SpecialSupport* support);
@@ -210,6 +224,9 @@ struct StreamStateSupport {
     size_t triggerStates = 0;                              // BioTriggerStream: TArray<FBioStreamingState>
     size_t triggerEntrySize = 0, triggerEntryName = 0;     // FBioStreamingState: FName StateName
     bool (*add)(UObject* worldInfo, const Sdk::FNameRaw& name) = nullptr;
+    // v0.21.193 (ME2, me2-qa 003660): what the host's BioSeqAct_SetStreamingState does after its name change (RetouchTriggers), so
+    // a stream trigger we already stand in picks again by the new names; "" = done, else why not. Optional (null: no retouch).
+    std::string (*retouch)() = nullptr;
 };
 const StreamStateSupport* GetStreamStateSupport();
 void RegisterStreamStateSupport(const StreamStateSupport* support);
@@ -388,6 +405,10 @@ bool OnFootInSpecial(uint8_t slot);
 using EndStaleConversationFn = bool (*)(UObject* conv, std::string& how);
 void RegisterEndStaleConversation(EndStaleConversationFn fn);
 bool EndStaleConversation(UObject* conv, std::string& how);
+#if ME_GAME == 1
+void EndOrphanModeSoon();   // v0.21.314: after such an end, a Conversation mode left on goes after 0.2 s instead of 3 s
+#endif
+bool GameOver();   // v0.21.317 (ME1), v0.21.201 (ME2): the mission has failed and no save is loaded yet
 // ME2 v0.21.82 (me2-qa 002432, R2432-1: the host loaded an older save, died and pressed Resume; its game loaded the older save again, the
 // clients were sent the newest file on disk): the save the game itself goes back to when it reloads the world we play: its career folder
 // and file name ("Save_0003.pcsav"). Asked once the new world has settled. False, or none registered = the newest career save on
@@ -435,6 +456,14 @@ std::string ClearPause();
 struct DoorInfo { AActor* door = nullptr; uint8_t state = 0; };   // state: 0 closed, 1 open, other = game's value + 2
 std::vector<DoorInfo> Doors();
 bool SetDoorState(AActor* door, uint8_t state);
+// ME2 v0.21.126 (the 15 Dec people session, ME2 #4: a client's press of Purgatory's SFXDoor_6 ran the door's story Kismet, its
+// SFXSeqEvt_SFXDoorInteraction's UsedWhenUnlocked -> conversation 702, on that screen only: the host's SetDoorState opened its
+// door with no interaction, so only 'Opened' fired there and the host had no talk). A game that registers one opens a closed door
+// for a client's press through the door's own use, with the host's Shepard as the user; true if the door is open (or opening)
+// after it. With none registered (ME1), or when the door stays closed, SetDoorState as before.
+using DoorPressFn = bool (*)(AActor* door, AActor* user);
+void RegisterDoorPress(DoorPressFn fn);
+DoorPressFn DoorPress();
 
 // ---- Plot --------------------------------------------------------------------------------------------------------
 UObject* PlotTable();               // BioGlobalVariableTable (nullptr if none)

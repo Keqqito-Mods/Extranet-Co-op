@@ -55,6 +55,9 @@ private:
     PortFx() = default;
     void SendOwnShots(double now);
     void HostEnemyFire(double now);
+    // v0.21.287: the 60 s enemy-fire counts line; v0.21.298: idle = a client's tick, which also logs the counts once 10 s pass
+    // with no packet (003603: the fight's packets stopped within the minute, so the client never logged its counts)
+    void EnemyFireCountTick(bool host, bool idle = false);
     void Replay(APawn* pawn, int shots, const FVector& hit, bool vehicle = false);   // vehicle: v0.19.182, no replayable check
     void StopIdle(double now);
 

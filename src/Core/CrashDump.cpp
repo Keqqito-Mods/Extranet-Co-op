@@ -174,7 +174,17 @@ LONG WINAPI Filter(EXCEPTION_POINTERS* ep) {
             fclose(t);
         }
     }
-    return g_previous ? g_previous(ep) : EXCEPTION_CONTINUE_SEARCH;
+    // v0.21.263 (the coordinator, 17 Dec: every ME1 relay quit since 21:37 left a WER crash in "wrap_oal.dll_unloaded+0x50ae0", the
+    // filter KeepInFront chained to): at exit the OpenAL wrapper had unloaded, so the chain itself faulted and hid the real exception
+    // (ours: ntdll+0x1a12d). A previous filter whose module is gone is never called.
+    if (g_previous) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(g_previous), &m) || !m)
+            return EXCEPTION_CONTINUE_SEARCH;
+        return g_previous(ep);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ---- v0.18.6 (T1.3): heap-free stall stacks ---------------------------------------------------------------------

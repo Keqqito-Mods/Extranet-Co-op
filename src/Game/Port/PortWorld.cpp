@@ -44,6 +44,9 @@ void RegisterStreamStateSupport(const StreamStateSupport* support) { StreamState
 static const GalaxySupport*& GalaxySlot() { static const GalaxySupport* s = nullptr; return s; }   // v0.19.147
 const GalaxySupport* GetGalaxySupport() { return GalaxySlot(); }
 void RegisterGalaxySupport(const GalaxySupport* support) { GalaxySlot() = support; }
+static DoorPressFn s_doorPress = nullptr;   // v0.21.126 (ME2 registers; constant-initialised)
+void RegisterDoorPress(DoorPressFn fn) { s_doorPress = fn; }
+DoorPressFn DoorPress() { return s_doorPress; }
 }
 
 PortWorld& PortWorld::Get() {
@@ -102,6 +105,9 @@ void PortWorld::Initialize() {
     net.RegisterHandler(PacketType::WorldStreamStates, [this](uint8_t, const uint8_t* d, size_t) {   // v0.19.118 (census N1)
         if (!NetManager::Get().IsClient()) return;
         WorldStreamStatesPacket p; memcpy(&p, d, sizeof(p));
+        m_hostStates = p;   // v0.21.204
+        m_hostStatesMs = EngineBridge::NowMs();
+        m_hostStatesEpoch = EngineBridge::Get().WorldEpoch();
         ApplyStreamStates(p);
     });
     net.RegisterHandler(PacketType::DoorStateSync, [this](uint8_t, const uint8_t* d, size_t n) {
@@ -118,11 +124,14 @@ void PortWorld::Initialize() {
 // v0.19.147 (the user 11 Nov ~16:25): what the clients' galaxy-map box says
 std::string PortWorld::HostGalaxyLine() const {
     if (!m_hostGalaxy) return {};
-    const std::string& place = !m_hostGalaxySystem.empty() ? m_hostGalaxySystem : m_hostGalaxyCluster;
-    switch (m_hostGalaxyState) {
-        case kGalaxyOrbiting: if (!m_hostGalaxyPlanet.empty()) return "Orbiting " + m_hostGalaxyPlanet; break;
-        case kGalaxyScanning: if (!m_hostGalaxyPlanet.empty() || !m_hostGalaxySystem.empty())
-                                  return "Scanning " + (!m_hostGalaxyPlanet.empty() ? m_hostGalaxyPlanet : m_hostGalaxySystem);
+    return GalaxyLine(m_hostGalaxyState, m_hostGalaxyCluster, m_hostGalaxySystem, m_hostGalaxyPlanet);
+}
+
+std::string PortWorld::GalaxyLine(uint8_t state, const std::string& cluster, const std::string& system, const std::string& planet) {
+    const std::string& place = !system.empty() ? system : cluster;
+    switch (state) {
+        case kGalaxyOrbiting: if (!planet.empty()) return "Orbiting " + planet; break;
+        case kGalaxyScanning: if (!planet.empty() || !system.empty()) return "Scanning " + (!planet.empty() ? planet : system);
                               break;
         case kGalaxyFlying: break;
         default: return {};
@@ -162,6 +171,11 @@ void PortWorld::OnPlayerJoined(uint8_t) {
 
 bool PortWorld::SameMapAsHost() const {
     return !m_hostMap.empty() && SameNoCase(m_hostMap, EngineBridge::Get().MapName());
+}
+
+bool PortWorld::HostAnnouncedThisWorld() const {
+    EngineBridge& eb = EngineBridge::Get();
+    return eb.WorldSettled() && m_announcedEpoch == eb.WorldEpoch() && SameNoCase(m_announcedMap, eb.MapName());
 }
 
 bool PortWorld::LocalCinematic() const { return PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()); }
@@ -339,6 +353,17 @@ void PortWorld::SendStreamStates(bool force) {
     NetManager::Get().Broadcast(CH_WORLD, p, true);
 }
 
+// v0.21.204 (client): the host's own level state, whether or not our world takes it over (ApplyStreamStates wants a squadmate here).
+// Only its word on our map, received in this world within 10 s (it sends all every 3 s).
+bool PortWorld::HostStreamStateOn(const char* name) const {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_hostStatesMs <= 0 || EngineBridge::NowMs() - m_hostStatesMs > 10000.0 || m_hostStatesEpoch != eb.WorldEpoch() ||
+        !SameNoCase(SafeString(m_hostStates.mapName), eb.MapName())) return false;
+    for (int k = 0; k < std::min<int>(m_hostStates.count, kMaxWorldStreamStates); ++k)
+        if (((m_hostStates.enabledBits >> k) & 1u) && SameNoCase(SafeString(m_hostStates.names[k]), name)) return true;
+    return false;
+}
+
 // v0.19.118 (census N1): ME3's WorldSync::ApplyStreamStates. Only the name list changes here: no streaming, no retouch;
 // our triggers choose by it the next time they are touched (as the host's did).
 void PortWorld::ApplyStreamStates(const WorldStreamStatesPacket& p) {
@@ -405,9 +430,16 @@ void PortWorld::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         if (!ok) m_streamStateMissing.insert(name);
         changes += " " + name + (ok ? "(added, on" : "(adding it FAILED") + (from.empty() ? std::string(")") : "; the name from " + from + ")");
     }
+    // v0.21.193 (ME2, me2-qa 003660): the host's op retouched its triggers after the change; a trigger we already stand in picks
+    // again now, by the host's names (only games that give a retouch)
+    std::string retouched;
+    if (!changes.empty() && ss->retouch) {
+        const std::string why = ss->retouch();
+        retouched = why.empty() ? "; our stream triggers retouched, as the host's op did" : "; the retouch failed: " + why;
+    }
     if (!changes.empty() && m_streamStateLogs < 40) {
         ++m_streamStateLogs;
-        Log("PortWorld: our streaming states set as the host's (our stream triggers now pick its states):" + changes);
+        Log("PortWorld: our streaming states set as the host's (our stream triggers now pick its states):" + changes + retouched);
     }
 }
 
@@ -576,8 +608,14 @@ void PortWorld::HostDoorRequest(uint8_t slot, const std::string& doorPath, int w
             Log("PortWorld: " + who + " pressed " + eb.NameWithNumber(d.door) + "; refused, its squadmate is too far from it here");
             return;
         }
-        const bool ok = PortGame::SetDoorState(d.door, static_cast<uint8_t>(wanted));
-        Log("PortWorld: " + who + " pressed " + eb.NameWithNumber(d.door) + ": " + (wanted ? "opened" : "closed") + " here too" + (ok ? "" : " (REFUSED by the door)"));
+        // v0.21.126 (ME2 #4 of the 15 Dec session): an open goes through the door's own use where the game has one (its interaction
+        // event fires here as for a press of ours, so a story door's talk runs on the host); SetDoorState if it stayed closed
+        bool used = false, ok = false;
+        if (wanted == 1 && d.state == 0)
+            if (PortGame::DoorPressFn press = PortGame::DoorPress()) used = ok = press(d.door, eb.PlayerPawn());
+        if (!ok) ok = PortGame::SetDoorState(d.door, static_cast<uint8_t>(wanted));
+        Log("PortWorld: " + who + " pressed " + eb.NameWithNumber(d.door) + ": " + (wanted ? "opened" : "closed") + " here too" +
+            (used ? " (the door's own use, by our Shepard)" : "") + (ok ? "" : " (REFUSED by the door)"));
         m_lastDoorMs = 0;                     // send the new state at once
         return;
     }
@@ -749,7 +787,7 @@ void PortWorld::PlayBlackScreenTick(double now) {
         // v0.21.54 (automation round 9 Dec): the v0.21.32 fix checked in every run: 3 s after the lift our black screen is down, unless
         // a scene (the host's or ours) or a new world came meanwhile
         if (m_playBlackLiftMs > 0 && now - m_playBlackLiftMs >= 3000.0) {
-            if (!m_hostCinematic && !LocalCinematic() && eb.WorldSettled() && eb.InMission()) {
+            if (!m_hostCinematic && !LocalCinematic() && eb.WorldSettled() && (eb.InMission() || PortGame::SoloCombatMap())) {
                 float a = 0.0f;
                 int m = -1;
                 const bool up = BlackScreenUp(&a, &m);
@@ -761,7 +799,16 @@ void PortWorld::PlayBlackScreenTick(double now) {
         if (!BlackScreenUp()) m_playBlackSinceMs = -1;
         return;
     }
-    if (m_hostCinematic || LocalCinematic() || !eb.WorldSettled() || !eb.InMission() || !SameMapAsHost()) { if (m_playBlackSinceMs > 0) m_playBlackSinceMs = -1; return; }
+    // v0.21.149 (me2-qa 003313/003309, N7DriveBy): a mission world whose squad the level stored for a drive counts too (PortGame::
+    // SoloCombatMap; ME2 only): the client's own late pre-mission chain closed Squad Weapons, whose next op turns the black screen on
+    // for the launch (BioP_N7DriveBy.txt Show_Squad_Level_Weapons: ChooseLoadout_0 -> BlackScreen_1, TurnBlackOn), and the launch was long over
+#if ME_GAME == 1
+    // v0.21.304 (me1-qa 003615/003619: the landing-bay briefing played ~45 s behind a black screen): in a hub too while a conversation runs here
+    const bool playHere = eb.InMission() || PortGame::SoloCombatMap() || PortGame::IsConversationMode(eb.CurrentGameMode());
+#else
+    const bool playHere = eb.InMission() || PortGame::SoloCombatMap();
+#endif
+    if (m_hostCinematic || LocalCinematic() || !eb.WorldSettled() || !playHere || !SameMapAsHost()) { if (m_playBlackSinceMs > 0) m_playBlackSinceMs = -1; return; }
     float alpha = 0.0f;
     int mode = -1;
     if (!BlackScreenUp(&alpha, &mode)) { if (m_playBlackSinceMs > 0) m_playBlackSinceMs = -1; return; }

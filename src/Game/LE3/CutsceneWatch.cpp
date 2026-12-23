@@ -274,6 +274,9 @@ void CutsceneWatch::Tick() {
         }
         m_lagReleasing = false;
     }
+    MissionFailTick();                               // v0.21.82: before the early returns (a new world ends the host's failure)
+    MovieModeTick(EngineBridge::NowMs());            // v0.21.83
+    if (!m_putBackMutes.empty()) PutBackMuteTick(EngineBridge::NowMs());   // v0.21.91: every tick, before the early returns
     if (eb.WorldEpoch() != m_epoch) {
         m_epoch = eb.WorldEpoch();
         m_ops.clear();
@@ -295,6 +298,7 @@ void CutsceneWatch::Tick() {
         m_rideChecks.clear();                      // v0.18.15 (L10)
         m_revertLogs = 0;
         m_ourStartMs.clear();
+        m_hostTalkStartMs.clear();   // v0.21.103
         m_putBacks.clear();   // v0.18.101
         m_replayChecks.clear();
         m_guardLogs = 0;
@@ -424,14 +428,69 @@ void CutsceneWatch::RevertOwnToggle(Op& o, double now) {
     if (h == m_hostOpInput.end() || now - h->second.ms > 120000.0 || h->second.input > 1) return;   // Toggle (2) can't be put back
     auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
     if (!ins.Data || h->second.input >= ins.Count) return;
+    // v0.21.100 (me3-qa 003229/003237, Tuchanka's Objectives: the host's SetObjective_0/EndObjective_0 starts came, then the host's
+    // RemoteEvent_21 ran their chain here; each put-back of those ops inside REF_Objective_Manager ran more of the manager again,
+    // PMExecuteTransition_0 3 here vs 1 on the host): the host's start of this op came just now and our run doesn't pass the host's
+    // count, so ours is the host's own run reaching us through its chain: it is in the host's state already, nothing to put back
+    const int32_t ourCount = Field<int32_t>(o.op, SeqOp_ActivateCount);
+    if (now - h->second.ms < 5000.0 && h->second.hostCount > 0 && ourCount <= h->second.hostCount) {
+        if (m_sameRunLogs < 30) {
+            ++m_sameRunLogs;
+            Log("CutsceneWatch: our own Kismet ran " + eb.FullPath(o.op, 12) + " as the host's own run of it (here " + std::to_string(ourCount) +
+                ", host " + std::to_string(h->second.hostCount) + ", the host's start came " + std::to_string(static_cast<int>(now - h->second.ms)) +
+                " ms ago); not put back");
+        }
+        return;
+    }
     Parms::ForceActivateInput f{ h->second.input };
     OpNet::ModRun(o.op);                      // v0.18.98: our put-back is not a second run of the game's (op net)
     ++m_putBacks[o.op];                       // v0.18.101: nor for the host's late starts here
+    // v0.21.91 (me3-qa 003167/003173, Tuchanka's CineCrash: the chain's tail ran 6 times here, one more per op of the chain): a
+    // put-back is a ForceActivateInput, so the op fired its outputs again and ran everything after it once more; each later op
+    // of the chain was put back too. Its enabled output links are off for the put-back's run (as KismetSync's RandomSwitch
+    // pick) and back on once its ActivateCount shows that run (PutBackMuteTick), their impulses cleared.
+    PutBackMute mute;
+    mute.op = o.op;
+    mute.count = Field<int32_t>(o.op, SeqOp_ActivateCount);
+    mute.epoch = eb.WorldEpoch();
+    mute.untilMs = now + 2000.0;
+    {
+        auto& outs = Field<TArray<uint8_t>>(o.op, SeqOp_OutputLinks);
+        for (int i = 0; outs.Data && i < std::min(outs.Count, 32); ++i) {
+            uint32_t& fl = Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags);
+            if (!(fl & SeqOutputLink_bDisabled)) { fl |= SeqOutputLink_bDisabled; mute.links.push_back(i); }
+        }
+    }
     const bool ok = eb.Call(o.op, "ForceActivateInput", "SequenceOp", &f);
+    if (!mute.links.empty()) {
+        if (!ok) mute.untilMs = now;          // it won't run: links back on at the next tick
+        m_putBackMutes.push_back(mute);
+    }
     m_ourStartMs[o.op] = now;
     if (m_revertLogs++ < 30)
         Log("CutsceneWatch: our own Kismet ran " + eb.FullPath(o.op, 12) + "; put back to the host's last state (input " +
             std::to_string(h->second.input) + "): " + (ok ? "OK" : "FAILED"));
+}
+
+void CutsceneWatch::PutBackMuteTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<PutBackMute> keep;
+    for (const PutBackMute& m : m_putBackMutes) {
+        if (m.epoch != eb.WorldEpoch() || !eb.IsLiveObject(m.op) || eb.IsPendingKill(m.op)) continue;   // went with its world
+        const bool ran = Field<int32_t>(m.op, SeqOp_ActivateCount) > m.count;
+        if (!ran && now < m.untilMs) { keep.push_back(m); continue; }
+        auto& outs = Field<TArray<uint8_t>>(m.op, SeqOp_OutputLinks);
+        for (int i : m.links) {
+            if (!outs.Data || i >= outs.Count) continue;
+            Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) &= ~(SeqOutputLink_bDisabled | SeqOutputLink_bHasImpulse);
+        }
+        if (m_muteLogs < 30) {
+            ++m_muteLogs;
+            Log("CutsceneWatch: the put-back of " + eb.NameWithNumber(m.op) + (ran ? " ran without its outputs" : " didn't run in 2 s") + "; its " +
+                std::to_string(m.links.size()) + " output links are on again");
+        }
+    }
+    m_putBackMutes.swap(keep);
 }
 
 // v0.18.4 (S3.3): 3 s after a cinematic played again here: if neither the host's start (it replays it too) nor our own
@@ -532,6 +591,26 @@ bool CutsceneWatch::LagHold(const uint8_t* data, size_t size) {
     return true;
 }
 
+// v0.21.2 (moved here in v0.21.77): a host op in an airlock or decontamination arms the far-player pull. v0.21.77 (me3-qa 002839,
+// E.3: Citadel II's BioD_Cat003_215Airlock door sends SFXSeqEvt_SFXDoorInteraction events and no op start): a host door-use or
+// Used event there arms it too; other events (touches, level loads) in such a level don't
+void CutsceneWatch::ArmPull(const std::string& path, double now, bool fromEvent) {
+    std::string low = path;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low.find("airlock") == std::string::npos && low.find("decon") == std::string::npos) return;
+    if (fromEvent && low.find("doorinteraction") == std::string::npos && low.find("seqevent_used") == std::string::npos) return;
+    if (GalaxyHelm::Get().WePilot()) return;        // v0.21.16: not a pilot
+    if (m_pullArmMs <= 0) Log("CutsceneWatch: the host uses an airlock or decontamination (" + path + (fromEvent ? ", a door or use event" : "") +
+                              "); a far-away player is pulled through after it");
+    m_pullArmMs = now;
+    m_pullPath = path;
+}
+
+void CutsceneWatch::NoteHostEvent(const char* path) {
+    if (!path || !NetManager::Get().IsClient()) return;
+    ArmPull(std::string(path), EngineBridge::NowMs(), true);
+}
+
 void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
     PendingStart ps;
     ps.path = SafeString(p.path);
@@ -541,17 +620,9 @@ void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
     ps.hostCount = p.hostActivateCount;             // v0.18.101
     ps.arrivedMs = EngineBridge::NowMs();
     if (ps.kind == static_cast<uint8_t>(KismetOpKind::Op) && ps.input != kOpInputUnknown)   // v0.18.6 (T8.3)
-        m_hostOpInput[ps.hash] = HostOpState{ ps.input, ps.arrivedMs };
+        m_hostOpInput[ps.hash] = HostOpState{ ps.input, ps.arrivedMs, ps.hostCount };
     m_hostStartMs[ps.hash] = ps.arrivedMs;          // v0.18.4 (S3.3)
-    {                                               // v0.21.2: the host went through an airlock or decontamination
-        std::string low = ps.path;
-        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if ((low.find("airlock") != std::string::npos || low.find("decon") != std::string::npos) && !GalaxyHelm::Get().WePilot()) {   // v0.21.16: not a pilot
-            if (m_pullArmMs <= 0) Log("CutsceneWatch: the host uses an airlock or decontamination (" + ps.path + "); a far-away player is pulled through after it");
-            m_pullArmMs = ps.arrivedMs;
-            m_pullPath = ps.path;
-        }
-    }
+    ArmPull(ps.path, ps.arrivedMs, false);           // v0.21.2: the host went through an airlock or decontamination
     m_starts.push_back(ps);
     if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
 }
@@ -584,6 +655,106 @@ bool CutsceneWatch::EndOurOtherTalkFor(const PendingStart& ps) {
         (host.active ? "conversation " + std::to_string(host.conversationResRef) : std::string("none")) + "): " +
         (!ended ? "RemoveConversation FAILED" : clear ? "ours ended here; the host's starts" : "ours ended, but a conversation still runs here"));
     return clear;
+}
+
+// v0.21.90 (me3-qa 003167, v0.21.89, Tuchanka's CineCrash): the host's matinee ended and its chain ran Toggle_0 -> ToggleHidden_2
+// -> ToggleHidden_0 -> Toggle_2 -> Toggle_4 -> Toggle_3 -> ... -> PMExecuteTransition_1, ToggleSave_4, SetStreamingState_0/1/4,
+// SaveGame_2, FinishSequence_0. Six of them came as host starts in one batch and each was started here in the same pass, so the
+// chain's tail ran six times here (the plot transition too). A due start that an op we started in the last second leads to
+// waits for that chain instead (the ActivateCount check drops it once the chain has run it); a chain that doesn't reach it in
+// kChainWaitMs (a latent op between) starts it as before.
+// v0.21.95 (me3-qa 003191, v0.21.94): the scene's first batch (Toggle_0, ToggleHidden_1, SetStreamingState_2, Gate_0) still ran
+// twice here: we started the host's Toggle_0 1581 ms after its start came, and 57 ms later KismetSync's last resort for the
+// host's SeqEvent_Used_0 (refused 3 times here: our Shepard was far from the point of interest) started SetTargetable_0, whose
+// chain ran Toggle_0 again. A host event KismetSync still waits to run counts as a start here too: its chain will run the op.
+UObject* CutsceneWatch::StartedOpLeadingTo(UObject* op, double now, bool* fromEvent) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (fromEvent) *fromEvent = false;
+    for (const auto& st : m_ourStartMs) {
+        UObject* root = st.first;
+        if (!root || root == op || now - st.second > 1000.0 || !eb.IsLiveObject(root) || eb.IsPendingKill(root)) continue;
+        if (ChainReaches(root, op)) return root;
+    }
+    for (UObject* evt : KismetSync::Get().WaitingHostEvents()) {
+        if (!evt || evt == op || !eb.IsLiveObject(evt) || eb.IsPendingKill(evt)) continue;
+        if (ChainReaches(evt, op)) { if (fromEvent) *fromEvent = true; return evt; }
+    }
+    return nullptr;
+}
+
+UObject* CutsceneWatch::StartedHereFrom(UObject* root, double now, double withinMs) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!root) return nullptr;
+    for (const auto& st : m_ourStartMs) {
+        UObject* op = st.first;
+        if (!op || op == root || now - st.second > withinMs || !eb.IsLiveObject(op) || eb.IsPendingKill(op)) continue;
+        if (ChainReaches(root, op)) return op;
+    }
+    return nullptr;
+}
+
+// v0.21.103 (me3-qa 003258, 003263 with the client's window focused: Tuchanka's wormsign radio stopped after its first node here
+// in every run): on the host WormsignBanter's chain runs PMExecuteTransition_2 -> InterruptAmbientConversation_3 ->
+// StartConversation_8 in one frame, so the interrupt meets no conversation. Here StartConversation_8 came as the host's start
+// (started 400 ms after it arrived; its trigger is a player-only touch) and our own chain reached InterruptAmbientConversation_3
+// ~0.4 s later (the touch's 400 ms fired check), which ended the radio we had just started: its next node never ran here
+// (BioSeqEvt_ConvNode_57 -> Interp_57). EngineBridge skips our own interrupt whose chain starts a conversation op the host's
+// start already began here.
+UObject* CutsceneWatch::HostTalkStartedFrom(UObject* root, double now, double withinMs) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!root) return nullptr;
+    for (const auto& st : m_hostTalkStartMs) {
+        UObject* op = st.first;
+        if (!op || op == root || now - st.second > withinMs || !eb.IsLiveObject(op) || eb.IsPendingKill(op)) continue;
+        if (ChainReaches(root, op)) return op;
+    }
+    return nullptr;
+}
+
+UObject* CutsceneWatch::PlayingMatineeLeadingTo(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (const Op& o : m_ops) {
+        if (!o.interp || o.op == op || !Alive(o) || eb.IsPendingKill(o.op)) continue;
+        const uint32_t fl = Field<uint32_t>(o.op, Interp_Flags);
+        if (!(fl & Interp_bIsPlaying) || (fl & (Interp_bLooping | Interp_bPaused))) continue;
+        if (ChainReaches(o.op, op)) return o.op;
+    }
+    return nullptr;
+}
+
+bool CutsceneWatch::ChainReaches(UObject* root, UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    {
+        std::vector<UObject*> frontier{ root }, seen{ root };
+        for (int depth = 0; depth < 24 && !frontier.empty() && seen.size() < 160; ++depth) {
+            std::vector<UObject*> next;
+            for (UObject* from : frontier) {
+                auto& outs = Field<TArray<uint8_t>>(from, SeqOp_OutputLinks);
+                for (int l = 0; outs.Data && l < std::min(outs.Count, 16); ++l) {
+                    auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(l) * SeqOutputLink_Stride, SeqOutputLink_Links);
+                    for (int k = 0; targets.Data && k < std::min(targets.Count, 16); ++k) {
+                        UObject* to = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+                        if (!to) continue;
+                        if (to == op) return true;
+                        if (std::find(seen.begin(), seen.end(), to) != seen.end() || !eb.IsLiveObject(to)) continue;
+                        seen.push_back(to);
+                        next.push_back(to);
+                        // v0.21.93 (me3-qa 003180): a sub-sequence's FinishSequence fires its Sequence's outputs in the parent
+                        // (ANIMCUTSCENE_Kro002_Convoy_pt1's Toggle_0 -> ... -> FinishSequence -> CineCrash's ToggleHidden_2)
+                        if (eb.IsA(to, "SeqAct_FinishSequence")) {
+                            UObject* seq = Field<UObject*>(to, Object_Outer);
+                            if (seq && eb.IsLiveObject(seq) && eb.IsA(seq, "Sequence") && std::find(seen.begin(), seen.end(), seq) == seen.end()) {
+                                seen.push_back(seq);
+                                next.push_back(seq);
+                            }
+                        }
+                    }
+                }
+            }
+            frontier.swap(next);
+        }
+    }
+    return false;
 }
 
 void CutsceneWatch::ClientApplyOpStarts(double now) {
@@ -645,6 +816,11 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
         // Our own Kismet (or the mirrored event) ran it: nothing to do. v0.18.8b (22c M4): but a flashlight our own run put
         // in the other state goes to the host's
         if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore || ps.ranAsOften) {
+            if (ps.talkWaited && m_chainWaitLogs < 40) {   // v0.21.105
+                ++m_chainWaitLogs;
+                Log(std::string("CutsceneWatch: our own conversation ran the host's line ") + ps.path + " here (" +
+                    std::to_string(static_cast<int>(now - ps.arrivedMs)) + " ms after the host's start came)");
+            }
             if (ps.input <= 1 && eb.IsA(ps.op, "SFXSeqAct_AttachWeaponFlashlight")) {
                 Parms::ForceActivateInput f{ ps.input };
                 const bool ok = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
@@ -681,6 +857,56 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
         // since; a fresh one plays even before the host's dialogue state arrives (barks never send one).
         else if (ps.kind == 2 && now - ps.arrivedMs > 3000.0 && !ws.RemoteDialogue().active) skip = "the host's conversation is already over";
         if (!skip.empty()) { Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here, " + skip); continue; }
+        // v0.21.105 (me3-qa 003285, also 003239/003249/003269: kro002_arrive_at_shroud_m_D Interp_34 ran twice here): a line
+        // of a conversation that runs here is started by that conversation's own node (BioSeqEvt_ConvNode -> Interp). Ours ran
+        // ~1.6 s behind the host's, so the 1.5 s wait started the host's line early and our node played it again; such a
+        // start now waits for our conversation's node (kTalkLineWaitMs at most from its arrival), then starts as before.
+        if (ps.kind != 2 && isInterp && input == 0 && now - ps.arrivedMs < kTalkLineWaitMs) {
+            const std::string line = TalkRoot(ps.path);
+            if (!line.empty() && TalkRunsLine(ps.op, line)) {
+                if (!ps.talkWaited && m_chainWaitLogs < 40) {
+                    ++m_chainWaitLogs;
+                    Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here yet, its conversation runs here " +
+                        "and its own node starts it; waiting for it (" + std::to_string(static_cast<int>(kTalkLineWaitMs / 1000)) + " s at most)");
+                }
+                ps.talkWaited = true;
+                keep.push_back(ps);
+                continue;
+            }
+        }
+        // v0.21.98 (003207): a matinee still playing here leads to it: its Completed chain will run it here
+        if (ps.kind != 2 && ps.chainWaitUntilMs <= 0 && now - ps.arrivedMs < kMatineeWaitMs) {
+            if (UObject* mat = PlayingMatineeLeadingTo(ps.op)) {
+                if (!ps.matineeWaited && m_chainWaitLogs < 40) {
+                    ++m_chainWaitLogs;
+                    Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here yet, " + eb.NameWithNumber(mat) +
+                        " is still playing here and leads to it; waiting for it (" + std::to_string(static_cast<int>(kMatineeWaitMs / 1000)) + " s at most)");
+                }
+                ps.matineeWaited = true;
+                keep.push_back(ps);
+                continue;
+            }
+            if (ps.matineeWaited) ps.chainWaitUntilMs = now + kChainWaitMs;   // it stopped: its chain gets the usual wait
+        }
+        // v0.21.90 (003167): an op we just started leads to this one: its chain runs it (see StartedOpLeadingTo)
+        if (ps.chainWaitUntilMs <= 0) {
+            bool fromEvent = false;
+            if (UObject* from = StartedOpLeadingTo(ps.op, now, &fromEvent)) {
+                ps.chainWaitUntilMs = now + kChainWaitMs;
+                if (m_chainWaitLogs < 40) {
+                    ++m_chainWaitLogs;
+                    Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here yet, " + eb.NameWithNumber(from) +
+                        (fromEvent ? " (a host event still waiting to run here)" : " (started here just now)") + " leads to it; its chain gets " +
+                        std::to_string(static_cast<int>(kChainWaitMs / 1000)) + " s");
+                }
+                keep.push_back(ps);
+                continue;
+            }
+        } else if (now < ps.chainWaitUntilMs) { keep.push_back(ps); continue; }
+        else if (m_chainWaitLogs < 40) {
+            ++m_chainWaitLogs;
+            Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": the chain that leads to it didn't run it here; started now");
+        }
         // v0.18.15 (L6.1, the Liara intro black on both clients for a minute): before a host scene starts here, every level the
         // host shows is shown here too (its cameras and actors are in them); the levels here are logged
         if (ps.kind != 3) {
@@ -705,6 +931,10 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
         const bool called = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
         m_ourStartMs[ps.op] = now;                  // v0.18.4 (S3.3)
         if (called && ps.kind == static_cast<uint8_t>(KismetOpKind::Conversation)) ws.NoteHostConversationStarted();   // v0.21.2 (S7)
+        if (called && ps.kind == static_cast<uint8_t>(KismetOpKind::Conversation)) {   // v0.21.103
+            m_hostTalkStartMs[ps.op] = now;
+            if (m_hostTalkStartMs.size() > 32) m_hostTalkStartMs.clear();
+        }
         if (called && bit != m_binds.end() && isInterp) {   // v0.18.22 (S6)
             std::string shown;
             if (ShowHostShownGroups(ps.op, bit->second, shown)) bound += "; shown as on the host:" + shown;
@@ -1304,7 +1534,9 @@ void CutsceneWatch::GameOverWatch(double now) {
     const int mode = eb.CurrentGameMode();
     // v0.18.21 (S2): on a client the game-over screen can follow mode 9 later (SFXGame.SignalEndGame's timer,
     // BioWorldInfo.m_fGameOverPauseTime): look again every poll for 15 s
-    const bool clientRecheck = NetManager::Get().IsClient() && mode == 9 && m_lastMode == 9 && m_mode9SinceMs > 0 &&
+    // v0.21.82 (me3-qa 003009, Menae's bridge turret: a scripted BioSeqAct_EndGame on the host was checked once at 0 -> 9, before
+    // its screen opened, and logged as 'a screen, not a game over'): the host looks again for 15 s too
+    const bool clientRecheck = mode == 9 && m_lastMode == 9 && m_mode9SinceMs > 0 &&
                                now - m_mode9SinceMs < 15000.0 && !m_clientGameOverDone;
     if (mode == m_lastMode && !clientRecheck) return;
     const int was = clientRecheck ? m_mode9Was : m_lastMode;
@@ -1369,9 +1601,146 @@ void CutsceneWatch::GameOverWatch(double now) {
             (ops.empty() ? std::string(" none seen") : ops));
         return;
     }
+    if (clientRecheck && !gameOver) return;     // v0.21.82: the host's recheck logs only the game over itself
+    if (gameOver) {
+        m_clientGameOverDone = true;            // (both sides) no more rechecks for this mode 9
+        if (!m_mfHostFailed) {                  // v0.21.82: tell the clients (MissionFailTick resends and ends it)
+            m_mfHostFailed = true;
+            m_mfHostEpoch = eb.WorldEpoch();
+            ++m_mfSerial;
+            m_mfResendMs = 0;
+        }
+    }
     Log(std::string("CutsceneWatch: ") + (gameOver ? "GAME OVER" : "game mode 9 (a screen, not a game over: " + (screens.empty() ? std::string("none open") : screens) + ")") +
+        (gameOver && clientRecheck ? " (its screen opened " + std::to_string(static_cast<int>((now - m_mode9SinceMs) / 1000.0)) + " s after mode 9)" : std::string()) +
+        (gameOver ? "; told " + std::to_string(NetManager::Get().ConnectedClientCount()) + " client(s) the host's mission failed" : std::string()) +
         " on the host (game mode " + std::to_string(was) + " -> 9) on " + eb.MapName() + (downed ? " while Shepard is down (co-op revive running)" : "") +
         "; its last " + std::to_string(n) + " Kismet ops (newest first):" + (ops.empty() ? std::string(" none seen") : ops));
+}
+
+// v0.21.82 (me3-qa 003009: the host sat on CRITICAL MISSION FAILURE after Menae's scripted EndGame while the client, whose own
+// EndGame is skipped, played on for 3 min with nothing shown): ME2's HostMissionFailed (PortGameLE2 MissionFailTick) for ME3.
+// Host: failed = 1 when GameOverWatch sees the game-over screen open, again every 5 s; failed = 0 when our world changes
+// (Resume or Load). Client: a waiting status until the host's word ends or our world changes (we followed the host's load).
+void CutsceneWatch::MissionFailSend(bool failed) {
+    HostMissionFailedPacket p{};
+    p.failed = failed ? 1 : 0;
+    p.serial = m_mfSerial;
+    NetManager::Get().Broadcast(CH_WORLD, p, true);
+}
+
+// v0.21.83 (15 Dec people session, report SESSION_REPORT_2026-12-15 ME3 #1): on Sur'Kesh both clients stayed in game mode 10
+// (GameMode_Movie, no movement bindings) from the landing to the host's next load, 8 minutes; the host left it. Mode 10 comes on in
+// BioSeqAct_MovieBink.Activated and goes off only in that op's Deactivated: BioA_Kro001_000LevelTrans holds the arrival movies
+// (BioSeqAct_MovieBink_0/_1), and on the clients that level left with the host's streaming (20:10:07) while its op was theirs, so
+// Deactivated never ran (the give-up list at 20:11:06 held no movie op). A client checks each second: mode 10 active, no live
+// BioSeqAct_MovieBink running, no loading movie playing (SFXLoadMovieManager.IsLoadingMoviePlaying): after 5 s of that it calls
+// DisableMode(10), as the op's Deactivated would. Three tries per world.
+void CutsceneWatch::MovieModeTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != m_mmEpoch) { m_mmEpoch = eb.WorldEpoch(); m_mmOrphanSinceMs = 0; m_mmFixes = 0; }
+    if (now < m_mmNextMs) return;
+    m_mmNextMs = now + 1000.0;
+    if (!NetManager::Get().IsClient() || !eb.WorldSettled() || m_mmFixes >= 3 || eb.CurrentGameMode() != kGameModeMovie) {
+        m_mmOrphanSinceMs = 0;
+        return;
+    }
+    UObject* pc = eb.PC();
+    UObject* mgr = pc ? Field<UObject*>(pc, BioPC_GameModeManager2) : nullptr;
+    if (!mgr || !eb.IsLiveObject(mgr)) { m_mmOrphanSinceMs = 0; return; }
+    auto& modes = Field<TArray<UObject*>>(mgr, GameModeManager_GameModes);
+    UObject* movie = (modes.Data && modes.Count > kGameModeMovie) ? modes.Data[kGameModeMovie] : nullptr;
+    if (!movie || !eb.IsLiveObject(movie) || !eb.IsA(movie, "SFXGameModeMovie")) { m_mmOrphanSinceMs = 0; return; }
+    if (!(Field<uint32_t>(movie, GameModeBase_Flags) & GameModeBase_bIsActive)) { m_mmOrphanSinceMs = 0; return; }
+    // v0.21.109 (me3-qa 003316, Tuchanka's 910Maw CineAnim ANIMCUTSCENE_Kro002_Fight_pt2.SeqAct_Interp_8): that matinee holds mode
+    // 10 for ~26 s on the host and here, with no Bink op; 5 s in we called DisableMode(10) and the cutscene's view went back
+    // to the player's. A matinee of ours that plays (not a looping ambient one) owns the mode: no fix while one does.
+    for (const auto& o : m_ops) {
+        if (!o.interp || !Alive(o)) continue;
+        const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+        if ((f & Interp_bIsPlaying) && !(f & Interp_bLooping)) { m_mmOrphanSinceMs = 0; return; }
+    }
+    UObject* lmm = nullptr;
+    if (UObject* engine = eb.SfxEngine()) lmm = Field<UObject*>(engine, SFXEngine_LoadMovieManager);
+    if (lmm && eb.IsLiveObject(lmm) && eb.IsA(lmm, "SFXLoadMovieManager")) {
+        Parms::BoolReturn playing{ 0 };
+        if (eb.Call(lmm, "IsLoadingMoviePlaying", "SFXLoadMovieManager", &playing) && playing.ReturnValue) { m_mmOrphanSinceMs = 0; return; }
+    }
+    UClass* binkCls = eb.FindClass("BioSeqAct_MovieBink");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!binkCls || !objs || !objs->Data) { m_mmOrphanSinceMs = 0; return; }
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, binkCls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (Field<uint32_t>(o, SeqOp_Flags) & SeqOp_bActive) { m_mmOrphanSinceMs = 0; return; }   // a movie op still runs: its own
+    }
+    if (m_mmOrphanSinceMs == 0) { m_mmOrphanSinceMs = now; return; }
+    if (now - m_mmOrphanSinceMs < 5000.0) return;
+    const bool loading = (Field<uint32_t>(movie, GameModeMovie_Flags) & GameModeMovie_bLoadingMovie) != 0;
+    Parms::GameModeDisable p{};
+    p.mode = static_cast<uint8_t>(kGameModeMovie);
+    const bool called = eb.Call(mgr, "DisableMode", "SFXGameModeManager", &p);
+    ++m_mmFixes;
+    const double secs = (now - m_mmOrphanSinceMs) / 1000.0;
+    m_mmOrphanSinceMs = 0;
+    const int after = eb.CurrentGameMode();
+    Log("CutsceneWatch: our game was in movie mode (10) for " + std::to_string(static_cast<int>(secs)) +
+        " s with no movie playing (no BioSeqAct_MovieBink running, no loading movie" + std::string(loading ? "; its loading-movie flag still set" : "") +
+        "); " + (called ? "DisableMode(10) called" : "DisableMode(10) FAILED") + ", game mode now " + std::to_string(after) +
+        " (try " + std::to_string(m_mmFixes) + " of 3 in this world)");
+    if (after != kGameModeMovie) GameState::Get().SetStatus("Your game was stuck in movie mode; fixed. You can move again.");
+}
+
+void CutsceneWatch::MissionFailTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!m_mfRegistered) {
+        m_mfRegistered = true;
+        net.RegisterHandler(PacketType::HostMissionFailed, [this](uint8_t, const uint8_t* d, size_t) {
+            if (!NetManager::Get().IsClient()) return;
+            HostMissionFailedPacket p; memcpy(&p, d, sizeof(p));
+            if (!p.failed) {
+                if (!m_mfClientShown) return;
+                m_mfClientShown = false;
+                if (!SquadManager::Get().HostShepardDead()) GameState::Get().SetStatus("The host left the mission-failed screen.");   // ends our wait
+                Log("CutsceneWatch: the host left its mission-failed screen (game over " + std::to_string(p.serial) + ")");
+                return;
+            }
+            if (m_mfClientShown && p.serial == m_mfClientSerial) return;   // the host's resend
+            m_mfClientShown = true;
+            m_mfClientSerial = p.serial;
+            m_mfClientEpoch = EngineBridge::Get().WorldEpoch();
+            // the host's Shepard's death has its own line already (SquadManager, v0.21.61)
+            const bool died = SquadManager::Get().HostShepardDead();
+            if (!died) GameState::Get().SetStatus("The host's mission failed. Waiting for the host to load a save...");
+            Log("CutsceneWatch: the host's game shows its mission-failed screen (game over " + std::to_string(p.serial) + ")" +
+                (died ? " (its Shepard died; that notice is up)" : ": notice shown") + "; our game goes on until we follow the host's Resume or Load");
+        });
+    }
+    if (net.IsHost()) {
+        if (!m_mfHostFailed) return;
+        if (eb.WorldEpoch() != m_mfHostEpoch || net.ConnectedClientCount() == 0) {
+            m_mfHostFailed = false;
+            MissionFailSend(false);
+            Log(std::string("CutsceneWatch: ") + (eb.WorldEpoch() != m_mfHostEpoch ? "our world changed after the mission-failed screen: told the clients it's over"
+                                                                                    : "no clients left; the mission-failed word ends"));
+            return;
+        }
+        const double now = EngineBridge::NowMs();
+        if (now >= m_mfResendMs) {   // the first send, then every 5 s (a client that missed it)
+            m_mfResendMs = now + 5000.0;
+            MissionFailSend(true);
+        }
+        return;
+    }
+    m_mfHostFailed = false;
+    if (!m_mfClientShown) return;
+    if (!net.IsClient()) { m_mfClientShown = false; return; }
+    if (eb.WorldEpoch() != m_mfClientEpoch) {
+        m_mfClientShown = false;
+        GameState::Get().SetStatus("The host loaded a save.");   // ends our wait
+        Log("CutsceneWatch: the host's mission-failed notice ends: our world changed (we followed the host's load)");
+    }
 }
 
 int CutsceneWatch::PlayingCount(std::string* first) const {
@@ -1637,6 +2006,11 @@ bool CutsceneWatch::HubTalkMatinee(UObject* op) {
     std::string why;
     if (m_hostHub.active && m_hostHub.talkRoot == root) { yes = true; why = "a later line of the scene's own conversation"; }
     else if (m_pendingWatchers && now - m_pendingWatchersMs < 10000.0) { yes = true; why = "a co-op player's use we accepted"; }
+    // v0.21.78 (me3-qa 002844: after the elevator ride to the Embassies the news screen, 1304 units from where Shepard comes out,
+    // put "The host is talking to cit_news_announcer." on the client): an ambient line names the player as its listener by
+    // default, so that alone counts only right after a use of ours (WORKLIST_2026-10-31 H6: clients never watch the news)
+    else if (t.ours && !t.spoke && t.heardAmbient && !useNear)
+        why = "our Shepard is only the ambient line's default listener (" + std::to_string(static_cast<int>(t.ownerUnits)) + " units from its owner) and made no use just before";
     else if (t.ours) { yes = true; why = "our Shepard speaks or listens in it"; }
     // v0.18.32 (WORKLIST_2026-10-28b, 000438: both Traynor talks passed on the speaker/listener test): the use window only
     // for a line no running conversation holds (a crew bark right after a use of ours has its own conversation, without us)
@@ -1653,6 +2027,30 @@ bool CutsceneWatch::HubTalkMatinee(UObject* op) {
             t.text + " -> " + (yes ? "a hub scene (" : "not a hub scene (") + why + ")");
     }
     return yes;
+}
+
+bool CutsceneWatch::TalkRunsLine(UObject* op, const std::string& root) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op) return false;
+    UObject* wi = eb.WorldInfo();
+    UObject* mgr = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_ConversationManager) : nullptr;
+    if (!mgr) return false;
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    auto& active = Field<TArray<UObject*>>(mgr, ConvManager_ActiveConversations);
+    for (int i = 0; active.Data && i < active.Count && i < 16; ++i) {
+        UObject* ctrl = active.Data[i];
+        if (!ctrl || !eb.IsLiveObject(ctrl)) continue;
+        if (Field<uint32_t>(ctrl, ConvController_Flags358) & ConvController_bConversationEnded) continue;
+        if (seq && Field<UObject*>(ctrl, ConvController_EvtSysSeq) == seq) return true;
+        UObject* conv = Field<UObject*>(ctrl, ConvController_ConvData);
+        if (!conv || !eb.IsLiveObject(conv)) continue;
+        const std::string cp = eb.FullPath(conv, 12);
+        const std::string top = cp.substr(0, cp.find('.'));
+        if (top.size() == root.size() &&
+            std::equal(top.begin(), top.end(), root.begin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }))
+            return true;
+    }
+    return false;
 }
 
 // The conversations the game runs now (ambient ones too) and which of them this line belongs to: its sequence is the
@@ -1696,7 +2094,11 @@ CutsceneWatch::TalkInfo CutsceneWatch::AmbientTalkInputs(UObject* op, const std:
             t.matched = true;
             // v0.18.34 (WORKLIST_2026-10-31 H6: the Citadel news announcer, 5908 units away, made a host hub scene): an ambient
             // line's listener is the player by default, so being its listener counts only near the line's owner
-            if (me && (speaker == me || prev == me || (listener == me && units >= 0.0f && units <= kAmbientListenerUnits))) t.ours = true;
+            const bool spoke = me && (speaker == me || prev == me);
+            const bool heard = me && listener == me && units >= 0.0f && units <= kAmbientListenerUnits;
+            if (spoke || heard) t.ours = true;
+            if (spoke) t.spoke = true;
+            else if (heard && (f & ConvController_bCurrentlyAmbient)) t.heardAmbient = true;
             t.ownerUnits = units;
             if (ownerOk) {
                 const std::string tag = eb.FNameToString(eb.TagOf(static_cast<AActor*>(owner)));

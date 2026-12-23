@@ -15,6 +15,9 @@ namespace FallGuardLE1 {
 
 void OutOfVehicle(APawn* pawn);   // before we possess `pawn` (client, in a mission)
 void Tick();
+// v0.21.254: client: our PC's pawn is our copy of the host's Mako while the host is out of it: the host's Shepard samples (now the
+// host walking) must not move it
+bool HoldsHostSamples(const APawn* p);
 
 } // namespace FallGuardLE1
 } // namespace ME3Coop

@@ -15,6 +15,7 @@
 #include "Core/Log.hpp"
 #include "EngineHook.hpp"
 #include "GameState.hpp"
+#include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortSquad.hpp"
 #include "Network/NetManager.hpp"
@@ -42,7 +43,9 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         if (LevelKeepLE2::IsWatched(fname) && LevelKeepLE2::HoldTriggerEvent(object, fname, parms)) return;   // v0.19.133
         if (RankHelperLE2::HoldDeactivated(object, fname)) return;   // v0.21.81 (002404): the level-up helper stays after the Powers screen
         const bool wheelRoute = PowerWheelRoute::IsWatched(fname);    // v0.19.25 (item 7): power orders, casts, the wheel
+        const bool playerTick = IsPlayerTick(function, fname);
         g_origProcessEvent(object, function, parms, result);
+        if (playerTick && EngineBridge::Get().IsOnGameThread()) PowerWheelRoute::GuardWheelController("after the game's PlayerTick");   // v0.21.167 (003402)
         PortHooks::After(object, fname, parms);                        // v0.19.11: the host's cutscene camera on a client
         if (wheelRoute) PowerWheelRoute::OnAfter(object, fname, parms);
         if (LevelKeepLE2::IsWatched(fname)) LevelKeepLE2::AfterEvent(object, fname, parms);   // v0.19.59 (000662)
@@ -101,6 +104,14 @@ static UObject* PlayerSquadOf(EngineBridge& eb) {
     return (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_PlayerSquad) : nullptr;
 }
 
+// v0.21.147 (me2-qa 003303): the world in which DetectInMission last found a squadmate (0: none yet)
+static uint64_t s_missionWorldEpoch = 0;
+// True while this world had a squad of a mission once: N7 Hammerhead maps store the squad for the drive (the level's
+// store_the_henchmen_in_the_squad), which DetectInMission reads as "no mission"; the fight goes on (LE2 only)
+namespace PortGame {
+bool LE2MissionWorldNow() { return s_missionWorldEpoch != 0 && s_missionWorldEpoch == EngineBridge::Get().WorldEpoch(); }
+} // namespace PortGame
+
 // v0.19.0: "in a mission" for ME2 co-op = the player's squad has a squadmate in this world (missions and hubs with a
 // following squad: Omega, Illium...). The Normandy has Shepard alone (TESTING.md ME2 Stage 1: 1 member).
 bool EngineBridge::DetectInMission() {
@@ -110,7 +121,7 @@ bool EngineBridge::DetectInMission() {
     if (!members.Data || members.Count < 2 || members.Count > 16) return false;
     for (int i = 0; i < members.Count; ++i) {
         APawn* p = Field<APawn*>(members.Data + static_cast<size_t>(i) * MemberData_Size, MemberData_SquadMember);
-        if (p && p != PlayerPawn() && IsA(p, "SFXPawn_Henchman")) return true;
+        if (p && p != PlayerPawn() && IsA(p, "SFXPawn_Henchman")) { s_missionWorldEpoch = WorldEpoch(); return true; }
     }
     return false;
 }
@@ -165,13 +176,21 @@ static UObject* LocomotionModuleOf(EngineBridge& eb, APawn* p);   // v0.19.124 (
 // client's Jacob a few steps off; both games refused the other's move, as the spot was taken, until the player walked): once a world, in the
 // first 5 s of its puppets, when a copy's spot is taken by the squadmate we play and it hasn't moved, the two change places here: the copy is
 // lifted off its spot, ours goes there, the copy goes to its own. Our new position then goes to the host as always.
+// v0.21.140 (me2-qa 003257, Unc1Explore landing: the client's copies of Jacob and Miranda each stood on the other's spot, both refused 253
+// units off; the client took Miranda 6 s after the first puppet, past the 5 s): the 5 s also run from each new possession (the one try
+// is per possession), and SwapCopies below does the same for two copies of the host's squadmates.
 static uint64_t s_swapEpoch = 0;
 static double s_swapFromMs = 0;
 static bool s_swapped = false;
+static APawn* s_swapMe = nullptr;
+static double s_swapMeFromMs = 0;
+static std::unordered_set<APawn*> s_pairTried;
 static bool SwapPlaces(APawn* copy, const FVector& spot, const FVector& at) {
     EngineBridge& eb = EngineBridge::Get();
-    if (s_swapped || !NetManager::Get().IsClient() || EngineBridge::NowMs() - s_swapFromMs > 5000.0) return false;
+    const double now = EngineBridge::NowMs();
     APawn* me = PortSquad::Get().PossessedPawn();
+    if (me != s_swapMe) { s_swapMe = me; s_swapMeFromMs = now; s_swapped = false; }
+    if (s_swapped || !NetManager::Get().IsClient() || (now - s_swapFromMs > 5000.0 && now - s_swapMeFromMs > 5000.0)) return false;
     if (!me || me == copy || me != eb.PlayerPawn() || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_Henchman") || !eb.IsA(copy, "SFXPawn_Henchman")) return false;
     const FVector mine = eb.Location(me);
     const FVector d = mine - spot;
@@ -188,6 +207,37 @@ static bool SwapPlaces(APawn* copy, const FVector& spot, const FVector& at) {
     COOP_EXPECT_MSG(how.empty(), "V284.swap", "our " + eb.NameWithNumber(me) + " and " + eb.NameWithNumber(copy) + " stay swapped: " + how);
     if (how.empty()) Log("Puppet: our " + eb.NameWithNumber(me) + " stood on " + eb.NameWithNumber(copy) + "'s spot after the load: they changed places");
     return how.empty();
+}
+
+// v0.21.140: two copies on each other's spots (003257). In the first 10 s of a world's puppets, a refused copy whose spot is held by
+// another copy that wants this copy's spot: this one is lifted off, the other goes to its spot, this one to its own. One try a copy.
+static bool SwapCopies(APawn* copy, const FVector& spot, const FVector& at) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || EngineBridge::NowMs() - s_swapFromMs > 10000.0 || s_pairTried.count(copy)) return false;
+    if ((spot - at).Size() > 800.0f || !eb.IsA(copy, "SFXPawn_Henchman")) return false;
+    APawn* me = PortSquad::Get().PossessedPawn();
+    for (auto& kv : s_puppetTrack) {
+        APawn* o = kv.first;
+        if (o == copy || o == me || kv.second.hist.empty() || !eb.IsLiveObject(o) || !eb.IsA(o, "SFXPawn_Henchman")) continue;
+        if (Field<uint32_t>(o, Actor_HiddenFlags) & Actor_bHidden) continue;
+        const FVector oat = eb.Location(o), want = kv.second.hist.back().pos;
+        const FVector d1 = oat - spot, d2 = want - at;
+        if (d1.Size2D() > 90.0f || std::fabs(d1.Z) > 120.0f || d2.Size2D() > 90.0f || std::fabs(d2.Z) > 120.0f) continue;
+        s_pairTried.insert(copy);
+        s_pairTried.insert(o);
+        auto put = [&eb](APawn* p, const FVector& v) {
+            Parms::SetLocation l{ { v.X, v.Y, v.Z }, 0 };
+            return eb.Call(p, "SetLocation", "Actor", &l) && l.ReturnValue;
+        };
+        std::string how;
+        if (!put(copy, FVector(at.X, at.Y, at.Z + 300.0f)) && !put(copy, FVector(at.X, at.Y, at.Z + 150.0f))) how = "no room above " + eb.NameWithNumber(copy);
+        else if (!put(o, want)) { how = eb.NameWithNumber(o) + " can't stand at its spot"; put(copy, at); }
+        else if (!put(copy, spot)) { put(o, oat); put(copy, at); how = eb.NameWithNumber(copy) + " still can't stand at its spot"; }
+        COOP_EXPECT_MSG(how.empty(), "V284.swapcopies", eb.NameWithNumber(copy) + " and " + eb.NameWithNumber(o) + " stay swapped: " + how);
+        if (how.empty()) Log("Puppet: " + eb.NameWithNumber(copy) + " and " + eb.NameWithNumber(o) + " stood on each other's spots: they changed places");
+        return how.empty();
+    }
+    return false;
 }
 
 bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const FRotator& rot, const FVector& velIn) {
@@ -273,10 +323,47 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
     }
     if (m_puppetMode & 1) Field<uint8_t>(pawn, Actor_Physics) = Physics_Walking;
     {   // v0.21.84 (SwapPlaces): when this world's first puppet was placed
-        if (WorldEpoch() != s_swapEpoch) { s_swapEpoch = WorldEpoch(); s_swapFromMs = NowMs(); s_swapped = false; }
+        if (WorldEpoch() != s_swapEpoch) { s_swapEpoch = WorldEpoch(); s_swapFromMs = NowMs(); s_swapped = false; s_swapMe = nullptr; s_pairTried.clear(); }
     }
     Parms::SetLocation loc{ { pos.X, pos.Y, pos.Z }, 0 };
+    // v0.21.199 (me2-qa 003705: Shepard's copy stood 59 units too high and 35 off beside the host's for the first 19 s of Liara's talk): a
+    // scene may stand Shepard where his cylinder touches the world. SetLocation (MassEffect2.exe+0x57ab10) looks for a free spot near
+    // the target when bCollideWorld or bCollideWhenPlacing is set (+0x57ac03) and moved the copy there at every apply. In a talk or scene
+    // Shepard's copy (PortSquad's mirror) is put exactly on the host's spot; the flags come back right after the move.
+    // v0.21.200 (me2-qa 003716, 003717: it never ran in two other talks): .199 asked for actor collision off, as the mirror sets it, but
+    // the copy was refused a spot in the middle of Liara's end talk (003700), which with it off only the world check does: the scene most
+    // likely turns it on again. Any mirror now, whatever its actor collision; its flags are logged when they change in a scene
+    uint32_t& collide = Field<uint32_t>(pawn, Actor_CollideFlags);
+    const uint32_t worldBits = collide & (Actor_bCollideWorld | Actor_bCollideWhenPlacing);
+    const int sceneMode = CurrentGameMode();
+    const bool sceneMirror = NetManager::Get().IsClient() && pawn == PortSquad::Get().ShepardMirror() && !IsA(pawn, "Vehicle") &&
+                             (PortGame::IsConversationMode(sceneMode) || PortGame::IsCinematicMode(sceneMode));
+    if (sceneMirror) {
+        static uint64_t s_flagEpoch = 0;
+        static uint32_t s_flagsSeen = 0;
+        static int s_flagLogs = 0;
+        constexpr uint32_t kShown = Actor_bCollideWorld | Actor_bCollideWhenPlacing | Actor_bCollideActors | Actor_bBlockActors;
+        if (s_flagEpoch != WorldEpoch()) { s_flagEpoch = WorldEpoch(); s_flagsSeen = ~0u; s_flagLogs = 0; }
+        if ((collide & kShown) != s_flagsSeen && s_flagLogs < 12) {
+            s_flagsSeen = collide & kShown;
+            ++s_flagLogs;
+            auto on = [&](uint32_t bit) { return (collide & bit) ? "on" : "off"; };
+            Log("Puppet: " + NameWithNumber(pawn) + " in a scene (game mode " + std::to_string(sceneMode) + "): collision world " + on(Actor_bCollideWorld) +
+                ", when placing " + on(Actor_bCollideWhenPlacing) + ", actors " + on(Actor_bCollideActors) + ", blocking " + on(Actor_bBlockActors) +
+                ", physics " + std::to_string(Field<uint8_t>(pawn, Actor_Physics)));
+        }
+    }
+    const bool exact = sceneMirror && worldBits;
+    if (exact) collide &= ~worldBits;
     Call(pawn, "SetLocation", "Actor", &loc);
+    if (exact) {
+        collide |= worldBits;
+        static uint64_t s_exactEpoch = 0;
+        if (s_exactEpoch != WorldEpoch()) {
+            s_exactEpoch = WorldEpoch();
+            Log("Puppet: " + NameWithNumber(pawn) + ": a scene runs here: placed exactly on the host's spot, without the world's collision (first in this world)" + (loc.ReturnValue ? "" : ": refused"));
+        }
+    }
     // v0.21.61 (me2-qa 002124: after the host's goto teleported its Shepard 4146 units, the client's copy stopped 1132 units short and
     // stayed there 90 s while the host stood still, 'DIVERGE player1 location'): a refused SetLocation (the spot overlaps the world for
     // this copy's cylinder) left the copy at its last accepted spot. A refusal more than 100 units off is tried 50 and 120 units
@@ -290,7 +377,7 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
         const float off = (pos - at).Size();
         bool placed = false;
         float up = 0.0f;
-        const bool swapped = off > 100.0f && SwapPlaces(pawn, pos, at);
+        const bool swapped = off > 100.0f && (SwapPlaces(pawn, pos, at) || SwapCopies(pawn, pos, at));
         if (off > 100.0f && !swapped) {
             for (float dz : { 50.0f, 120.0f }) {
                 Parms::SetLocation l2{ { pos.X, pos.Y, pos.Z + dz }, 0 };

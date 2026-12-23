@@ -91,7 +91,7 @@ private:
     FVector m_gotoSpot{};
     double m_gotoAtMs = 0;
     uint64_t m_gotoEpochF = 0;
-    void Fight();
+    void Fight(const std::string& args = std::string());
     void Reply(const std::string& args);
     void SetPool(const std::string& args, bool shields);
     void Min1(const std::string& args);
@@ -103,6 +103,7 @@ private:
     void HandBack();
     void HenchRecords();
     void Door(const std::string& args);
+    void SkillGame(const std::string& args);   // v0.21.186
     void KismetScan();
     void KismetPoll();
     void OpsOffTick(double now);   // v0.21.104 (n18b): 'opsoff <filter>': matching Kismet ops' inputs held off (test only)
@@ -139,6 +140,10 @@ private:
     void Galaxy(const std::string& args);
     void GalaxyTick(double now);
     double m_galaxyUntilMs = 0, m_galaxyNextMs = 0;
+    // v0.21.130 (me2-qa, the 15 Dec #2 repro): `galaxy stick <x> <y> [s]` holds the galaxy handler's left stick for s seconds
+    void GalaxyStickTick(double now);
+    double m_stickUntilMs = 0, m_stickNextMs = 0;
+    float m_stickX = 0, m_stickY = 0;
     std::string m_galaxyLast;
     // v0.19.154 (research: can a client pilot's native landing be stopped?): `galaxy landblock on` empties every BioPlanet.MapName here
     // (its Count only; the buffer stays the engine's), `off` puts the counts back where the buffer is unchanged
@@ -148,6 +153,14 @@ private:
     std::vector<LandEvent> m_landEvents;
     void LandWatchTick();
     std::vector<UObject*> m_hammerSpawned;
+    // v0.21.119 (the user, 15 Dec ~08:00, DECISIONS: "see if you can work out the issue with adding bodies"; the Arrival fallback):
+    // shepbody spawn [world|pawn] [arch|none] [force] | follow [s] | info | remove: a second Shepard body, never possessed
+    void ShepBody(const std::string& args);
+    void ShepBodyTick(double now);
+    std::vector<UObject*> m_shepBodies;
+    double m_shepUntilMs = 0, m_shepNextLogMs = 0;
+    int32_t m_shepYawOff = 0;   // v0.21.121: 'shepbody turn <deg>': added to the yaw the bodies follow (180 = they face us)
+    bool m_shepPuppet = true;   // v0.21.120: follow through EngineBridge::ApplyPuppetTransform ('follow <s> set': SetLocation only, as .119)
     // v0.19.138 (heavy weapons, research): heavy [list] | give [class] | equip | back | refill on the pawn our PC plays
     void Heavy(const std::string& args);
     UClass* m_heavyPrev = nullptr;

@@ -362,6 +362,11 @@ int32_t s_hostLandMap = 0;          // v0.21.41: the requested planet's Map id (
 int s_autoPhase = 0;                // v0.21.41 (H4 (a)): 0 off, 1 wait for the helm, 2 our map opening, 3 to the planet, 4 the panel, 5 landing
 double s_autoPhaseMs = 0, s_autoStepMs = 0;
 int s_autoTries = 0;
+// v0.21.235 (me1-qa 002812, Edolus: the game's first-visit talk (GalaxyMap.TransitionEvents BioSeqAct_StartConversation_4) closed the
+// host's map between the planet's selection and its Land, and the map came back by itself 5 s later on Edolus's panel): a map that
+// closes during steps 3-4 is waited for (30 s), and opened again once if it stays shut after the talk; only then the landing stops
+double s_autoGoneMs = 0;             // when our map went away in step 3/4 (0 = it's open)
+int s_autoReopens = 0;
 int s_closeLeft = 0;                // v0.21.44 (me1-qa 001518: one Escape only backed out to the system view, so the helm stayed held):
 double s_closeNextMs = 0;           // client: after the host's yes to our Land, Escapes posted until our map is closed
 double s_closeUntilMs = 0, s_closeSentMs = 0;   // v0.21.46 (001521: six Escapes on a timer stopped at the galaxy view, two of them lost
@@ -536,7 +541,7 @@ void HostAction(uint8_t slot, const GalaxyActionPacket& p) {
             s_hostLandSlot = slot;
             s_hostLandMap = req.a;   // v0.21.41: the automatic landing's target
             s_hostLandReq = req;     // v0.21.124 (H5)
-            s_autoPhase = 1; s_autoPhaseMs = EngineBridge::NowMs(); s_autoStepMs = 0; s_autoTries = 0;
+            s_autoPhase = 1; s_autoPhaseMs = EngineBridge::NowMs(); s_autoStepMs = 0; s_autoTries = 0; s_autoGoneMs = 0; s_autoReopens = 0;
             s_hostLandUntilMs = EngineBridge::NowMs() + 180000.0;
             s_hostLandShown = false;
             NetLog(who + "'s landing on " + name + ": accepted (" + how + "); the host lands from its own map");
@@ -672,6 +677,31 @@ void AutoLandTick(double now) {
     const int mode = eb.CurrentGameMode();
     UObject* cam = GalaxyCam();
     auto next = [&](int phase, double waitMs) { s_autoPhase = phase; s_autoPhaseMs = now; s_autoStepMs = now + waitMs; };
+    // v0.21.235: our map gone in step 3 or 4 (a talk the map started, e.g. a first visit): wait for it, then open it once more
+    if ((s_autoPhase == 3 || s_autoPhase == 4) && !cam) {
+        if (s_autoGoneMs == 0) {
+            s_autoGoneMs = now;
+            Log("GalaxyLE1: automatic landing on " + s_hostLandName + ": our map closed in step " + std::to_string(s_autoPhase) + " (game mode " +
+                std::to_string(mode) + "); waiting up to 30 s for it to come back");
+        }
+        s_autoPhaseMs = now;   // the step's own time-out waits too
+        if (now - s_autoGoneMs > 30000.0) { AutoLandGiveUp("our map closed"); return; }
+        if (mode == 0 && now - s_autoGoneMs > 4000.0 && s_autoReopens < 1) {   // the talk is over and the map stayed shut
+            ++s_autoReopens;
+            Log("GalaxyLE1: automatic landing on " + s_hostLandName + ": the map didn't come back by itself; opening it again");
+            s_autoGoneMs = 0;
+            next(1, 0);
+        }
+        return;
+    }
+    if (cam && s_autoGoneMs != 0) {
+        Log("GalaxyLE1: automatic landing on " + s_hostLandName + ": our map is back after " + std::to_string(static_cast<int>((now - s_autoGoneMs) / 1000.0)) +
+            " s; selecting " + s_hostLandName + " again");
+        s_autoGoneMs = 0;
+        s_autoTries = 0;
+        next(3, 1000.0);
+        return;
+    }
     switch (s_autoPhase) {
         case 1: {
             const uint8_t pilot = PortHelm::Get().Pilot();
@@ -782,17 +812,47 @@ double s_lastLandAskMs = 0;
 // needs the panel's HandleEvent command codes).
 bool s_aPressLegacy = true;
 int s_clearedMap = 0;          // v0.20.127: the landable panel whose usable flag we keep clear here (its Map id), 0 = none
+// v0.21.244 (15 Dec people session note 2, "landing at the galaxy map as player 2 did not work": Alex clicked Therum's Land with
+// the mouse 8 times, 18:52-19:02, and nothing was asked, since a panel whose usable flag we clear fires no planet event): a left
+// click's release on a landable panel whose Land we keep off asks the host to land if the panel is still open on the same Map
+// 450 ms later. Zoom Out's click leaves the panel within ~300 ms (18:52:43: 4 -> 3 in 270 ms), so it asks nothing (v0.21.133).
+double s_clickLandAtMs = 0;
+int s_clickLandMap = 0;
+void AskHostLand(int planetMap, const char* how) {
+    const double now = EngineBridge::NowMs();
+    const Where w = Read();
+    const std::string name = w.planet.empty() ? std::string("this planet") : w.planet;
+    if (PortHelm::Get().WeArePilot() && now - s_lastLandAskMs > 3000.0) {
+        s_lastLandAskMs = now;
+        // the path names the landing's Kismet notice (001166: PlanetActivationEvents.BioSeqEvt_GalaxyMap_5); the host checks it
+        SendAction(GalaxyActionOp::Land, planetMap, 0, 0, "bioa_nor10_03_dsg.theworld.persistentlevel.main_sequence.galaxymap.planetactivationevents.bioseqevt_galaxymap_5|" + w.planet);
+        NetLog(std::string("our Land ") + how + " on " + name + " (Map " + std::to_string(planetMap) + ") stopped here: asked the host to land");
+    } else {
+        NetLog(std::string("our Land ") + how + " on " + name + " stopped here (only the host lands" + std::string(PortHelm::Get().WeArePilot() ? "; asked already)" : "; we don't hold the helm)"));
+    }
+}
 }
 
 // v0.20.127 (ME1 QA's 001186: swallowing the panel's A didn't stop the client's landing; the press reaches the native land another
 // way): on a client, a landable planet's panel (state 4, a Map) keeps the camera's m_bPlanetUsable clear, as Xawin's was, so its
 // Land does nothing here; the press still asks the host (OnHandleInput). Every tick while the panel is up.
+// v0.21.236 (H1, diagnostic): probe `galaxy landguard off|on`: off leaves a landable panel's own Land on here (a test of what the
+// game does with A/Return on Land and on Zoom Out when the flag is left alone; the planet event still goes through OnActivated)
+bool s_landGuardOn = true;
 void ClientLandGuardTick() {
-    if (!NetManager::Get().IsClient()) { s_clearedMap = 0; return; }
+    if (!NetManager::Get().IsClient() || !s_landGuardOn) { s_clearedMap = 0; return; }
     UObject* cam = GalaxyCam();
     const int state = cam ? Field<int32_t>(cam, GalaxyCam_CurrentState) : 0;
     const int planetMap = cam ? Field<int32_t>(cam, GalaxyCam_PlanetMap) : -1;
-    if (!cam || state != 4 || planetMap <= 0) { s_clearedMap = 0; return; }
+    if (!cam || state != 4 || planetMap <= 0) {
+        if (s_clickLandAtMs) { s_clickLandAtMs = 0; NetLog("our click on the landable panel closed it (Zoom Out or another planet): no landing asked"); }
+        s_clearedMap = 0;
+        return;
+    }
+    if (s_clickLandAtMs) {   // v0.21.244
+        if (planetMap != s_clickLandMap) s_clickLandAtMs = 0;
+        else if (EngineBridge::NowMs() >= s_clickLandAtMs) { s_clickLandAtMs = 0; if (s_clearedMap == planetMap) AskHostLand(planetMap, "click"); }
+    }
     uint32_t& flags = Field<uint32_t>(cam, GalaxyCam_Flags);
     if (flags & 0x4) {
         flags &= ~0x4u;
@@ -809,8 +869,26 @@ void ClientLandGuardTick() {
                                      " can be landed on: its button reads Survey here, but pressing it asks the host to land for everyone.", 8000.0);
             }
         }
+        s_clearedMap = planetMap;
+    } else if (s_clearedMap != planetMap) {
+        // v0.21.234 (me1-qa 002806: Therum, done in that career, has no Land, yet the client's press asked the host, which then
+        // couldn't land): the mark is only for a panel whose own Land we kept off; a panel the game never offered Land on has none
+        s_clearedMap = 0;
     }
-    s_clearedMap = planetMap;
+}
+
+void NoteHandleEvent(void* handler, const void* parms) {
+    static int s_logs = 0;
+    if (!parms || s_logs >= 80) return;
+    ++s_logs;
+    UObject* cam = GalaxyCam();
+    const uint8_t cmd = *static_cast<const uint8_t*>(parms);
+    const Where w = Read();
+    NetLog("galaxy panel HandleEvent " + std::to_string(cmd) + " (camera state " + std::to_string(cam ? Field<int32_t>(cam, GalaxyCam_CurrentState) : -1) +
+           ", Map " + std::to_string(cam ? Field<int32_t>(cam, GalaxyCam_PlanetMap) : -1) +
+           ((cam && (Field<uint32_t>(cam, GalaxyCam_Flags) & 0x4)) ? ", usable" : ", not usable") + ", land guard " + (s_landGuardOn ? "on" : "off") +
+           ", apress " + (s_aPressLegacy ? "legacy" : "game") + "; planet '" + w.planet + "')");
+    (void)handler;
 }
 
 bool OnHandleInput(void* handler, const void* parms) {
@@ -833,24 +911,24 @@ bool OnHandleInput(void* handler, const void* parms) {
     // v0.21.133 (H1, the 25 Nov session: "the zoom-out button asks the host to land"): a mouse click anywhere on the panel counted as
     // Land, the zoom-out button's too. Mouse clicks go to the game again; the panel's own button fires its planet event, which
     // OnActivated turns into the host's landing (a pilot on a landable panel), so a clicked Land still asks the host.
+    if (ev == 52 && state == 4 && planetMap > 0 && !usable && s_clearedMap == planetMap && s_landGuardOn) {   // v0.21.244 (note 2)
+        s_clickLandAtMs = EngineBridge::NowMs() + 450.0;
+        s_clickLandMap = planetMap;
+        return true;   // the click stays the game's (Zoom Out works); ClientLandGuardTick asks if the panel stays
+    }
     if (ev != 12 && ev != 34) return true;
     // v0.21.134 (H1, me1-qa 001810: Return presses whichever panel button is hovered, Zoom Out too): an A/Return press is no longer
     // taken as Land here. It goes to the game: the client's own Land is kept off (its button fires the planet event, which OnActivated
     // turns into the host's landing for a pilot), and every other button works as in the game.
     if (!s_aPressLegacy) return true;
+    if (state == 4 && planetMap > 0 && ev == 12 && !(usable || s_clearedMap == planetMap)) {   // v0.21.234 (002806): said, not asked
+        const Where w0 = Read();
+        NetLog("our press on " + (w0.planet.empty() ? std::string("Map ") + std::to_string(planetMap) : w0.planet) +
+               ": its panel offers no Land in our game either; left to the game, the host isn't asked");
+    }
     if (state != 4 || planetMap <= 0 || !(usable || s_clearedMap == planetMap)) return true;   // not a landable planet's panel
     if (ev == 34 || ev == 52) return false;   // the press's release goes with it
-    const double now = EngineBridge::NowMs();
-    const Where w = Read();
-    const std::string name = w.planet.empty() ? std::string("this planet") : w.planet;
-    if (PortHelm::Get().WeArePilot() && now - s_lastLandAskMs > 3000.0) {
-        s_lastLandAskMs = now;
-        // the path names the landing's Kismet notice (001166: PlanetActivationEvents.BioSeqEvt_GalaxyMap_5); the host checks it
-        SendAction(GalaxyActionOp::Land, planetMap, 0, 0, "bioa_nor10_03_dsg.theworld.persistentlevel.main_sequence.galaxymap.planetactivationevents.bioseqevt_galaxymap_5|" + w.planet);
-        NetLog("our Land press on " + name + " (Map " + std::to_string(planetMap) + ") stopped here: asked the host to land");
-    } else {
-        NetLog("our Land press on " + name + " stopped here (only the host lands" + std::string(PortHelm::Get().WeArePilot() ? "; asked already)" : "; we don't hold the helm)"));
-    }
+    AskHostLand(planetMap, "press");
     (void)handler;
     return false;
 }
@@ -1140,6 +1218,11 @@ bool OnTravelConfirm(void* handler, const void* parms) {
 void Probe(const std::string& arg) {
     EngineBridge& eb = EngineBridge::Get();
     const int mode = eb.CurrentGameMode();
+    if (arg.rfind("landguard", 0) == 0) {   // v0.21.236 (H1, diagnostic)
+        s_landGuardOn = arg.find("off") == std::string::npos;
+        Log(std::string("Probe: galaxy landguard ") + (s_landGuardOn ? "on: a landable panel's Land is kept off here (as before)" : "off: a landable panel's own Land stays on here (test only)"));
+        return;
+    }
     if (arg.rfind("apress", 0) == 0) {   // v0.21.134 (H1)
         s_aPressLegacy = arg.find("legacy") != std::string::npos;
         Log(std::string("Probe: galaxy apress ") + (s_aPressLegacy ? "legacy: an A press on a landable panel asks the host" : "game: A presses go to the game (Land through the planet event)"));

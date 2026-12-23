@@ -49,6 +49,9 @@ public:
     bool OnSelectAppearance(UObject* gui, const Sdk::Parms::ExSelectAppearance& p);
     void StartWithout();                           // host, game thread (overlay button task): launch the held squad now
     bool CanStartWithout() const { return m_canStartWithout; }   // host: the button is offered (held, 30 s passed)
+    // v0.21.79 (me3-qa, B.7 by recipe): probe "intro status" (the hold and each slot's progress) and "intro startwithout
+    // [force]" (the overlay's "Start without them" button; only while the button is offered unless forced)
+    void ProbeIntro(const std::string& args);
     bool CoverScreen() const { return m_cover; }   // client: our squad screen is covered by the wait panel
     // v0.21.20 (ME3 demo 30 Nov, item 2): host: that player launched the mission through its own intro (it doesn't wait for
     // the mission's save for clients)

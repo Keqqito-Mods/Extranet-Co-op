@@ -55,6 +55,7 @@ public:
     bool RemoteSample(uint8_t slot, double nowMs, TransformSample& out) const { return slot < kMaxPlayers && m_remote[slot].Sample(nowMs, out); }
     bool IsPossessing() const { return m_possessed != nullptr; }
     APawn* PossessedPawn() const { return m_possessed; }
+    APawn* HubBody() const { return m_body; }   // ME1 v0.21.265: client, ME1 hubs: the squadmate that follows our hidden Shepard (else nullptr)
     AController* CompanionAI() const { return m_companionAI; }   // ME1 v0.21.6: client: the AI our possessed squadmate had
     APawn* ShepardMirror() const { return m_mirror; }   // ME1 v0.21.3: client: our Shepard while it mirrors the host's (else nullptr)
     bool IsLivePawn(const APawn* p) const;
@@ -85,6 +86,16 @@ public:
 
     // Asks a streaming level loaded and shown (gives up on one our game hides again 6 times in 30 s); v0.20.9: public for PortCensus
     bool ShowLevel(const std::string& pkg, const std::string& why, double now);
+    // v0.21.244 (ME1, 15 Dec people session note 1: loading screens every few seconds with Wrex claimed away from the cargo hold):
+    // a body's room the game has just asked away while it is still in memory is asked back at once (each tick, and right after
+    // a streaming trigger's touch), so the engine never unloads it and KeepBodyLevelsShown never has to load it from disk again
+    void KeepBodyLevelsNow(const char* why);
+    // v0.21.296 (ME1, me1-qa 003594: a client's late copy of the host's Chakwas talk 891 was interrupted 108 ms after it started, its
+    // Shepard 1408 units away in another room; a streaming trigger's touch right after each such start (003571, 003588, 003594) asks
+    // for the rooms of Shepard's own spot, and two natives of the talk's op (exe +0xc8bcf0, +0xc8d770) interrupt the talk it started,
+    // most likely as its level goes away): the room of the host's talk we start here is kept like a body's
+    // room (asked back at once while still loaded) from the start and as long as a non-ambient talk runs here, at least until untilMs
+    void KeepTalkLevel(const std::string& pkg, double untilMs);
 private:
     PortSquad() = default;
     void HostTick(double now);
@@ -121,8 +132,11 @@ private:
     uint8_t m_claims[kMaxPlayers] = {};
     std::vector<uint8_t> m_available;
     bool m_hostInMission = false;
+    double m_rosterRecvMs = 0;   // v0.21.123 (ME2 host body): when the host's last roster came (clients)
+    uint64_t m_rosterSquadEpoch = ~0ull;   // v0.21.125 (ME2 host body): the world in which the host's roster last listed a squad
     bool m_hostCinematic = false;
     bool m_lentSceneLogged = false;   // v0.21.57
+    bool m_otherMapLogged = false;   // v0.21.163: the host's transforms held while it is on another map
     InterpolationBuffer m_remote[kMaxPlayers];
     bool HostPlayerLive(uint8_t slot, double now, APawn* pawn);   // v0.20.83
     std::set<uint8_t> m_waitLogged;   // v0.20.82: host: slots whose claimed squadmate keeps its AI until they are in our world (logged once)
@@ -182,9 +196,26 @@ private:
     bool m_hubRoomsAsked = false;   // v0.21.22 (ME1): the Normandy's squadmate rooms asked loaded (not shown) in this world
     struct BodyLevelShows { int total = 0, inWindow = 0; double windowMs = 0; bool gaveUp = false; double pauseUntilMs = 0; };
     double m_bodyGoneMs = 0;
+#if ME_GAME == 1
+    void StepAsideFromHost(APawn* shepard, double now);   // v0.21.303
+    bool m_bodySceneSeen = false;                         // v0.21.305: a scene showed our Shepard while we have this body
+    bool m_stepAfterScene = false;                        // v0.21.305: armed again by a scene's end
+    double m_bodyTakenMs = 0;                             // when we took our body, until the check is done
+#endif
     FVector m_bodyHomePos; FRotator m_bodyHomeRot; bool m_bodyHasHome = false;   // v0.21.27: where our body stood when we took it   // v0.21.21: when our body left our pawn list (its room hidden), for the grace below
     std::unordered_map<std::string, BodyLevelShows> m_bodyLevelShows;   // level -> our shows of it in this world
     double m_lastBodyLevelMs = 0;
+    // v0.21.244: KeepBodyLevelsNow's streaming-level objects (per slot, for m_bodyLevel's package, in one world) and its count
+    UObject* m_bodyLevelLs[kMaxPlayers] = {};
+    std::string m_bodyLevelLsPkg[kMaxPlayers];
+    uint64_t m_bodyLevelLsEpoch = 0;
+    int m_keptNow = 0, m_keptInWindow = 0;
+    double m_keptWindowMs = 0, m_keptPauseUntilMs = 0;
+    std::string m_talkLevelPkg;   // v0.21.296: KeepTalkLevel's room, its streaming-level object, world and end
+    UObject* m_talkLevelLs = nullptr;
+    uint64_t m_talkLevelEpoch = 0;
+    double m_talkLevelUntilMs = 0;
+    int m_talkKept = 0;
     double m_hostBodyWantMs = 0;   // v0.20.47: since when the host body has been wanted (shown after 1 s)
     std::string m_bodyMissingWhy;
     // v0.20.35 (F2): a hub body standing in an action station is asked to leave it (exit, then combat exit after 3 s)
@@ -203,10 +234,27 @@ private:
     bool m_preLendValid = false;
     FVector m_preLendPos;
     int32_t m_preLendYaw = 0;
+    bool m_preLendHostValid = false;      // ME2 v0.21.187: where the host's Shepard stood when we kept the spot
+    FVector m_preLendHostPos;
+    bool m_lendGiveBack = false;          // ME2 v0.21.188: a hub lend/watch took our squadmate; the next possession is its give-back
+    uint64_t m_lendGiveBackEpoch = 0;     // ... in this world only
+    double m_giveBackWaitMs = 0.0;        // ME2 v0.21.189: since when a give-back waits for a floor beside the host (0 = not waiting)
+    int ShowHostArtLevels(double now);    // v0.21.189: the art levels (bioa_) the host shows and we don't, shown here; returns how many asked
     double m_preLendCheckMs = 0;          // v0.19.97: a check 2 s after the restore
     APawn* m_preLendCheckPawn = nullptr;
     // v0.19.0: the host's special section (Hammerhead, Mako): its EGameModes number, 0 = none.
     uint8_t m_hostSpecialMode = 0;
+    double m_specialEndMs = 0;   // v0.21.278 (ME1, me1-qa 003369): when the host's special section ended here (client)
+    // v0.21.282 (ME1, me1-qa 003419 vs 003390): the host's own squad is Shepard alone here (a hub zone; its squadmates stand as
+    // hub bodies). Host: computed with the roster; client: from the roster's inMission bit 0x2, and since when.
+    bool m_hostSoloSquad = false;
+    double m_hostSoloSinceMs = 0;
+    int m_soloMirrorLogs = 0;
+    double m_ourSquadSinceMs = 0;        // ME1 v0.21.301: since when our own squad here has held squadmates (0: it has none)
+    uint64_t m_ourSquadEpoch = 0;
+    double m_soloAheadLoggedMs = 0;
+    void EndWatchInHub(double now);         // v0.21.315 (ME1 client): a mission's watch ends when its map becomes a hub
+    void MirrorHostSoloSquad(double now);   // ME1 client: our squad's leftovers go as the host's did
     // Weapons: host: what each client's squadmate holds there; client (v0.19.10): what the host's Shepard (slot 0) and the
     // other players' squadmates hold; m_sentWeapon: what we sent last.
     std::string m_remoteWeapon[kMaxPlayers];

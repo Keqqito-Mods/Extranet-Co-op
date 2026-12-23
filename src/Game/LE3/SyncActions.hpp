@@ -33,10 +33,10 @@ public:
     bool HostHolds(uint8_t slot) const { return slot < kMaxPlayers && m_hostGrab[slot].active; }
     std::string LocalGrabBanner() const { return m_clientGrabbed ? m_clientGrabber : std::string(); }
     void ProbeSyncWatch();                         // syncwatch: log every custom action change on party pawns
+    static bool IsMeleeAction(int action);         // Shepard's melee (58-78) or a squadmate's (133, 134); SquadManager too
 
 private:
     SyncActions() = default;
-    static bool IsMeleeAction(int action);
     void ClientMeleeWatch();
     void ClientMeleePress(double now);             // C2: the melee key on a squadmate starts its own melee (133)
     void ClientGrabTick(double now);

@@ -153,6 +153,11 @@ void SquadManager::OnSessionStarted() {
 }
 
 void SquadManager::OnSessionEnded() {
+    for (PuppetYield& y : m_yield) {   // v0.21.144: a copy that let us pass blocks again
+        EngineBridge& eb = EngineBridge::Get();
+        if (y.pawn && eb.IsLiveObject(y.pawn) && !eb.IsPendingKill(y.pawn) && !eb.IsDownOrDead(y.pawn)) SetPuppetBlocks(y.pawn, true);
+        y = PuppetYield{};
+    }
     BleedFxStop("session ended");                // v0.18.8 (R1)
     EndReviveSession();                          // SquadRevive.cpp: stand Shepard up, drop medi-gel
     if (m_possessed) ReleasePossession("session ended");
@@ -330,6 +335,7 @@ void SquadManager::FillHud(GameSnapshot& s) {
 }
 
 void SquadManager::ResetWorldPointers() {
+    for (PuppetYield& y : m_yield) y = PuppetYield{};   // v0.21.144
     m_lentPuppet = nullptr;                      // v0.17.0: the old world's pawns are gone
     m_noFirePawn = nullptr;
     m_traversalLogs = 0;                         // v0.17.0
@@ -492,6 +498,18 @@ APawn* SquadManager::PawnForSlot(uint8_t slot) {
     }
     if (slot == NetManager::Get().MySlot() && NetManager::Get().IsClient()) return m_possessed;
     return FindCompanion(m_claims[slot]);
+}
+
+// v0.21.89 (me3-qa 003132/003134): while the host mans Menae's bridge gun its PlayerPawn is the SFXVehicle_MountedGun, whose
+// health reads are refused (-1) and whose BioPawn flags aren't there, so the vitals said "down, 0 health" and every client
+// showed "Shepard has died" for the whole gun section. Vitals and the down check use the gun's Driver (Shepard) instead.
+APawn* SquadManager::HostShepardBody() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = eb.PlayerPawn();
+    if (!p || eb.IsA(p, "BioPawn")) return p;
+    if (!eb.IsA(p, "Vehicle")) return nullptr;
+    APawn* d = Field<APawn*>(p, Vehicle_Driver);
+    return d && eb.IsLiveObject(d) && eb.IsA(d, "BioPawn") ? d : nullptr;
 }
 
 void SquadManager::RefreshAvailable() {
@@ -990,6 +1008,52 @@ void SquadManager::FallStuckWatch(APawn* me, double now) {
     }
 }
 
+// v0.21.92 (me3-qa 003178, Tuchanka's city on v0.21.90): after its player fell into a lower street and teleported 2900 units
+// (tpnear), the host's copy of the client's Garrus stopped at one spot on the way (-29729,-277) for the rest of the run and
+// sank 10 units every 0.5 s while PuppetFallWatch set it walking; DIVERGE 2885 apart, never converged. Its X/Y never moved, so
+// SetLocation (FarMoveActor, which fits the cylinder at the new spot with world collision) was refused every frame, and nothing
+// looked at the result. A copy refused for 1 s while more than 100 units off is moved there once with world collision off for
+// the move (its player stands there on its own screen); world collision is back right after, then it walks or falls from there.
+void SquadManager::PuppetMoveRefused(uint8_t slot, APawn* pawn, const FVector& want, bool moved, double now) {
+    if (slot >= kMaxPlayers) return;
+    EngineBridge& eb = EngineBridge::Get();
+    double& since = m_moveRefusedSinceMs[slot];
+    const FVector at = eb.Location(pawn);
+    const float off = (want - at).Size();
+    if (moved || off < 100.0f) { since = 0; return; }
+    if (since == 0) { since = now; return; }
+    if (now - since < 1000.0) return;
+    const double held = now - since;
+    since = 0;
+    uint32_t& flags = Field<uint32_t>(pawn, Actor_Flags260);
+    const uint32_t before = flags;
+    flags &= ~Actor_bCollideWorld;
+    Parms::SetLocation loc{ { want.X, want.Y, want.Z }, 0, 0 };
+    eb.Call(pawn, "SetLocation", "Actor", &loc);
+    // v0.21.94 (me3-qa 003185: the client tpnear'd to the PathNode the host's own Shepard stood on, and the copy stopped on the floor
+    // 3030 units short for 2.5 min): the spot can be taken by another pawn; actor collision off for a second try
+    bool actorsOff = false;
+    if (!loc.ReturnValue && (before & Actor_bCollideActors)) {
+        actorsOff = true;
+        flags &= ~Actor_bCollideActors;
+        loc.ReturnValue = 0;
+        eb.Call(pawn, "SetLocation", "Actor", &loc);
+    }
+    flags = (flags & ~(Actor_bCollideWorld | Actor_bCollideActors)) | (before & (Actor_bCollideWorld | Actor_bCollideActors));
+    if (loc.ReturnValue) {
+        Parms::SetPhysics ph{ PHYS_Falling, {} };
+        eb.Call(pawn, "SetPhysics", "Actor", &ph);
+    }
+    if (m_moveRefusedLogs++ < 30) {
+        char buf[300];
+        snprintf(buf, sizeof(buf), " was refused its player's position for %.1f s at (%.0f, %.0f, %.0f), %.0f units from (%.0f, %.0f, %.0f) "
+                 "(actor collision %s); moved there with world%s collision off for the move: %s", held / 1000.0, at.X, at.Y, at.Z, off,
+                 want.X, want.Y, want.Z, (before & Actor_bCollideActors) ? "on" : "off", actorsOff ? " and then actor" : "",
+                 loc.ReturnValue ? "OK, falling from there" : "still REFUSED");
+        Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) + buf);
+    }
+}
+
 void SquadManager::PuppetFallWatch(uint8_t slot, APawn* pawn, float senderVz, double now) {
     EngineBridge& eb = EngineBridge::Get();
     if (slot >= kMaxPlayers) return;
@@ -1265,7 +1329,10 @@ void SquadManager::ProbeAnimState(const std::string& args) {
     // v0.18.21 (overnight Track 4.4): the player controller's input locks and the game mode too
     Log("SquadManager: animstate " + eb.NameWithNumber(pawn) + ": " + AnimState(pawn) + "; collision world " +
         ((Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideWorld) ? "on" : "OFF") + ", actors " +
-        ((Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideActors) ? "on" : "OFF") + "; " +
+        ((Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideActors) ? "on" : "OFF") + ", blocks " +
+        ((Field<uint32_t>(pawn, Actor_Flags264) & Actor_bBlockActors) ? "on" : "OFF") + ", radius " +
+        (Field<UObject*>(pawn, Pawn_CylinderComponent) ? std::to_string(Field<float>(Field<UObject*>(pawn, Pawn_CylinderComponent), Cylinder_CollisionRadius))
+                                                       : std::string("?")) + "; " +
         (pawn == m_possessed ? "we control it" : "not ours") + "; our input: " + InputLocks() + "; game mode " + std::to_string(eb.CurrentGameMode()));
     {   // v0.18.25 (S12.2 data, sliding copies on Sur'Kesh): what a copy's walk blend reads
         const FVector v = eb.Velocity(pawn), acc = Field<FVector>(pawn, Actor_Acceleration);
@@ -1305,6 +1372,9 @@ void SquadManager::HitFeedback(bool shieldHit) {
     UObject* pc = eb.PC();
     if (!pc || !eb.IsA(pc, "BioPlayerController")) return;
     APawn* attacker = PuppetFx::Get().RecentEnemyShooter(1500.0);
+    // v0.21.129 (me3-qa 003524: "indicator toward SFXPawn_EDI_1"): the host's squadmates' replayed shots go through the same
+    // queue; a friend is never the attacker
+    if (attacker && IsPartyPawn(attacker)) attacker = nullptr;
     if (!attacker) {                                     // else the nearest host enemy within 40 m
         float best = 4000.0f;
         for (APawn* p : eb.CollectPawns()) {
@@ -2407,6 +2477,64 @@ void SquadManager::ClientTick(double now) {
     ApplyRemoteTransforms(now);
 }
 
+// v0.21.142 (me3-qa 003735, London): every squadmate's own level file parks it near (261980, -261400) (BioH_*_00.txt: X 261680..262000,
+// Y -260540..-262000) until the mission places it. A squadmate elsewhere, however far from Shepard, was put there by the
+// level (the geth consensus, BioP_GthLeg: the squad waits in the real server room; host-only by the user, DECISIONS aa5e0152).
+static bool AtParkingSpot(const FVector& at) {
+    return std::fabs(at.X - 261980.0f) < 2500.0f && std::fabs(at.Y + 261400.0f) < 2500.0f;
+}
+
+// v0.21.142: a parked squadmate goes beside the host's Shepard. One spot was tried once (150 back, 120 to the side): in London's
+// crashed shuttle it was refused and the client was left at the parking spot. Now: spots round Shepard that have a floor and
+// nothing that stops a body between them and Shepard, the old spot first; then Shepard's own spot (its copy here has no actor
+// collision), last with collision off for the move only.
+static bool PutBesideHost(APawn* comp, const FVector& host, int32_t hostYaw, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto moveTo = [&](const FVector& at) {
+        Parms::SetLocation loc{ { at.X, at.Y, at.Z }, 0, 0 };
+        eb.Call(comp, "SetLocation", "Actor", &loc);
+        return loc.ReturnValue != 0;
+    };
+    auto blocked = [&](const FVector& from, const FVector& to, float half, FVector* hit) {
+        Parms::ActorTrace t{};
+        t.TraceStart = { from.X, from.Y, from.Z };
+        t.TraceEnd = { to.X, to.Y, to.Z };
+        t.bTraceActors = 0;
+        t.Extent = { half, half, half };   // a box: only what stops a body
+        const bool stopped = eb.Call(comp, "Trace", "Actor", &t) && t.ReturnValue;
+        if (stopped && hit) *hit = FVector(t.HitLocation.X, t.HitLocation.Y, t.HitLocation.Z);
+        return stopped;
+    };
+    // back/side offsets from Shepard: the old spot, its mirror, then a ring at two distances
+    static const float kSpots[][2] = { {150, 120}, {150, -120}, {150, 0}, {0, 130}, {0, -130}, {-150, 0}, {-120, 120}, {-120, -120},
+                                       {300, 0}, {250, 200}, {250, -200}, {0, 280}, {0, -280}, {-300, 0} };
+    const double yaw = hostYaw * (6.283185307179586 / 65536.0);
+    const float cy = static_cast<float>(std::cos(yaw)), sy = static_cast<float>(std::sin(yaw));
+    int refused = 0, noFloor = 0, walled = 0;
+    for (const auto& s : kSpots) {
+        const FVector spot(host.X - (cy * s[0] - sy * s[1]), host.Y - (sy * s[0] + cy * s[1]), host.Z);
+        if (blocked(host + FVector(0.0f, 0.0f, 30.0f), spot + FVector(0.0f, 0.0f, 30.0f), 10.0f, nullptr)) { ++walled; continue; }
+        FVector floor;
+        if (!blocked(spot, spot - FVector(0.0f, 0.0f, 300.0f), 20.0f, &floor) || floor.Z > spot.Z - 1.0f) { ++noFloor; continue; }
+        if (!moveTo(spot)) { ++refused; continue; }
+        how = "OK, " + std::to_string(static_cast<int>(s[0])) + " back, " + std::to_string(static_cast<int>(s[1])) + " to the side";
+        break;
+    }
+    if (how.empty() && moveTo(host)) how = "OK, on Shepard's own spot";
+    if (how.empty()) {
+        uint32_t& flags = Field<uint32_t>(comp, Actor_Flags260);
+        const uint32_t keep = flags & (Actor_bCollideWorld | Actor_bCollideActors);
+        flags &= ~(Actor_bCollideWorld | Actor_bCollideActors);
+        const bool ok = moveTo(host);
+        flags = (flags & ~(Actor_bCollideWorld | Actor_bCollideActors)) | keep;
+        if (ok) how = "OK, on Shepard's own spot with collision off for the move";
+    }
+    const bool ok = !how.empty();
+    if (!ok) how = "REFUSED everywhere";
+    how += " (" + std::to_string(walled) + " spots behind something, " + std::to_string(noFloor) + " with no floor, " + std::to_string(refused) + " refused)";
+    return ok;
+}
+
 void SquadManager::UpdatePossession(double now) {
     EngineBridge& eb = EngineBridge::Get();
     const uint8_t me = NetManager::Get().MySlot();
@@ -2529,7 +2657,17 @@ void SquadManager::UpdatePossession(double now) {
             const FVector hostPos(hostSample.pos[0], hostSample.pos[1], hostSample.pos[2]);
             const FVector compPos = eb.Location(comp);
             const float dist = (compPos - hostPos).Size();
-            if (dist > kMaxCompanionStartDistance) {
+            // v0.21.142: a parked squadmate is taken only once it stands beside Shepard; until then we watch the host and try again
+            bool placed = true;
+            if (dist > kMaxCompanionStartDistance && AtParkingSpot(compPos)) {
+                std::string how;
+                placed = PutBesideHost(comp, hostPos, hostSample.yaw, how);
+                if (m_parkedLogs++ < 30) {
+                    char line[120];
+                    snprintf(line, sizeof(line), "SquadManager: companion was %.0f units from the host's Shepard (parked); moved next to Shepard: ", dist);
+                    Log(line + how + (placed ? "" : "; not taking control, next try in 2 s"));
+                }
+            } else if (dist > kMaxCompanionStartDistance) {   // the level put it there: one try, as before
                 const double yaw = hostSample.yaw * (6.283185307179586 / 65536.0);
                 const FVector start(hostPos.X - static_cast<float>(std::cos(yaw) * 150.0 - std::sin(yaw) * 120.0),
                                     hostPos.Y - static_cast<float>(std::sin(yaw) * 150.0 + std::cos(yaw) * 120.0),
@@ -2537,10 +2675,12 @@ void SquadManager::UpdatePossession(double now) {
                 Parms::SetLocation loc{ { start.X, start.Y, start.Z }, 0, 0 };
                 eb.Call(comp, "SetLocation", "Actor", &loc);
                 char line[200];
-                snprintf(line, sizeof(line), "SquadManager: companion was %.0f units from the host's Shepard (parked); moved next to Shepard: %s",
+                snprintf(line, sizeof(line), "SquadManager: companion was %.0f units from the host's Shepard (placed there by the level); moved next to Shepard: %s",
                          dist, loc.ReturnValue ? "OK" : "REFUSED");
                 Log(line);
             }
+            if (!placed) m_possessionStatus = "Waiting for a free spot beside Shepard...";
+            else {
             eb.SetAIEnabled(comp, false);
             // v0.10.4 (Cowork H3: a squadmate claimed in AI cover stayed in it until the player pressed Space):
             // the player starts standing; the AI's cover slot is released.
@@ -2591,8 +2731,30 @@ void SquadManager::UpdatePossession(double now) {
                 eb.SetAIEnabled(comp, true);
                 m_possessionStatus = "Possession failed (see log). Retrying...";
             }
+            }   // placed
             }   // haveHost
         }
+    }
+
+    // v0.21.142 (me3-qa 003735): the squadmate we play is at the parking spot (a script put it back there, or a claim before this
+    // version): beside Shepard again after 3 s, tried every 2 s; never while a scene runs
+    if (m_possessed && canAcquire && !WorldSync::Get().LocalCinematic() && !CutsceneWatch::LocalSceneRunning() &&
+        eb.IsLiveObject(m_possessed) && AtParkingSpot(eb.Location(m_possessed))) {
+        TransformSample h;
+        if (m_parkedSinceMs == 0) m_parkedSinceMs = now;
+        else if (now - m_parkedSinceMs > 3000.0 && now >= m_nextParkedTryMs && !m_remote[0].Empty() && m_remote[0].Sample(now, h)) {
+            m_nextParkedTryMs = now + 2000.0;
+            const FVector hostPos(h.pos[0], h.pos[1], h.pos[2]);
+            if (!AtParkingSpot(hostPos)) {
+                std::string how;
+                PutBesideHost(m_possessed, hostPos, h.yaw, how);
+                if (m_parkedLogs++ < 30)
+                    Log("SquadManager: our " + eb.NameWithNumber(m_possessed) + " was at the parking spot for " +
+                        std::to_string(static_cast<int>((now - m_parkedSinceMs) / 1000.0)) + " s; moved next to Shepard: " + how);
+            }
+        }
+    } else {
+        m_parkedSinceMs = 0;
     }
 
     // Spectator mode: no companion under our control -> follow the host's Shepard.
@@ -2687,10 +2849,12 @@ void SquadManager::SendLocalTransform(double now) {
         if (cover == CoverType_MidLevel) p.movementFlags |= MovementFlags::Crouched;
         // v0.18.24 (WORKLIST_2026-10-27 S11.1, the clip: on the host's screen BananaBee's Kaidan rose above the crates and
         // dropped back several times instead of climbing): a traversal (any custom action but reload, power and melee) or a
-        // flying/ladder move tells the other screens to let the copy float along the path
+        // flying/ladder move tells the other screens to let the copy float along the path. v0.21.133 (003550): Shepard's
+        // melee (58-78) is melee too; it had counted as a climb, so the host's Shepard lost world collision on the client
         const int ca = Field<int32_t>(pawn, BioPawn_CurrentCustomAction);
         const uint8_t phys = Field<uint8_t>(pawn, Actor_Physics);
-        if ((ca != 0 && ca != BioPawn_CustomActionReload && ca != 132 && ca != 133) || phys == PHYS_Flying || phys == kPhysLadder)
+        if ((ca != 0 && ca != BioPawn_CustomActionReload && ca != 132 && !SyncActions::IsMeleeAction(ca)) ||
+            phys == PHYS_Flying || phys == kPhysLadder)
             p.movementFlags |= MovementFlags::Traversing;
     }
 
@@ -2759,8 +2923,171 @@ void SquadManager::HandleTransform(uint8_t fromSlot, const PawnTransformPacket& 
     if (m_remote[p.playerIndex].Push(s, EngineBridge::NowMs())) m_remoteRecvMs[p.playerIndex] = EngineBridge::NowMs();
 }
 
+// v0.21.83 (15 Dec people session, report SESSION_REPORT_2026-12-15 ME3 #3): "co-op players began floating 4-5 feet off the ground for
+// the host and continued that way until a cutscene happened"; nothing in the logs. A pawn's location is its collision cylinder's
+// centre and its mesh hangs below by the mesh's Translation, so a copy drawn 130 units up has either a mesh offset or a cylinder
+// height other than in normal play (a crouch whose end never ran, the downed pose, a get-up), or a physics mode that holds it up.
+// Every 2 s the host compares each player's copy with its own first reading in normal play (walking, not crouched, not down, not
+// climbing) and, while it stands, logs a change of 20 units or more, and its return. 40 lines per session.
+void SquadManager::PuppetShapeWatch(uint8_t slot, APawn* pawn, bool traversing, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    ShapeWatch& w = m_shape[slot];
+    if (w.pawn != pawn || w.epoch != eb.WorldEpoch()) { w = ShapeWatch{}; w.pawn = pawn; w.epoch = eb.WorldEpoch(); }
+    if (now < w.nextMs) return;
+    w.nextMs = now + 2000.0;
+    UObject* mesh = Field<UObject*>(pawn, Pawn_Mesh);
+    UObject* cyl = Field<UObject*>(pawn, Pawn_CylinderComponent);
+    if (!mesh || !cyl || !eb.IsLiveObject(mesh) || !eb.IsLiveObject(cyl)) return;
+    const float meshZ = Field<FVector>(mesh, Primitive_Translation).Z;
+    const float cylH = Field<float>(cyl, Cylinder_CollisionHeight);
+    const uint8_t phys = Field<uint8_t>(pawn, Actor_Physics);
+    const bool crouched = (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) != 0;
+    const bool down = eb.IsDownOrDead(pawn);
+    if (!std::isfinite(meshZ) || !std::isfinite(cylH)) return;
+    if (!w.haveBase) {
+        if (phys == PHYS_Walking && !crouched && !down && !traversing) { w.haveBase = true; w.meshZ = meshZ; w.cylH = cylH; }
+        return;
+    }
+    if (crouched || down || traversing) { w.offChecks = 0; return; }   // those change the shape on purpose; only a standing copy is compared
+    const bool meshOff = std::fabs(meshZ - w.meshZ) >= 20.0f;
+    const bool off = meshOff || std::fabs(cylH - w.cylH) >= 20.0f;
+    w.offChecks = off ? w.offChecks + 1 : 0;
+    // v0.21.85 (me3-qa 003073: the host's hits during the client's mantle left its copy's mesh offset z -55 against -88, 33 units up,
+    // for the rest of the run; the 15 Dec 'floating' note): a copy that has stood drawn off for two checks in a row (4 s) gets its
+    // height back: first the pawn's own mesh offset (SetMeshTranslationOffset(0, force), the native that moves the mesh for steps
+    // and climbs), then, if the mesh is still off at the next check, the mesh's height itself (SetTranslation). 3 times per copy
+    // in a world; the climb and crouch ends set it again by their own rules.
+    if (meshOff && w.offChecks >= 2 && w.fixes < 3 && eb.IsA(pawn, "BioPawn") && Field<uint8_t>(pawn, BioPawn_CoverType) == 0) {
+        const FVector mto = Field<FVector>(pawn, BioPawn_MeshTranslationOffset);
+        const FVector want = Field<FVector>(pawn, BioPawn_DesiredMeshTranslationOffset);
+        const bool second = w.fixes > 0 && w.offChecks >= 3;
+        bool ok = false;
+        if (!second) {
+            Parms::SetMeshTranslationOffset parms{};
+            parms.bForce = 1;
+            ok = eb.Call(pawn, "SetMeshTranslationOffset", "BioPawn", &parms);
+        } else {
+            const FVector t = Field<FVector>(mesh, Primitive_Translation);
+            Parms::SetTranslation parms{{t.X, t.Y, w.meshZ}};
+            ok = eb.Call(mesh, "SetTranslation", "PrimitiveComponent", &parms);
+        }
+        ++w.fixes;
+        char fix[320];
+        snprintf(fix, sizeof(fix), "SquadManager: Player %d's %s has stood drawn %.0f units off its normal height for %d s: %s %s (its mesh "
+                 "offset was %.0f,%.0f,%.0f, desired %.0f,%.0f,%.0f; fix %d of 3)", slot + 1, eb.NameWithNumber(pawn).c_str(), meshZ - w.meshZ,
+                 w.offChecks * 2, second ? "mesh height set back with SetTranslation" : "mesh offset set to 0 with SetMeshTranslationOffset",
+                 ok ? "(called)" : "(call FAILED)", mto.X, mto.Y, mto.Z, want.X, want.Y, want.Z, w.fixes);
+        Log(fix);
+    }
+    if (off == w.off) return;
+    w.off = off;
+    if (m_shapeLogs >= 40) return;
+    ++m_shapeLogs;
+    char line[320];
+    snprintf(line, sizeof(line), "SquadManager: Player %d's %s %s: mesh offset z %.0f (normal %.0f), collision height %.0f (normal %.0f); "
+             "physics %d, crouched %d, down %d, climbing %d, collide world %d",
+             slot + 1, eb.NameWithNumber(pawn).c_str(), off ? "is drawn off its normal height" : "is back to its normal height",
+             meshZ, w.meshZ, cylH, w.cylH, phys, crouched ? 1 : 0, down ? 1 : 0, traversing ? 1 : 0,
+             (Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideWorld) ? 1 : 0);
+    Log(line);
+}
+
+// v0.21.144 (me3-qa 003750/003764, Lev002's shuttle door: the host held W for 8 s and stopped after 17 units, level with the
+// client's Garrus 60 units to his side; once Garrus had left, the same walk went out): the game's squadmates step aside for a
+// player (SFXAI_Henchman.RespondToBump -> SFXAICmd_MoveAwayFromPlayer, SFXGame.txt #14414), but a player's squadmate has its AI
+// off here and is put back at its player's spot every frame. When our pawn pushes for 0.3 s without getting anywhere while it
+// touches one, that copy stops blocking until the two are apart.
+static bool TouchingCylinders(APawn* a, APawn* b, float slack, float& apart, float& reach) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* ca = Field<UObject*>(a, Pawn_CylinderComponent);
+    UObject* cb = Field<UObject*>(b, Pawn_CylinderComponent);
+    apart = reach = 0.0f;
+    if (!ca || !cb) return false;
+    const FVector d = eb.Location(a) - eb.Location(b);
+    apart = d.Size2D();
+    reach = Field<float>(ca, Cylinder_CollisionRadius) + Field<float>(cb, Cylinder_CollisionRadius);
+    return apart <= reach + slack && std::fabs(d.Z) < Field<float>(ca, Cylinder_CollisionHeight) + Field<float>(cb, Cylinder_CollisionHeight);
+}
+
+void SquadManager::SetPuppetBlocks(APawn* pawn, bool blocks) {
+    Parms::SetCollision sc{ (Field<uint32_t>(pawn, Actor_Flags260) & Actor_bCollideActors) ? 1u : 0u, blocks ? 1u : 0u, 0u };
+    EngineBridge::Get().Call(pawn, "SetCollision", "Actor", &sc);
+}
+
+void SquadManager::YieldTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* mine = eb.PlayerPawn();
+    if (mine && (!eb.IsA(mine, "BioPawn") || eb.IsDownOrDead(mine))) mine = nullptr;
+    for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {
+        PuppetYield& y = m_yield[slot];
+        float apart = 0, reach = 0;
+        if (y.pawn) {
+            if (!eb.IsLiveObject(y.pawn) || eb.IsPendingKill(y.pawn)) { y = PuppetYield{}; continue; }
+            if (eb.IsDownOrDead(y.pawn)) continue;                     // a downed body's collision is the game's
+            if (mine && mine != y.pawn && TouchingCylinders(mine, y.pawn, 8.0f, apart, reach)) continue;
+            SetPuppetBlocks(y.pawn, true);
+            if (m_yieldLogs < 40) Log("SquadManager: " + eb.NameWithNumber(y.pawn) + " blocks our way again (" +
+                                      std::to_string(static_cast<int>(now - y.sinceMs)) + " ms later)");
+            y = PuppetYield{};
+            continue;
+        }
+        APawn* pawn = slot == NetManager::Get().MySlot() ? nullptr : PawnForSlot(slot);
+        const bool pushing = mine && pawn && pawn != mine && eb.CurrentGameMode() == 0 &&
+                             Field<FVector>(mine, Actor_Acceleration).Size2D() > 50.0f &&
+                             (Field<uint32_t>(pawn, Actor_Flags264) & Actor_bBlockActors) && !eb.IsDownOrDead(pawn) &&
+                             TouchingCylinders(mine, pawn, 12.0f, apart, reach);
+        if (!pushing) { y.pushSinceMs = 0; continue; }
+        const FVector at = eb.Location(mine);
+        if (y.pushSinceMs == 0 || (at - y.pushFrom).Size2D() > 15.0f) { y.pushSinceMs = now; y.pushFrom = at; continue; }
+        if (now - y.pushSinceMs < 300.0) continue;
+        SetPuppetBlocks(pawn, false);
+        y.pawn = pawn;
+        y.sinceMs = now;
+        y.pushSinceMs = 0;
+        if (m_yieldLogs++ < 40) {
+            char line[260];
+            snprintf(line, sizeof(line), "SquadManager: Player %d's %s stood in our way at (%.0f, %.0f, %.0f) (%.1f units apart, bodies touch at %.1f); "
+                     "we can pass through it until we are apart (blocks now %d)", slot + 1, eb.NameWithNumber(pawn).c_str(), at.X, at.Y, at.Z,
+                     apart, reach, (Field<uint32_t>(pawn, Actor_Flags264) & Actor_bBlockActors) ? 1 : 0);
+            Log(line);
+        }
+    }
+}
+
+// v0.21.149 (me3-qa 003804, Leviathan's dive): the host's position is its Atlas's, the spot where our own Kismet spawns our Atlas.
+// Our Shepard copy was put there first, our spawner didn't spawn until the host walked off, and the fade back from black comes after
+// it in the same chain: 93 s of black. True = keep the copy above the spot (60 s at most) until an Atlas is there on our screen.
+bool SquadManager::WaitForOurAtlas(APawn* shepard, const FVector& hostPos, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const auto isAtlas = [&eb](APawn* p) { return p && std::string(eb.Name(eb.ClassOf(p))).find("Atlas") != std::string::npos; };
+    if (m_atlasWaitSinceMs > 0 && m_atlasWaitEpoch != eb.WorldEpoch()) { m_atlasWaitSinceMs = 0; m_atlasWaiting = false; }
+    // decided once, as the host gets in: one that stood here already may be left behind when the host's walks off
+    if (!m_atlasWaiting && m_atlasWaitSinceMs > 0 && m_hostSpecialMode == 2) return false;
+    const char* over = nullptr;
+    if (!NetManager::Get().IsClient() || m_hostSpecialMode != 2) over = "the host is out of it";
+    else if (isAtlas(shepard)) over = "we are in ours";
+    else for (APawn* p : m_pawns)
+        if (p != shepard && isAtlas(p) && !eb.IsPendingKill(p) && (eb.Location(p) - hostPos).Size() < 500.0f) { over = "one stands there on our screen"; break; }
+    if (m_hostSpecialMode == 2 && m_atlasWaitSinceMs == 0) { m_atlasWaitSinceMs = now; m_atlasWaitEpoch = eb.WorldEpoch(); }
+    if (!over && now - m_atlasWaitSinceMs > 60000.0) over = "60 s passed without one";
+    if (!over) {
+        if (!m_atlasWaiting) Log("SquadManager: the host is in an Atlas that isn't on our screen yet; our Shepard copy stays above its spot so ours can appear");
+        m_atlasWaiting = true;
+        return true;
+    }
+    if (m_atlasWaiting) {
+        char line[200];
+        snprintf(line, sizeof(line), "SquadManager: our Shepard copy follows the host's Atlas again after %.1f s (%s)", (now - m_atlasWaitSinceMs) / 1000.0, over);
+        Log(line);
+    }
+    m_atlasWaiting = false;
+    if (m_hostSpecialMode != 2) m_atlasWaitSinceMs = 0;   // else it stays set: one wait per special section
+    return false;
+}
+
 void SquadManager::ApplyRemoteTransforms(double now) {
     EngineBridge& eb = EngineBridge::Get();
+    YieldTick(now);   // v0.21.144
     const uint8_t me = NetManager::Get().MySlot();
     // v0.7.0: on the Normandy remote players are WalkBodies; our own Shepard is ours to walk again
     // (collision back on, so it touches its own streaming triggers).
@@ -2823,11 +3150,21 @@ void SquadManager::ApplyRemoteTransforms(double now) {
             Field<uint32_t>(pawn, Actor_Flags260) |= Actor_bCollideWorld;
             Parms::SetPhysics ph{ PHYS_Falling, {} };
             eb.Call(pawn, "SetPhysics", "Actor", &ph);
+            if (m_climbEndLogs++ < 30) {   // v0.21.83: the end of a climb (the start had its own line, capped at 30)
+                const FVector at = eb.Location(pawn);
+                char line[220];
+                snprintf(line, sizeof(line), "SquadManager: Player %d's %s climb ends at (%.0f, %.0f, %.0f); world collision back, falling (physics now %d)",
+                         slot + 1, eb.NameWithNumber(pawn).c_str(), at.X, at.Y, at.Z, Field<uint8_t>(pawn, Actor_Physics));
+                Log(line);
+            }
         }
-        eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), FRotator(s.pitch, s.yaw, s.roll),
-                                FVector(s.vel[0], s.vel[1], s.vel[2]));
+        const bool atlasWait = slot == 0 && WaitForOurAtlas(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), now);   // v0.21.149
+        const bool moved = eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2] + (atlasWait ? 600.0f : 0.0f)), FRotator(s.pitch, s.yaw, s.roll),
+                                                   FVector(s.vel[0], s.vel[1], s.vel[2]));
+        if (!atlasWait && !traversing) PuppetMoveRefused(slot, pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), moved, now);   // v0.21.92
         if (traversing) Field<uint8_t>(pawn, Actor_Physics) = PHYS_None;   // after: ApplyPuppetTransform may set walking
-        else PuppetFallWatch(slot, pawn, s.vel[2], now);                    // v0.21.8: the long fall on the other screens
+        else if (!atlasWait) PuppetFallWatch(slot, pawn, s.vel[2], now);                    // v0.21.8: the long fall on the other screens
+        if (slot != 0 && NetManager::Get().IsHost()) PuppetShapeWatch(slot, pawn, traversing, now);   // v0.21.83
         if (now < m_applyWatchUntilMs) {
             const FVector got = eb.Location(pawn);
             char line[200];
@@ -2948,6 +3285,14 @@ void SquadManager::HandleClaimResponse(const SelectSquadmateResponsePacket& p) {
     }
     if (p.success && info) m_squadLostNotice.clear();
     if (p.success) {
+        // v0.21.115 (me3-qa 003348: a claim of the squadmate we already play put up "Claimed Garrus Vakarian. Taking control...",
+        // and no possession followed to replace it): say we control it, as the possession does
+        if (info && m_possessed && EngineBridge::Get().IsLiveObject(m_possessed) && FindCompanion(p.assignedSquadmate) == m_possessed) {
+            m_possessionStatus = std::string("Controlling ") + info->name + ".";
+            GameState::Get().SetStatus(m_possessionStatus);
+            Log(std::string("SquadManager: the host accepted our claim of ") + info->name + ", whom we already control");
+            return;
+        }
         // v0.21.12 (17 Nov L4: "You take control in the next combat mission" was stale since hubs: a claimed squadmate is
         // the player's body in hubs too, 18 Oct decision)
         const char* when = m_hostInMission ? ". Taking control..."
@@ -3004,7 +3349,7 @@ void SquadManager::BroadcastVitals() {
     PlayerVitalsPacket p{};
     for (uint8_t s = 0; s < kMaxPlayers; ++s) {
         if (s != 0 && (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s))) continue;
-        APawn* pawn = PawnForSlot(s);
+        APawn* pawn = (s == 0 && NetManager::Get().IsHost()) ? HostShepardBody() : PawnForSlot(s);   // v0.21.89: not the gun
         if (!pawn) continue;
         PlayerVitalsEntry& e = p.entries[p.count++];
         e.playerIndex = s;
@@ -3023,7 +3368,8 @@ void SquadManager::BroadcastVitals() {
     }
     // v0.6.0: the squad's medi-gel and the downed host's bleed-out time.
     // v0.21.61 (me3-qa 002401): a dead Shepard's inventory reads 0 medi-gel; the squad's count stays the last one until the reload.
-    if (m_hostDowned || m_hostMedigel < 0 || !eb.IsDownOrDead(eb.PlayerPawn())) m_hostMedigel = eb.GetMedigel(eb.PlayerPawn());
+    APawn* shepBody = HostShepardBody();
+    if (shepBody && (m_hostDowned || m_hostMedigel < 0 || !eb.IsDownOrDead(shepBody))) m_hostMedigel = eb.GetMedigel(shepBody);
     p.hostMedigel = static_cast<int16_t>(std::max(-1, std::min(m_hostMedigel, 32767)));
     const float bleed = BleedOutSeconds();
     p.bleedOutTenths = bleed < 0.0f ? 0 : static_cast<uint16_t>(std::min(65535.0f, std::max(1.0f, bleed * 10.0f)));
@@ -3048,8 +3394,13 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
                     GameState::Get().SetStatus("Shepard has died. Waiting for the host to load a save...");
                     Log("SquadManager: the host's Shepard died; no revive until the host loads a save");
                 }
-            } else if (e.downed && !wasDown) GameState::Get().SetStatus("Shepard is down! Use Unity (medi-gel) from your power wheel.");
-            else if (!e.downed && wasDown && !wasDead) GameState::Get().SetStatus("Shepard is back up.");
+            // v0.21.147 (003780): a player still without a squadmate has no power wheel; it must claim one first
+            } else if (e.downed && !wasDown)
+                GameState::Get().SetStatus(m_possessed ? "Shepard is down! Use Unity (medi-gel) from your power wheel."
+                                                       : "Shepard is down! Claim a squadmate, then use Unity (medi-gel) from your power wheel.");
+            // v0.21.128 (003484): our squadmate went down while Shepard was down; Shepard is up again and can revive it
+            else if (!e.downed && wasDown && !wasDead)
+                GameState::Get().SetStatus(m_myVitals.downed ? "Shepard is back up. Wait for the host to revive you." : "Shepard is back up.");
         }
         if (e.playerIndex != me) continue;
         const bool wasDowned = m_myVitals.downed != 0;
@@ -3061,11 +3412,21 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
         // or when ours is far off (a quarter of the maximum).
         const bool first = m_vitalsAppliedFor != m_possessed;
         m_vitalsAppliedFor = m_possessed;
+        const double nowMs = EngineBridge::NowMs();
         if (e.health >= 0) {
             const float local = eb.GetHealth(m_possessed), want = std::max(1.0f, e.health);
             const bool changed = first || std::fabs(e.health - prev.health) > 1.0f;
             const float maxH = std::max(eb.GetMaxHealth(m_possessed), 1.0f);
-            if (std::fabs(local - want) > 1.0f && (changed || std::fabs(local - want) > maxH * 0.25f)) eb.SetHealth(m_possessed, want);
+            // v0.21.149 (003793: 83 here, 200 on the host for 14 s): once neither number has moved for 2 s the host's is taken too
+            if (changed || m_hpHostSinceMs <= 0) m_hpHostSinceMs = nowMs;
+            if (first || std::fabs(local - m_hpLocalLast) > 0.5f) m_hpLocalSinceMs = nowMs;
+            m_hpLocalLast = local;
+            const bool settled = !e.downed && nowMs - m_hpHostSinceMs > 2000.0 && nowMs - m_hpLocalSinceMs > 2000.0;
+            if (std::fabs(local - want) > 1.0f && (changed || settled || std::fabs(local - want) > maxH * 0.25f)) {
+                if (settled) LogDebug("SquadManager: our health stood at " + std::to_string(static_cast<int>(local)) + ", the host's at " +
+                                      std::to_string(static_cast<int>(want)) + "; the host's taken");
+                eb.SetHealth(m_possessed, want);
+            }
         }
         if (e.shields >= 0) {
             const float local = eb.GetShields(m_possessed);
@@ -3085,7 +3446,9 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
             HitFeedback(e.shields < prev.shields - 1.0f && e.health >= prev.health - 1.0f);
         if (e.downed && !wasDowned) {
             eb.SetInputLocked(true);
-            GameState::Get().SetStatus("You are down! Wait for the host to revive you.");
+            // v0.21.128 (003484: "Wait for the host to revive you" while the host's Shepard was down too): say so
+            GameState::Get().SetStatus(HostDowned() ? "You are down, and so is Shepard. You can be revived once Shepard is back up."
+                                                    : "You are down! Wait for the host to revive you.");
         } else if (!e.downed && wasDowned) {
             eb.SetInputLocked(false);
             GameState::Get().SetStatus("You have been revived.");
@@ -3235,6 +3598,9 @@ void SquadManager::HostClaimWatch(double now) {
         if (id == SquadmateID::None || !NetManager::Get().IsSlotReady(s) || cine) { m_claimMissingSince[s] = 0; continue; }
         // v0.13.0: lent to the story and still in the world (e.g. hidden for a scene): not gone.
         if (m_lend[s].active && FindCompanion(id)) { m_claimMissingSince[s] = 0; continue; }
+        // v0.21.149 (003804): Leviathan's dive sends the squad away while Shepard is in the Atlas. The player only watches then and
+        // could pick nobody else, so the claim stays; if the squadmate is still gone 4 s after the section, it is released as before
+        if (m_hostSpecialMode) { m_claimMissingSince[s] = 0; continue; }
         if (std::find(m_available.begin(), m_available.end(), id) != m_available.end()) {
             m_claimSeenThisWorld[s] = true;
             m_claimMissingSince[s] = 0;

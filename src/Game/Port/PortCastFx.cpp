@@ -516,6 +516,13 @@ void PortCastFx::HandleEnemyCast(const EnemyCastFxPacket& p) {
         how = (p.flags & kEnemyCastAtVehicle) ? "the vehicle nearest the host's aim" : "our party pawn nearest the host's aim";
     }
     if (!target) return refuse("no target for it here");
+#if ME_GAME == 1
+    // ME1 v0.21.258 (me1-qa 003129: the replayed GETH_SiegePulse at our copy of the host's Mako killed that copy, hp -1, the HUD's
+    // Mako icon hurt and the game's failure screen asked for; its projectile calls BioSiegePulseScript.OnImpact script to script, past
+    // ProcessEvent and bCanBeDamaged): an enemy's power isn't replayed at our copy of the host's vehicle; the host decides its damage
+    if (eb.IsA(reinterpret_cast<UObject*>(target), "BioVehicleBase") && !PortGame::IsOwnVehicle(reinterpret_cast<APawn*>(target)))
+        return refuse("aimed at " + eb.NameWithNumber(target) + ", our copy of the host's vehicle: its real hit would damage that copy here (the host decides it)");
+#endif
     static int s_tLogs = 0;
     if (s_tLogs < 20 && ++s_tLogs)
         Log("PortCastFx: the host enemy " + eb.NameWithNumber(copy) + "'s " + power + " aimed at " + eb.NameWithNumber(target) + " (" + how + ")");

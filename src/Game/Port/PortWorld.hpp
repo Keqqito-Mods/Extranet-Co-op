@@ -35,6 +35,9 @@ public:
     void OnPlayerJoined(uint8_t slot);
     void OnHostMapAnnounced(const std::string& map);    // client (handshake or packet)
     const std::string& HostMap() const { return m_hostMap; }
+    bool HostStreamStateOn(const char* name) const;   // v0.21.204: client: a streaming state name the host has on, on our map
+    // v0.21.166 (me2-qa 003398): host: this world's map has been announced to the clients (its transforms may go out)
+    bool HostAnnouncedThisWorld() const;
     bool SameMapAsHost() const;
     bool HostInCinematic() const { return m_hostCinematic; }
     bool LocalCinematic() const;
@@ -42,6 +45,8 @@ public:
     // v0.19.147 (the user 11 Nov ~16:25): client: "Orbiting <planet>" / "Scanning <planet>" / "Flying through <place>" from the
     // host's GalaxyState; "" when the host sent no detail (kGalaxyOn) or isn't on the map
     std::string HostGalaxyLine() const;
+    // v0.21.126: the same line for any galaxy state (PortHelm: the host's line for a client pilot)
+    static std::string GalaxyLine(uint8_t state, const std::string& cluster, const std::string& system, const std::string& planet);
     // R1.3: the first part of a host object path names a streaming level of this world that isn't loaded and visible yet
     // (logs once per level while `stillWaiting`; when the wait is over, says so and returns false).
     bool LevelStillLoading(const std::string& objectPath, bool stillWaiting);
@@ -69,6 +74,9 @@ private:
     // v0.19.118 (census N1)
     void SendStreamStates(bool force);
     void ApplyStreamStates(const WorldStreamStatesPacket& p);
+    WorldStreamStatesPacket m_hostStates{};   // v0.21.204: client: the host's last word, taken over here or not
+    double m_hostStatesMs = 0;
+    uint64_t m_hostStatesEpoch = 0;
     bool StateNameFromTriggers(const std::string& name, Sdk::FNameRaw& out, std::string& from);
     uint32_t m_streamStatesHash = 0, m_streamStatesRecvHash = 0;
     double m_streamStatesSendMs = 0, m_streamStatesFullMs = 0;

@@ -955,11 +955,22 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         if (serial < 0 || serial > 65535) { error = "serial=0..65535"; return false; }
         p.serial = static_cast<uint16_t>(serial);
         Emit(p, out);
+    } else if (name == "opseek") {
+        // path=<matinee full path> pos=<seconds> rate=<play rate> (host -> sim client; ME1 521)
+        KismetOpSeekPacket p{};
+        const std::string path = a.Str("path", "");
+        if (path.empty()) { error = "path=<matinee full path>"; return false; }
+        p.opPathHash = Fnv1a32(path.c_str());
+        p.position = static_cast<float>(a.Int("pos", 0));
+        p.playRate = static_cast<float>(a.Int("rate", 1));
+        if (p.position < 0.0f || p.position > 3600.0f) { error = "pos=0..3600"; return false; }
+        Emit(p, out);
     } else if (name == "shepardlook") {
-        // armor=<item key, e.g. i12.m3.l5> helmet=0|1 (host -> sim client; ME1 511)
+        // armor=<item key, e.g. i12.m3.l5> helmet=0|1 crew=0|1 (host -> sim client; ME1 511, crew 523)
         ShepardLookPacket p{};
         CopyToField(p.armor, a.Str("armor", ""));
         if (a.Int("helmet", 0)) p.flags |= kShepLookHelmet;
+        if (a.Int("crew", 0)) p.flags |= kShepLookCrew;
         Emit(p, out);
     } else if (name == "enemycast") {
         // v0.21.144 (G3): caster=<census id> target=<census id, 0 none> power=<PowerName> x= y= z= (host -> sim client; ME1/ME2 516)
@@ -977,6 +988,26 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         if (slot < 0 || slot > 255) { error = "slot=0..255"; return false; }
         p.slot = static_cast<uint8_t>(slot);
         CopyToField(p.text, a.Str("text", ""));
+        Emit(p, out);
+    } else if (name == "grenade") {
+        // ME1 524: op=state|blast|count|refused|arm (host -> sim client) or op=throw (client -> host). id= slot= stuck= left= x= y= z= vx= vy= vz=
+        GrenadePacket p{};
+        const std::string op = a.Str("op", "");
+        if (op == "state") p.op = GrenadeOp::State;
+        else if (op == "blast") p.op = GrenadeOp::Blast;
+        else if (op == "count") p.op = GrenadeOp::Count;
+        else if (op == "refused") p.op = GrenadeOp::Refused;
+        else if (op == "throw") p.op = GrenadeOp::Throw;
+        else if (op == "arm") p.op = GrenadeOp::Arm;
+        else { error = "op=state|blast|count|refused|throw|arm required (id= slot= stuck= left= x= y= z= vx= vy= vz=)"; return false; }
+        const int64_t id = a.Int("id", 1), slot = a.Int("slot", 0), stuck = a.Int("stuck", 0), left = a.Int("left", -1);
+        if (id < 0 || id > 255 || slot < 0 || slot > 3 || stuck < 0 || stuck > 1 || left < -1 || left > 100) { error = "id=0..255 slot=0..3 stuck=0|1 left=-1..100"; return false; }
+        p.id = static_cast<uint8_t>(id);
+        p.slot = static_cast<uint8_t>(slot);
+        p.stuck = static_cast<uint8_t>(stuck);
+        p.left = static_cast<int8_t>(left);
+        p.pos[0] = a.Float("x", 0.0f); p.pos[1] = a.Float("y", 0.0f); p.pos[2] = a.Float("z", 0.0f);
+        p.vel[0] = a.Float("vx", 0.0f); p.vel[1] = a.Float("vy", 0.0f); p.vel[2] = a.Float("vz", 0.0f);
         Emit(p, out);
     } else if (name == "makogunner") {
         // v0.20.113 (ME1 D2): the Mako gunner seat. op=aim|take|leave (client -> host) or op=state slot=<gunner, 255 none>

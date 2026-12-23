@@ -52,6 +52,7 @@ public:
 
     struct Stats {
         int tracked = 0, unmatched = 0, orphaned = 0;
+        int liveEnemies = 0, squadmates = 0;   // v0.21.82: of tracked (client), live non-squad pawns and host-run squadmates
         uint32_t reportsSent = 0, reportsApplied = 0;
     };
     Stats GetStats() const { return m_stats; }
@@ -94,6 +95,8 @@ private:
     std::unordered_map<uint32_t, APawn*> BuildLocalIndex();
     bool FactoryKey(APawn* pawn, std::string& key);   // v0.7.0: spawner-based identity (item 19)
     void RebindOrphans(std::unordered_map<uint32_t, APawn*>& local, double now);   // client fallback
+    std::unordered_set<uint32_t> m_rebindClassLogged;   // v0.21.143: pairs refused for their class, logged once
+    int m_rebindClassLogs = 0;
 
     // Host
     void HostTick(double now);
@@ -203,6 +206,8 @@ private:
         bool killedLocally = false;
         double unmatchedSince = 0;                       // v0.7.0: no local pawn with this id
         bool ragdoll = false;                            // v0.7.0 item 20: host enemy is in PHYS_RigidBody
+        bool hidden = false;                             // v0.21.139: hidden on the host (EnemyFlags::Hidden)
+        double hiddenHereMs = 0;                         // v0.21.139: since when ours is hidden while the host's is shown
         bool ragdolledByUs = false;                      // we called InitRagdoll on our copy to match
         float fxHealth = -1, fxShields = -1;             // v0.18.8b (22c C1): the host's numbers when we last played a hit
         double hitFxMs = 0;
@@ -218,6 +223,7 @@ private:
     std::unordered_map<APawn*, uint32_t> m_targetSave;    // v0.18.0 (P3.2): hidden orphans' selection flags, restored when shown
     void SetTargetableHere(APawn* pawn, bool on);
     int m_hiddenCollideLogs = 0;   // v0.18.22 (S12.3)
+    int m_shownLogs = 0;           // v0.21.139 (003650)
     int m_goneKillLogs = 0;        // v0.18.53 (D5)
     std::unordered_map<uint32_t, double> m_dmgLogMs;      // v0.18.0 (P3.3): one damage line per enemy per 5 s
     bool DamageLogDue(uint32_t id);

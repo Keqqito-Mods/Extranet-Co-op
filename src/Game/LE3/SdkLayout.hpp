@@ -104,7 +104,28 @@ constexpr uint32_t Actor_bJustTeleported = 0x00000800;
 constexpr size_t Pawn_Controller    = 0x0374;
 constexpr size_t Pawn_NextPawn      = 0x037C;
 constexpr size_t Pawn_Mesh          = 0x03F4;
+// v0.21.83 (15 Dec people session: players' squadmates drawn 4-5 ft up on the host): Engine_classes.h APawn.CylinderComponent 0x3FC,
+// UPrimitiveComponent.Translation 0x1E0 (FVector), UCylinderComponent.CollisionHeight 0x224
+constexpr size_t Pawn_CylinderComponent = 0x03FC;
+constexpr size_t Primitive_Translation  = 0x01E0;
+constexpr size_t Cylinder_CollisionHeight = 0x0224;
+constexpr size_t Cylinder_CollisionRadius = 0x0228;   // v0.21.144: UCylinderComponent.CollisionRadius (Engine_classes.h)
+static_assert(Cylinder_CollisionRadius == Cylinder_CollisionHeight + 4, "UCylinderComponent: CollisionHeight then CollisionRadius");
+// v0.21.85 (me3-qa 003073, note 3 'floating'): BioPawn.MeshTranslationOffset / DesiredMeshTranslationOffset (FVector, transient;
+// SFXGame_classes.h ABioPawn 0x0A54 / 0x0A60), the native mesh offset (SetMeshTranslationOffset, SFXGame.txt #12155)
+constexpr size_t BioPawn_MeshTranslationOffset = 0x0A54;
+constexpr size_t BioPawn_DesiredMeshTranslationOffset = 0x0A60;
+static_assert(BioPawn_DesiredMeshTranslationOffset == BioPawn_MeshTranslationOffset + 0xC, "BioPawn: the two mesh offsets");
+// v0.21.87 (probe downcopy's hold): SFXAI_Core.m_bCanResurrect (SFXGame_classes.h ASFXAI_Core 0x0828, bit 0x00400000; default True).
+// SFXAICmd_Fallen (SFXGame.txt #23269) waits only while IsInCombat() and then resurrects a downed henchman, unless this is off.
+constexpr size_t SFXAICore_Flags828 = 0x0828;
+constexpr uint32_t SFXAICore_bCanResurrect = 0x00400000;
+static_assert(Pawn_CylinderComponent == Pawn_Mesh + 8, "APawn: Mesh then CylinderComponent");
 constexpr size_t Pawn_InvManager    = 0x0414;      // AInventoryManager*
+// v0.21.123 (003496): AController* LastHitBy (Engine_classes.h APawn 0x040C); SFXModule_Damage.ProcessHit sets it to the
+// instigator when a hit lands on a pawn that lives on (SFXGame.txt #10761)
+constexpr size_t Pawn_LastHitBy     = 0x040C;
+static_assert(Pawn_LastHitBy + 8 == Pawn_InvManager, "APawn LastHitBy sits 8 bytes before InvManager");
 // v0.18.110 (user decision D1, 10 Nov: a client's heavy-weapon pickup goes to its own squadmate): SFXGame_classes.h
 // ASFXWeaponFactory.WeaponClass (UClass*); SFXWeaponFactory.Used (SFXGame.txt #48013) spawns it for an SFXPawn_Player only
 constexpr size_t WeaponFactory_WeaponClass = 0x03AC;
@@ -197,6 +218,14 @@ static_assert(DamagePlayer_MIC_Bleedout == DamagePlayer_CE_BleedOut + 8, "SFXMod
 static_assert(DamagePlayer_BleedoutVFXInterpSpeed == DamagePlayer_InitialBleedoutPct + 4, "SFXModule_DamagePlayer layout");
 constexpr size_t BioPawn_FlagsE1C   = 0x0E1C;
 constexpr uint32_t BioPawn_bMin1Health = 0x02000000; // health cannot drop below 1 (client enemy puppets)
+// v0.21.114 (me3-qa 003337): BioPawn.ModifyDamage (SFXGame.txt #11369) refuses all damage while InGodMode(), m_bPlotProtected,
+// !bCanBeDamaged or the pawn's PhysicsVolume.bNeutralZone
+constexpr uint32_t BioPawn_bPlotProtected = 0x08000000;   // in FlagsE1C (SFXGame_classes.h ABioPawn 0x0E1C [0x08000000])
+constexpr size_t Actor_PhysicsVolume = 0x01C8;           // APhysicsVolume* (Engine_classes.h AActor 0x01C8)
+constexpr size_t PhysicsVolume_Flags300 = 0x0300;
+constexpr uint32_t PhysicsVolume_bNeutralZone = 0x00000200;   // Engine_classes.h APhysicsVolume 0x0300 [0x00000200]
+constexpr size_t Controller_Flags47C = 0x047C;
+constexpr uint32_t Controller_bGodMode = 0x00000002;     // Engine_classes.h AController 0x047C [0x00000002]
 constexpr size_t BioPawn_FlagsE20   = 0x0E20;
 constexpr uint32_t BioPawn_bIsDead  = 0x00000200;
 constexpr uint32_t BioPawn_bIsDowned = 0x00000100;   // SFXGame_classes.h ABioPawn.bIsDowned (MP downed state)
@@ -217,6 +246,17 @@ constexpr size_t GameModeManager_CurrentMode = 0x00A8;   // EGameModes: 0 Defaul
 constexpr int kGameModeConversation = 7;                 // v0.18.2 (SFXGame_classes.h EGameModes)
 constexpr int kGameModeCinematic = 8;
 constexpr int kGameModeGUI = 9;
+// v0.21.83 (15 Dec people session, Sur'Kesh): GameMode_Movie. Script turns it on only in BioSeqAct_MovieBink.Activated and off in its
+// Deactivated (SFXGame.txt #17464/#17467; SFXGUI_SplashScreen.Initialize also turns it off); the native loading movie uses the
+// specifier 'LoadingMovie' (SFXGameModeMovie.ActivateSpecifier, #28776). SFXGame_classes.h USFXGameModeBase.bIsActive (0xD0 bit 2),
+// USFXGameModeMovie.bLoadingMovie (0xD8 bit 1), USFXEngine.LoadMovieManager (0xD98).
+constexpr int kGameModeMovie = 10;
+constexpr size_t GameModeBase_Flags = 0x00D0;
+constexpr uint32_t GameModeBase_bIsActive = 0x00000002;
+constexpr size_t GameModeMovie_Flags = 0x00D8;
+constexpr uint32_t GameModeMovie_bLoadingMovie = 0x00000001;
+constexpr size_t SFXEngine_LoadMovieManager = 0x0D98;
+static_assert(GameModeBase_Flags == GameModeBase_Bindings + 0x28, "SFXGame_classes.h USFXGameModeBase: Bindings 0xA8 (0x10) ... flags 0xD0");
 
 // --- SFXGame.SFXPowerManager / SFXPowerCustomActionBase -----------------------------
 constexpr size_t PowerManager_Powers = 0x0060;     // TArray<USFXPowerCustomActionBase*>
@@ -1061,6 +1101,18 @@ static_assert(offsetof(SelectEntry, pConvCont) == 0x04, "SelectEntry layout");
 struct SelectInterrupt { uint32_t bParagon; void* pConvCont; };         // BioSFHandler_Conversation.SelectInterrupt
 static_assert(offsetof(SelectInterrupt, pConvCont) == 0x04, "SelectInterrupt layout");
 struct BoolReturn { uint32_t ReturnValue; };
+// v0.21.83: SFXGameModeManager.DisableMode(EGameModes mode, optional Name ModeSpecifier), an event (SFXGame_f_structs.h
+// USFXGameModeManager_eventDisableMode_Parms: mode 0x0, ModeSpecifier 0x4; the local GameMode at 0x10, the spare bytes cover it)
+struct GameModeDisable { uint8_t mode; uint8_t pad[3]; FNameRaw ModeSpecifier; uint8_t locals[0x10]; };
+// v0.21.85: BioPawn.SetMeshTranslationOffset(Vector NewOffset, bool bForce), final native (SFXGame_f_structs.h
+// ABioPawn_execSetMeshTranslationOffset_Parms: NewOffset 0x0, bForce 0xC)
+struct SetMeshTranslationOffset { FVectorRaw NewOffset; uint32_t bForce; };
+static_assert(sizeof(SetMeshTranslationOffset) == 0x10, "SetMeshTranslationOffset parms");
+// v0.21.85: PrimitiveComponent.SetTranslation(Vector NewTranslation), native (Engine_f_structs.h
+// UPrimitiveComponent_execSetTranslation_Parms: NewTranslation 0x0)
+struct SetTranslation { FVectorRaw NewTranslation; };
+static_assert(sizeof(SetTranslation) == 0xC, "SetTranslation parms");
+static_assert(offsetof(GameModeDisable, ModeSpecifier) == 0x04, "DisableMode parms");
 // v0.18.122: BioPlanet.OnSystemScan(Object oScanInstigator, Vector vScanOrigin) (SFXGame_f_structs.h UBioPlanet_eventOnSystemScan_Parms;
 // its locals follow at 0x14, the spare bytes cover them)
 struct PlanetOnSystemScan { void* oScanInstigator; FVectorRaw vScanOrigin; uint8_t locals[0x24]; };

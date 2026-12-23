@@ -257,6 +257,42 @@ void MissionIntro::ProbeTeamSelect(const std::string& args) {
     }
     if (!gui) { Log("MissionIntro: no open squad selection screen (SFXGUI_TeamSelect)"); return; }
     if (Lower(cmd) == "pick") { Pick(gui, a, b); return; }
+    // v0.21.80 (me3-qa 002966, B.7: "pick" sets the plot bools and calls ExitScreen, which no player can do and which never
+    // reaches the hold): "confirm [a] [b]" answers the screen's confirm box with Accept as the A button does. The screen's
+    // Party is set to the named squadmates first (else it keeps the screen's own pick); our hold sees it as it sees a
+    // player's (our probe runs inside our tick, where the hook lets our own calls pass), then FinalizeParty runs with its answer.
+    if (Lower(cmd) == "confirm") {
+        EngineBridge& eb = EngineBridge::Get();
+        auto& party = Field<TArray<int32_t>>(gui, TeamSelect_Party);
+        if (!a.empty()) {
+            const std::vector<Ident> idents = ReadIdents(gui);
+            int32_t want[2] = { -1, -1 };
+            int n = 0;
+            for (const std::string& w : { Lower(a), Lower(b) }) {
+                if (w.empty()) continue;
+                for (const Ident& id : idents)
+                    if (Lower(eb.FNameToString(id.tag)).find(w) != std::string::npos && n < 2 && id.id != want[0]) { want[n++] = id.id; break; }
+            }
+            if (n == 0) { Log("MissionIntro: teamselect confirm: no identity tag contains '" + a + "' or '" + b + "'"); return; }
+            // v0.21.81 (me3-qa 002970: the screen opens with an empty Party, capacity 0): the screen's own pick, as Flash calls
+            // it when the player picks two: ExSelectParty fills Party and opens the game's confirm box (ConfirmParty), whose
+            // Accept the player presses; that Accept reaches FinalizeParty through the hook, so the hold sees it
+            Parms::ExSelectParty sp{ want[0], want[1] };
+            const bool picked = eb.Call(gui, "ExSelectParty", "SFXGUI_TeamSelect", &sp);
+            Log("MissionIntro: teamselect confirm " + a + (b.empty() ? "" : " " + b) + ": ExSelectParty(" + IdentName(want[0]) + ", " + IdentName(want[1]) +
+                ") " + (picked ? "called" : "FAILED") + "; Party now " + std::to_string(party.Count) +
+                "; the game's confirm box is up: press its Accept key (or 'teamselect confirm' with no names answers it here)");
+            return;
+        }
+        if (!party.Data || party.Count == 0) { Log("MissionIntro: teamselect confirm: the screen's Party is empty (name the squad: teamselect confirm <a> <b>)"); return; }
+        Parms::FinalizeParty f{ 1u, 0 };
+        OnFinalizeParty(gui, f);
+        const bool ok = eb.Call(gui, "FinalizeParty", "SFXGUI_TeamSelect", &f);
+        Log("MissionIntro: teamselect confirm: Party [" + std::to_string(party.Count > 0 && party.Data ? party.Data[0] : -1) + " " +
+            std::to_string(party.Count > 1 && party.Data ? party.Data[1] : -1) + "]; FinalizeParty(" + (f.bAPressed ? "Accept" : "Cancel, held") +
+            ") " + (ok ? "called" : "FAILED"));
+        return;
+    }
     if (Lower(cmd) == "follow") {                // v0.14.0 (F3, single PC with `sim client 1`): as if we had loaded the chapter save
         if (!NetManager::Get().IsClient()) { Log("MissionIntro: teamselect follow: client only (sim client 1)"); return; }
         m_client = ClientState::AtScreen;
@@ -461,6 +497,41 @@ void MissionIntro::StartWithout() {
     std::string who;
     EveryoneReady(&who);
     Log("MissionIntro: the host starts without waiting (" + who + ")" + (m_held ? "" : "; its next confirm launches"));
+}
+
+void MissionIntro::ProbeIntro(const std::string& args) {
+    std::istringstream in(args);
+    std::string cmd, opt;
+    in >> cmd >> opt;
+    cmd = Lower(cmd);
+    NetManager& net = NetManager::Get();
+    auto status = [&]() {
+        const char* hs = m_host == HostState::Idle ? "idle" : m_host == HostState::WaitSave ? "waiting for a save" :
+                         m_host == HostState::Holding ? "holding" : "launched";
+        std::string line = "MissionIntro: intro status: " + std::string(net.IsHost() ? "host" : net.IsClient() ? "client" : "no session") +
+                           ", host state " + hs + ", squad " + (m_held ? "held [" + IdentName(m_heldIds[0]) + " " + IdentName(m_heldIds[1]) + "]" : std::string("not held"));
+        if (m_held && m_heldSinceMs > 0) line += " for " + std::to_string(static_cast<int>((EngineBridge::NowMs() - m_heldSinceMs) / 1000.0)) + " s";
+        line += std::string(", start without them ") + (m_canStartWithout ? "offered" : "not offered") + (m_startWithout ? " (pressed)" : "");
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            if (!net.IsSlotReady(s)) continue;
+            line += "; slot " + std::to_string(s + 1) + ": " + (m_reported[s] ? ProgressName(m_progress[s]) : "no report yet");
+        }
+        if (net.IsClient()) line += "; client intro " + std::string(ClientIntroBusy() ? "busy" : "idle") + (m_cover ? ", squad screen covered" : "");
+        Log(line);
+    };
+    if (cmd.empty() || cmd == "status") { status(); return; }
+    if (cmd == "startwithout") {
+        if (!net.IsHost()) { Log("MissionIntro: intro startwithout: host only"); return; }
+        if (!m_canStartWithout && Lower(opt) != "force") {
+            Log("MissionIntro: intro startwithout: the button isn't offered yet (held 30 s first; 'force' skips this)");
+            status();
+            return;
+        }
+        if (m_host != HostState::Holding) { Log("MissionIntro: intro startwithout: not holding, nothing to start"); status(); return; }
+        StartWithout();                          // the overlay button's own call
+        return;
+    }
+    Log("MissionIntro: intro status | intro startwithout [force]");
 }
 
 void MissionIntro::ReleaseHeld(const char* why) {

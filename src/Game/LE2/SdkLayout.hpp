@@ -174,6 +174,14 @@ static_assert(SFXWeapon_MagSizeValue == 0x400 + 0x20 && SFXWeapon_AmmoUsedCount 
 
 // --- SFXGame.BioPlayerController / SFXGameModeManager (SFXGame_classes.h) ------------------------------------
 constexpr size_t BioPC_GameModeManager2 = 0x0A68;  // USFXGameModeManager*
+// v0.21.177 (me2-qa 003445): USFXGameModeManager.GameModes (0x70, indexed by EGameModes) / CurrentMode (0xB8); USFXGameModeBase
+// bIsActive (0xC8 bit 0x2) / Priority (0xCC) (LE2 SDK SFXGame_classes.h)
+constexpr size_t GameModeMgr_Modes = 0x0070;
+constexpr size_t GameModeMgr_CurrentMode = 0x00B8;
+constexpr size_t GameModeBase_Flags = 0x00C8;
+constexpr uint32_t GameModeBase_bIsActive = 0x2u;
+constexpr size_t GameModeBase_Priority = 0x00CC;
+static_assert(GameModeMgr_Modes == 0x70 && GameModeMgr_CurrentMode == 0xB8 && GameModeBase_Flags == 0xC8 && GameModeBase_Priority == 0xCC, "SFXGameModeManager layout (LE2)");
 constexpr size_t BioPC_bMine = 0x0B85;             // v0.21.3: byte bMine (CPF_Input, `Button bMine`, PC_VehicleMine; SFXGame_classes.h LE2)
 static_assert(BioPC_bMine > BioPC_GameModeManager2, "BioPlayerController.bMine (LE2)");
 // v0.21.4 (me2-qa 001369: the mine button was cleared 15 ms in): SFXVehicleHover's mining state and SFXMiningNode (SFXGame_classes.h,
@@ -222,6 +230,20 @@ static_assert(GalaxyCam_SelectedPlanet - GalaxyCam_CenterObject == 0x38, "BioCam
 constexpr size_t GalaxyCam_DepotObject       = 0x0488;
 static_assert(GalaxyCam_DepotObject - GalaxyCam_SelectedObject == 0x40, "BioCameraBehaviorGalaxy depot (LE2)");
 constexpr size_t SFXInventoryManager_CurrentFuel = 0x0320;
+// v0.21.130 (me2-qa, the 15 Dec #2 repro: probe galaxy cluster|stick|state; SDK LE2 SFXGame_classes.h UBioCameraBehaviorGalaxy,
+// UBioSFHandler_GalaxyMap / _PCGalaxyMap): the ship's wanted direction and speed, the selected cluster/system, the system's relay;
+// the handler's left stick (the gamepad path, BioSFHandler_GalaxyMap.HandleInputEvent #18374) and the PC handler's mouse flags
+constexpr size_t GalaxyCam_ShipDesiredDirection = 0x03CC;   // FVector
+constexpr size_t GalaxyCam_SelectedCluster      = 0x0450;
+constexpr size_t GalaxyCam_SelectedSystem       = 0x0458;
+constexpr size_t GalaxyCam_MassRelayObject      = 0x0478;
+constexpr size_t GalaxyCam_ShipMovementSpeed    = 0x0518;   // float m_fShipCurrentMovementSpeed
+static_assert(GalaxyCam_SelectedSystem - GalaxyCam_SelectedObject == 0x10 && GalaxyCam_MassRelayObject + 0x10 == GalaxyCam_DepotObject &&
+              GalaxyCam_ShipMovementSpeed + 0x20 == GalaxyCam_CurrentState, "BioCameraBehaviorGalaxy ship (LE2)");
+constexpr size_t GalaxyHandler_LeftStickX = 0x00A0;   // float (UBioSFHandler_GalaxyMap)
+constexpr size_t GalaxyHandler_LeftStickY = 0x00A4;
+constexpr size_t PCGalaxyHandler_Flags    = 0x00AC;   // UBioSFHandler_PCGalaxyMap: bMoveToMouse 0x1, bMouseMovementEnabled 0x2
+static_assert(GalaxyHandler_LeftStickY == GalaxyHandler_LeftStickX + 4 && PCGalaxyHandler_Flags == 0x00AC, "BioSFHandler_GalaxyMap (LE2)");
 // v0.21.69 (D2, StateNetLE2 obj.*; SDK LE2 Engine_classes.h AActor, SFXGame_classes.h): AActor.ActorType (UBioBaseComponent*),
 // ABioArtPlaceable.m_oBehavior (UBioArtPlaceableBehavior*), UBioArtPlaceableType.m_nmDestroyedState (FName),
 // UBioArtPlaceableBehavior.m_nmLastState (FName, transient). BioArtPlaceable.IsDestroyed (SFXGame.txt #2660) compares the last two.
@@ -350,6 +372,8 @@ static_assert(GameEffect_Category == 0x0070 && GameEffect_DurationType == 0x0090
 constexpr size_t SFXModule_Owner = 0x0060;                   // AActor* (CPF_Transient)
 constexpr size_t SelectionModule_Flags = 0x00A4;             // USFXSelectionModule bits
 constexpr uint32_t SelectionModule_bTargetable = 0x00000001;
+constexpr size_t SimpleUse_UseRange = 0x00B8;                // float fUseRange (USFXSimpleUseModule; v0.21.190 cooptest use)
+static_assert(SimpleUse_UseRange == 0x00B8, "SDK LE2 USFXSimpleUseModule.fUseRange");
 constexpr size_t TreasureUse_ResourcePercent = 0x00BC;       // int (0: taken)
 constexpr size_t TreasureUse_TreasureType = 0x00C0;          // byte ETreasureType: 0 ammo, 1 medi-gel, 2 credits, 3 eezo,
                                                              // 4 palladium, 5 iridium, 6 platinum, 7 probes
@@ -368,6 +392,11 @@ static_assert(BlackScreen_CurrentAlpha == 0x00AC && BlackScreen_DisplayMode == 0
 // through its native input delegate; FinalizeParty(true) sets the InParty plot bools and ExitScreen()s, false is the
 // game's own Cancel (oPanel.InvokeMethod("CancelSelection")).
 constexpr size_t SFHandler_Panel = 0x0080;                   // UBioSFPanel*
+// v0.21.175 (me2-qa 003438): UBioSFManager.m_lstPanels / m_FocusPanel (Engine_classes.h LE2), UBioSFPanel.nmTag
+constexpr size_t SFManager_Panels = 0x00A8;                  // TArray<UBioSFPanel*>
+constexpr size_t SFManager_FocusPanel = 0x0108;              // UBioSFPanel*
+constexpr size_t SFPanel_Tag = 0x013C;                       // FName nmTag
+static_assert(SFManager_Panels == 0x00A8 && SFManager_FocusPanel == 0x0108 && SFPanel_Tag == 0x013C, "BioSFManager/BioSFPanel layout (LE2)");
 constexpr size_t PartySelect_MemberInfo = 0x009C;            // TArray<FPartySelectMemberInfo>
 constexpr size_t PartySelect_Member1 = 0x010C;               // int m_nPartyMember1
 constexpr size_t PartySelect_Member2 = 0x0110;               // int m_nPartyMember2
@@ -403,8 +432,16 @@ constexpr size_t Conversation_ResRefID = 0x0320;
 constexpr size_t BioPC_PlayerSelection = 0x0A80;           // UBioPlayerSelection* m_oPlayerSelection (ABioPlayerController; v0.19.1 R3)
 constexpr size_t PlayerSelection_CurrentTarget = 0x0070;   // AActor* m_oCurrentSelectionTarget
 constexpr size_t Conversation_Owner    = 0x02C0;           // AActor* m_pConversationOwner (v0.19.1 R3: who the scene is with)
+constexpr size_t Conversation_Player   = 0x02C8;           // AActor* m_pConversationPlayer (v0.21.134: its Controller must be a BioPlayerController)
+static_assert(Conversation_Player == Conversation_Owner + 8, "SDK LE2 UBioConversation m_pConversationPlayer");
 constexpr size_t Conversation_Speaker  = 0x02D0;           // AActor* m_pSpeaker
+constexpr size_t Conversation_PrevSpeaker = 0x02D8;        // AActor* m_oPreviousSpeaker (v0.21.178, LE2 SDK SFXGame_classes.h)
 constexpr size_t Conversation_Listener = 0x02E0;           // AActor* m_pListener
+constexpr size_t Conversation_SpeakerList = 0x00D8;        // TArray<FBioDialogSpeaker> m_SpeakerList (v0.21.137: probe convinfo, JunCvL 003227)
+constexpr size_t DialogSpeaker_Size = 0x10;                 // FBioDialogSpeaker: FName sSpeakerTag +0x00, AActor* aSpeaker +0x08 (transient)
+constexpr size_t DialogSpeaker_Actor = 0x08;
+constexpr size_t Conversation_ExtraParticipants = 0x01A8; // TArray<ABioPawn*> m_aExtraParticipants
+static_assert(Conversation_SpeakerList == 0xD8 && DialogSpeaker_Size == 0x10 && Conversation_ExtraParticipants == 0x1A8, "SDK LE2 BioConversation m_SpeakerList");
 constexpr size_t Conversation_CurrentEntry = 0x0324;
 constexpr size_t Conversation_SelectedReply = 0x032C;
 constexpr size_t Conversation_CurrentReply = 0x0330;
@@ -431,12 +468,16 @@ constexpr size_t BioWorldInfo_WorldStreamingStates = 0x0840;
 constexpr size_t WorldStreamingState_Name  = 0x0000;
 constexpr size_t WorldStreamingState_Flags = 0x0008;
 constexpr size_t WorldStreamingState_Size  = 0x000C;
+constexpr size_t BioTriggerStream_TierInfo = 0x02E4;       // UBioTierInfo* (v0.21.196)
+constexpr size_t BioTierInfo_Flags = 0x007C;               // Enabled 0x1, IsFloor 0x2, IsGlobal 0x4 (SDK LE2 UBioTierInfo)
+constexpr uint32_t BioTierInfo_Enabled = 0x1, BioTierInfo_IsGlobal = 0x4;
 constexpr size_t BioTriggerStream_StreamingStates = 0x02CC;
 constexpr size_t BioStreamingState_StateName = 0x0040;
 constexpr size_t BioStreamingState_VisibleChunkNames = 0x0010;   // v0.21.75: TArray<FName> (SFXGame_structs.h LE2 FBioStreamingState)
 constexpr size_t BioStreamingState_Size      = 0x005C;
 static_assert(BioWorldInfo_WorldStreamingStates == 0x840 && BioTriggerStream_StreamingStates == 0x2CC && BioStreamingState_Size == 0x5C,
               "SDK LE2 BioWorldInfo / BioTriggerStream streaming states");
+static_assert(BioTriggerStream_TierInfo == 0x2E4 && BioTierInfo_Flags == 0x7C, "SDK LE2 ABioTriggerStream.TierInfo / UBioTierInfo flags");
 // v0.19.117 (squad menu power pictures): USFXPower.Ranks (TArray<FRankInfo>, 0x10 each: Icon, Name, Description, UnlockBlurb;
 // SFXGame_classes/structs.h LE2); a rank's Icon is a frame of GUI_SF_RecordScreen.RecordScreen's icon sprite
 constexpr size_t Power_Ranks = 0x00A0;
@@ -486,6 +527,13 @@ static_assert(KeyBind_Flags + 4 == KeyBind_PackedStride, "FKeyBind (LE2)");
 constexpr size_t ActorFactory_SpawnPoints = 0x010C;        // TArray<AActor*> (USeqAct_ActorFactory, base of SFXSeqAct_AIFactory)
 constexpr size_t ActorFactory_SpawnCount = 0x0158;         // int
 constexpr size_t ActorFactory_SpawnedCount = 0x0164;       // int
+// v0.21.114 (n18, me2-qa 002794): USeqAct_ActorFactory flags at 0x16C (bEnabled 0x1, bIsSpawning 0x2, bCheckSpawnCollision 0x4) and
+// USFXSeqAct_AIFactory flags at 0x18C (bTestSpawnVisibility 0x4, bAbortOnFailSpawn 0x8); SDK LE2 Engine_classes.h / SFXGame_classes.h
+constexpr size_t ActorFactory_Flags16C = 0x016C;
+constexpr uint32_t ActorFactory_bIsSpawning = 0x2, ActorFactory_bCheckSpawnCollision = 0x4;
+constexpr size_t AIFactory_Flags18C = 0x018C;
+constexpr uint32_t AIFactory_bTestSpawnVisibility = 0x4, AIFactory_bAbortOnFailSpawn = 0x8;
+static_assert(ActorFactory_SpawnedCount + 8 == ActorFactory_Flags16C && AIFactory_Flags18C == 0x18C, "SeqAct_ActorFactory / SFXSeqAct_AIFactory flags (LE2)");
 // --- Stage 1 run 4 probes (v0.16.8; Engine_classes.h / SFXGame_classes.h / SFXGame_structs.h, LE2) ---------------
 constexpr size_t SeqObj_ParentSequence = 0x0070;           // USequence* (USequenceObject)
 // v0.19.88 (000800: a host movie ForceActivateInput'd on a client never ran): USequence's op lists (LE2 SDK Engine_classes.h)
@@ -594,6 +642,10 @@ constexpr size_t SeqVarLink_LinkDesc   = 0x0010;           // FString
 constexpr size_t SeqVarObject_ObjValue = 0x00AC;           // UObject* (USeqVar_Object)
 constexpr size_t Interp_InterpData     = 0x0144;           // UInterpData* (USeqAct_Interp)
 constexpr size_t Interp_Position       = 0x0158;           // float
+constexpr size_t Interp_PlayRate       = 0x0154;           // float (v0.21.202: probe hammer chase; Engine_classes.h USeqAct_Interp)
+constexpr size_t Interp_Flags170       = 0x0170;           // bIsPlaying 0x1, bPaused 0x2
+constexpr size_t SeqVarFloat_FloatValue = 0x0090;          // float (USeqVar_Float)
+static_assert(Interp_PlayRate + 4 == Interp_Position && Interp_Flags170 == Interp_Position + 0x18, "USeqAct_Interp (LE2)");
 constexpr size_t InterpData_InterpGroups = 0x0090;         // TArray<UInterpGroup*> (UInterpData)
 constexpr size_t Actor_Base            = 0x01A0;           // AActor*
 // v0.19.116 (probe pets): AActor.Owner / Instigator (Engine_classes.h LE2)
@@ -621,6 +673,8 @@ constexpr uint32_t Sequence_bEnabled   = 0x00000002;
 constexpr size_t SeqInputLink_LinkedOp = 0x0018;           // USequenceOp* (FSeqOpInputLink)
 constexpr size_t SeqActRemote_EventName = 0x0110;          // FName (USeqAct_ActivateRemoteEvent)
 constexpr size_t SeqEvtRemote_EventName = 0x0138;          // FName (USeqEvent_RemoteEvent)
+constexpr size_t SeqEventTouch_TouchedList = 0x0148;     // v0.21.162: TArray<AActor*> TouchedList (USeqEvent_Touch, Engine_classes.h LE2)
+static_assert(SeqEventTouch_TouchedList == 0x148, "SDK LE2 SeqEvent_Touch.TouchedList");
 static_assert(SeqInputLink_LinkedOp + 0x10 == SeqInputLink_Flags, "LinkedOp, QueuedActivations, ActivateDelay, flags (LE2)");
 static_assert(SeqEvent_TriggerCount == 0x0110 && SeqEvent_Originator == 0x00FC, "SequenceEvent fields (LE2)");
 // The names the shared port modules use (each port game defines them).
@@ -726,6 +780,8 @@ struct LevelUpIndexFloat { int32_t nPowerIndex; float ReturnValue; };           
 static_assert(offsetof(LevelUpIndexFloat, ReturnValue) == 0x04, "SFXPowerLevelUpHelper.GetCurrentRank layout (LE2)");
 struct FloatReturn { float ReturnValue; };                                          // BioPawn.GetCurrentHealth/GetCurrentShields/GetMaxHealth
 struct NameReturn { FNameRaw ReturnValue; };                                        // Object.GetStateName
+struct IsTimerActive { FNameRaw inTimerFunc; void* inObj; uint32_t ReturnValue; uint8_t pad[0x2C]; };   // v0.21.201: AActor_execIsTimerActive_Parms
+static_assert(offsetof(IsTimerActive, inObj) == 0x8 && offsetof(IsTimerActive, ReturnValue) == 0x10, "IsTimerActive layout (LE2)");
 // ABioPlayerController_execSquadOrderUsePower_Parms (native, no return): name, pawn, queue, indicator, target.
 struct SquadOrderUsePower { FNameRaw nmPower; void* pPawn; int32_t nQueue; uint32_t bShowIndicator; void* pDesiredTarget; };
 static_assert(offsetof(SquadOrderUsePower, pPawn) == 0x08 && offsetof(SquadOrderUsePower, nQueue) == 0x10 &&
@@ -789,6 +845,14 @@ static_assert(offsetof(ReplyStyle, ReturnValue) == 0x04, "GetReplyGUIStyle layou
 struct Revive { void* User; };                                                      // ASFXPawn_Henchman_execRevive_Parms (-> Resurrect(1.0, FALSE))
 // ASFXDoor_eventSetDoorState_Parms: ToState byte, User at 4 (pack 4), bInstantTransition at 0xC.
 struct SetDoorState { uint8_t ToState; uint8_t pad[3]; void* User; uint32_t bInstantTransition; };
+struct DoorOnUse { void* User; };   // v0.21.126: ASFXDoor_execOnUse_Parms (SFXGame_f_structs.h, LE2)
+static_assert(sizeof(DoorOnUse) == 0x08, "DoorOnUse layout (LE2)");
+// v0.21.186: UBioSeqAct_SkillGame_Base_execOnSuccess_Parms (SFXGame_f_structs.h, LE2): int nRemainingResources
+struct SkillGameSuccess { int32_t nRemainingResources; };
+static_assert(sizeof(SkillGameSuccess) == 0x04, "SkillGameSuccess layout (LE2)");
+// v0.21.126: USFXSeqAct_ChooseLoadoutBase_execCharacterMenuHandler_Parms (SFXGame_f_structs.h, LE2): bAPressed false = Exit (m_bFinished)
+struct ChooseLoadoutMenu { uint32_t bAPressed; int32_t nContext; };
+static_assert(sizeof(ChooseLoadoutMenu) == 0x08, "ChooseLoadoutMenu layout (LE2)");
 static_assert(offsetof(SetDoorState, User) == 0x04 && offsetof(SetDoorState, bInstantTransition) == 0x0C, "SetDoorState layout (LE2)");
 // v0.19.0 co-op loop (Engine_f_structs.h / SFXGame_f_structs.h, LE2)
 struct SetRotation { FRotatorRaw NewRotation; uint32_t ReturnValue; };             // AActor_execSetRotation_Parms
@@ -874,6 +938,8 @@ struct CheckActivate { void* InOriginator; void* InInstigator; uint32_t bTest; T
 static_assert(offsetof(CheckActivate, ActivateIndices) == 0x14 && offsetof(CheckActivate, bPushTop) == 0x24 &&
               offsetof(CheckActivate, ReturnValue) == 0x28, "CheckActivate layout (LE2)");
 struct ForceActivateInput { int32_t InputIdx; };
+struct InterpSetPosition { float NewPosition; uint32_t bJump; };   // v0.21.203: SeqAct_Interp.SetPosition
+static_assert(sizeof(InterpSetPosition) == 8, "USeqAct_Interp_execSetPosition_Parms (SDK LE2 Engine_f_structs.h)");
 // BioPawn.FinishAnimControl(InterpGroup InInterpGroup) (SFXGame.txt #8447): back to the pawn's own anim sets (v0.19.80)
 struct FinishAnimControl { void* InInterpGroup; };
 static_assert(sizeof(FinishAnimControl) == 0x08, "FinishAnimControl layout (LE2)");
@@ -941,6 +1007,8 @@ static_assert(sizeof(MoveTowardLocation) == 0x10, "MoveTowardLocation layout (LE
 struct ActorTrace { FVectorRaw HitLocation; FVectorRaw HitNormal; FVectorRaw TraceEnd; FVectorRaw TraceStart; uint32_t bTraceActors;
                     FVectorRaw Extent; FTraceHitInfoRaw HitInfo; int32_t ExtraTraceFlags; int32_t ExtraProgrammerFlags; void* ReturnValue; };
 static_assert(offsetof(ActorTrace, bTraceActors) == 0x30 && offsetof(ActorTrace, HitInfo) == 0x40 && offsetof(ActorTrace, ReturnValue) == 0x70, "Trace layout (LE2)");
+struct RemovePanel { void* oPanel; uint32_t bReportUsage; uint32_t ReturnValue; };   // v0.21.175: UBioSFManager_execRemovePanel_Parms (native)
+static_assert(offsetof(RemovePanel, bReportUsage) == 0x08 && offsetof(RemovePanel, ReturnValue) == 0x0C, "RemovePanel layout (LE2)");
 struct InvokeMethod { FStringRaw sMethodName; };            // v0.21.78: UBioSFPanel_execInvokeMethod_Parms (native)
 static_assert(sizeof(InvokeMethod) == 0x10, "InvokeMethod layout (LE2)");
 struct BlackScreenHide { uint32_t bWithFade; };   // v0.19.11: UBioSFHandler_BlackScreen_execHide_Parms (native)
@@ -1074,6 +1142,10 @@ static_assert(ShowChoiceGUI_Handler == 0x110 && ShowChoiceGUI_SelectionIndex == 
 constexpr size_t MessageBox_InputDelegateObject = 0x009C;   // UObject* __InputCallback__Delegate.Object (unaligned)
 constexpr size_t SeqOp_Flags = 0x00D4;                      // bActive 0x1 (USequenceOp: the latent op is running)
 static_assert(MessageBox_InputDelegateObject == 0x9C && SeqOp_Flags == 0xD4, "SDK LE2 BioSFHandler_MessageBox / SequenceOp.bActive");
+constexpr size_t SeqOutputLink_ActivateDelay = 0x0030;       // v0.21.194: float (FSeqOpOutputLink, SDK LE2 Engine_structs.h)
+constexpr size_t SeqInputLink_ActivateDelay  = 0x0024;       // v0.21.194: float (FSeqOpInputLink)
+static_assert(SeqOutputLink_ActivateDelay + 4 == SeqOutputLink_Flags && SeqInputLink_ActivateDelay + 4 == SeqInputLink_Flags, "ActivateDelay sits before the flags word");
+constexpr uint32_t SeqOp_bActive = 0x00000001;              // v0.21.186: USequenceOp.bActive : 1 in SeqOp_Flags (LE2 SDK Engine_classes.h)
 // v0.19.63 (000675: `store yes` found no box): the delegate's FunctionName, the update delegate, and the op's own fields.
 constexpr size_t MessageBox_InputDelegateName = 0x00A4;     // FName __InputCallback__Delegate.FunctionName
 constexpr size_t MessageBox_UpdateDelegateObject = 0x00AC;  // UObject* __UpdateCallback__Delegate.Object
@@ -1092,7 +1164,24 @@ struct AwardTreasure { int32_t nTreasureId; uint32_t bDiscount; uint32_t ReturnV
 static_assert(sizeof(AwardTreasure) == 0x0C, "AwardTreasure parms (LE2)");
 struct ChoiceGUIInputPressed { uint32_t bAPressed; int32_t nContext; };                   // UBioSeqAct_ShowChoiceGUI_exec..._Parms
 static_assert(sizeof(ChoiceGUIInputPressed) == 0x08, "ChoiceGUIInputPressed parms (LE2)");
+// v0.21.120 (probe shepbody look): ASFXPawn_Player_execCopyPawnAppearance_Parms (SFXGame_f_structs.h LE2; the outfit screen's
+// SFXSFHandler_Personalization.ApplyChanges calls it on the player pawn with the UI pawn)
+struct CopyPawnAppearance { void* SourcePawn; };
+static_assert(sizeof(CopyPawnAppearance) == 0x08, "CopyPawnAppearance parms (LE2)");
 }
+// v0.21.120: ABioPawn.MorphHead (UBioMorphFace*, SFXGame_classes.h LE2 0x0864, between HeadMesh and HairMesh). SFXPawn_Player's
+// UpdateBodyAppearance takes the pawn type's m_oMorphFace when it is None (the default face of 002984's spawned body)
+constexpr size_t BioPawn_MorphHead = 0x0864;
+static_assert(BioPawn_MorphHead == BioPawn_HeadMesh + 8 && BioPawn_HairMesh == BioPawn_MorphHead + 8, "SDK LE2 ABioPawn.MorphHead");
+// v0.21.121 (me2-qa 002994: the body had a bare head while our Shepard wore its breather helmet): ASFXPawn_Player fields that
+// CopyPawnAppearance leaves out. OverrideHelmetID (transient; ForceShowHelmet/ForceHideHelmet set it, UpdateBodyAppearance uses it
+// before HelmetID when >= 0) and bUseCasualAppearance (bit 0x1 of the dword at 0xDB0). SFXGame_classes.h LE2.
+constexpr size_t PlayerPawn_HelmetID = 0x0D98, PlayerPawn_OverrideHelmetID = 0x0D9C, PlayerPawn_FlagsDB0 = 0x0DB0;
+constexpr uint32_t PlayerPawn_bUseCasualAppearance = 0x00000001;
+static_assert(PlayerPawn_OverrideHelmetID == PlayerPawn_HelmetID + 4 && PlayerPawn_FlagsDB0 == 0x0DB0, "SDK LE2 ASFXPawn_Player helmet");
+// v0.21.122 (the host body): the outfit block CasualID..OverrideHelmetID (13 ints) and CombatAppearance, compared to redress the body
+constexpr size_t PlayerPawn_CasualID = 0x0D6C, PlayerPawn_CombatAppearance = 0x0DB4;
+static_assert(PlayerPawn_HelmetID == PlayerPawn_CasualID + 11 * 4 && PlayerPawn_CombatAppearance == PlayerPawn_FlagsDB0 + 4, "SDK LE2 ASFXPawn_Player outfit IDs");
 
 #pragma pack(pop)
 

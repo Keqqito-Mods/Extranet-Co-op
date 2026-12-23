@@ -246,6 +246,12 @@ void Stage1Probe::DumpSquad() {
         if (c && eb.IsA(c, "SFXAI_NativeBase")) line += " aiFlags " + std::to_string(Field<int32_t>(c, SFXAI_EnabledFlags));
         UObject* sq = eb.IsA(p, "BioPawn") ? Field<UObject*>(p, BioPawn_Squad) : nullptr;
         line += std::string(" squad ") + (sq ? eb.NameWithNumber(sq) : "None");
+        // v0.21.132 (me2-qa 003169, Jack's loyalty: the host took Jacob's line where the client took Miranda's; the lines' conditional
+        // is BioAutoConditionals.F60 = GetLocalBoolVariable(BIO_LVOT_SPEAKER, 'InPlayerParty'), i.e. Engine Pawn.InPlayerParty, a final
+        // native, on the speaker): what the game says here for each squad pawn
+        Parms::BoolReturn party{};
+        const bool asked = eb.Call(p, "InPlayerParty", "Pawn", &party);
+        line += std::string(" InPlayerParty ") + (asked ? (party.ReturnValue ? "yes" : "no") : "(call failed)");
         Log(line);
     }
 }
@@ -376,6 +382,28 @@ void Stage1Probe::ConvInfo() {
              static_cast<unsigned>(ii[0x10]), replies.c_str());
     Log("Probe: convinfo " + eb.FullPath(conv) + " (" + eb.Name(eb.ClassOf(conv)) + "): " + b + "; game mode " +
         ModeName(eb.CurrentGameMode()));
+    // v0.21.137 (JunCvL 003227: entry 3 on both screens, the host's subtitle 'Jacob:', the client's 'Miranda:'): who each screen's
+    // game took as speaker, listener, owner and player, and the actor each speaker tag of the talk is cached to
+    auto who = [&](UObject* a) -> std::string {
+        if (!a) return "none";
+        if (!eb.IsLiveObject(a)) return "(not live)";
+        std::string s = std::string(eb.Name(a)) + " tag " + eb.FNameToString(eb.TagOf(static_cast<AActor*>(a)));
+        if (APawn* pp = eb.PlayerPawn(); pp && a != pp && eb.IsA(a, "Actor"))
+            s += " " + std::to_string(static_cast<int>((eb.Location(static_cast<APawn*>(a)) - eb.Location(pp)).Size())) + " from us";
+        return s;
+    };
+    std::string sp = "speaker " + who(Field<UObject*>(conv, Conversation_Speaker)) + "; listener " + who(Field<UObject*>(conv, Conversation_Listener)) +
+                     "; owner " + who(Field<UObject*>(conv, Conversation_Owner)) + "; player " + who(Field<UObject*>(conv, Conversation_Player)) + "; tags:";
+    auto& list = Field<TArray<uint8_t>>(conv, Conversation_SpeakerList);
+    for (int i = 0; list.Data && i < list.Count && i < 16; ++i) {
+        const uint8_t* e = list.Data + static_cast<size_t>(i) * DialogSpeaker_Size;
+        sp += " [" + std::to_string(i) + "] " + eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e)) + " = " +
+              who(*reinterpret_cast<UObject* const*>(e + DialogSpeaker_Actor)) + ";";
+    }
+    auto& extra = Field<TArray<UObject*>>(conv, Conversation_ExtraParticipants);
+    sp += " extra participants " + std::to_string(extra.Data ? extra.Count : 0);
+    for (int i = 0; extra.Data && i < extra.Count && i < 8; ++i) sp += std::string(i ? ", " : ": ") + who(extra.Data[i]);
+    Log("Probe: convinfo speakers: " + sp);
 }
 
 void Stage1Probe::SaveInfo() {
@@ -1247,9 +1275,31 @@ void Stage1Probe::Goto(const std::string& args) {
     float dist = 600.0f;
     in >> what >> dist;
     APawn* me = eb.PlayerPawn();
+    // v0.21.185 (me2-qa 003500, PtyMtL: goto put Shepard on the floor above the statue): 'goto x,y,z' puts him on that spot (tried
+    // at z, z+40 and z+150; SetLocation refuses spots inside geometry) and leaves his view as it was
+    {
+        float xyz[3];
+        if (me && std::sscanf(what.c_str(), "%f,%f,%f", &xyz[0], &xyz[1], &xyz[2]) == 3) {
+            CoverLE2::LeaveOwn("goto");   // v0.21.191: cover would pull him back
+            const FVector from = eb.Location(me);
+            bool ok = false;
+            FVector dest(xyz[0], xyz[1], xyz[2]);
+            for (float up : { 0.0f, 40.0f, 150.0f }) {
+                dest = FVector(xyz[0], xyz[1], xyz[2] + up);
+                if ((ok = MoveTo(me, dest))) break;
+            }
+            const FVector at = eb.Location(me);
+            char b[200];
+            snprintf(b, sizeof(b), "Probe: goto %.0f,%.0f,%.0f: %s, Shepard moved %.0f units, now at (%.0f, %.0f, %.0f)", xyz[0], xyz[1], xyz[2],
+                     ok ? "OK" : "SetLocation REFUSED every height", (at - from).Size(), at.X, at.Y, at.Z);
+            Log(b);
+            return;
+        }
+    }
     std::string how;
     AActor* t = (me && !what.empty()) ? (Lower(what) == "nearest" ? NearestHostileOrSpawn(&how) : FindActor(what, &how)) : nullptr;
     if (!t) { Log("Probe: goto <tag|name|path|factory path> [units]: " + (me ? "nothing called '" + what + "' here" + HiddenHint() : std::string("no player pawn"))); return; }
+    CoverLE2::LeaveOwn("goto");   // v0.21.191: cover would pull him back
     const FVector tl = eb.Location(t), from = eb.Location(me);
     FVector dir = from - tl;
     dir.Z = 0;
@@ -1298,10 +1348,30 @@ void Stage1Probe::Goto(const std::string& args) {
 
 // fight: the nearest living hostiles (Pawn.IsHostile from Shepard): distance, health, controller state, whether they are
 // in combat (Controller.IsInCombat) and what they target (BioAiController.GetTarget).
-void Stage1Probe::Fight() {
+// v0.21.188 (me2-qa 003572, PtyMtL vault: 13 rounds of 'shoot nearest' left 6 of the waves): `fight kill` on the host or alone deals
+// every living hostile a lethal hit from our pawn through Pawn.TakeDamage (EngineBridge::ApplyDamage), the game's own death, so XP,
+// Kismet death events and a CombatController's Fight Done run as they would; refused on a client (the host's game decides deaths)
+void Stage1Probe::Fight(const std::string& args) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* me = eb.PlayerPawn();
     if (!me) { Log("Probe: fight: no player pawn"); return; }
+    if (Lower(args) == "kill") {
+        if (NetManager::Get().IsClient()) { Log("Probe: fight kill: refused on a client (the host's game decides deaths)"); return; }
+        int n = 0, left = 0;
+        for (APawn* p : eb.CollectPawns()) {
+            if (IsSquadOrPlayer(p) || PawnIsDead(p)) continue;
+            Parms::IsHostile h{ p, 0 };
+            eb.Call(me, "IsHostile", "Pawn", &h);
+            if (!h.ReturnValue) continue;
+            const bool ok = eb.ApplyDamage(p, 1.0e6f, me, "SFXDamageType_Default");
+            ++n;
+            if (!PawnIsDead(p)) ++left;
+            Log("Probe: fight kill: " + eb.NameWithNumber(p) + " (" + eb.Name(eb.ClassOf(p)) + "): TakeDamage " + (ok ? "called" : "FAILED") +
+                (PawnIsDead(p) ? ", dead" : ", still alive"));
+        }
+        Log("Probe: fight kill: " + std::to_string(n) + " hostiles hit, " + std::to_string(left) + " still alive; a new wave needs another 'fight kill'");
+        return;
+    }
     struct H { float d; APawn* p; };
     std::vector<H> hs;
     int others = 0;
@@ -1341,11 +1411,27 @@ void Stage1Probe::Reply(const std::string& args) {
     EngineBridge& eb = EngineBridge::Get();
     std::istringstream in(args);
     int n = -1;
-    std::string how = "queue";
-    in >> n >> how;
+    std::string first, how = "queue";
+    in >> first >> how;
+    if (how.empty()) how = "queue";
     UObject* wi = eb.WorldInfo();
     UObject* conv = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_CurrentConversation) : nullptr;
-    if (!conv || n < 0) { Log("Probe: reply <wheel position 0..5> [queue|select] (not convinfo's reply index): " + std::string(conv ? "no reply number" : "no current conversation")); return; }
+    // v0.21.174 (me2-qa 003421/003428/003433: PtyMtL's car-ride wheels change size by run, and the leaving reply is the last position):
+    // `reply last` takes the highest filled position (reply index >= 0); `reply auto` is the same but only on an open wheel, and on
+    // an NPC line or with no conversation it logs one short line and does nothing
+    const std::string word = Lower(first);
+    if (word == "last" || word == "auto") {
+        const TArray<int32_t>* li = conv ? &Field<TArray<int32_t>>(conv, Conversation_ReplyIndices) : nullptr;
+        const bool open = li && li->Data && Field<int32_t>(conv, Conversation_SelectedReply) == -1;
+        for (int k = open ? std::min(li->Count, 8) - 1 : -1; k >= 0; --k) if (li->Data[k] >= 0) { n = k; break; }
+        if (n < 0 && word == "auto") { Log(std::string("Probe: reply auto: ") + (conv ? "no open wheel: nothing done" : "no conversation: nothing done")); return; }
+        if (n >= 0) Log("Probe: reply " + word + ": the wheel's last filled position is " + std::to_string(n) + " of " + std::to_string(li->Count));
+    } else {
+        char* end = nullptr;
+        const long v = first.empty() ? -1 : std::strtol(first.c_str(), &end, 10);
+        n = (end && *end == 0 && v >= 0 && v < 16) ? static_cast<int>(v) : -1;
+    }
+    if (!conv || n < 0) { Log("Probe: reply <wheel position 0..5|last|auto> [queue|select] (not convinfo's reply index): " + std::string(conv ? "no reply number" : "no current conversation")); return; }
     const bool select = Lower(how) == "select";
     auto& idx = Field<TArray<int32_t>>(conv, Conversation_ReplyIndices);
     Log("Probe: reply: wheel position " + std::to_string(n) + " of " + std::to_string(idx.Data ? idx.Count : 0) +
@@ -1691,8 +1777,19 @@ void Stage1Probe::Door(const std::string& args) {
         d = FindActor(what, nullptr);
     }
     const std::string h = Lower(how);
-    if (!d || !eb.IsA(d, door) || (h != "open" && h != "close")) { Log("Probe: door <name|path|nearest> open|close [instant]: no such SFXDoor / action"); return; }
+    if (!d || !eb.IsA(d, door) || (h != "open" && h != "close" && h != "use")) { Log("Probe: door <name|path|nearest> open|close|use [instant]: no such SFXDoor / action"); return; }
     const uint8_t before = Field<uint8_t>(d, Door_CurrentDoorState);
+    // v0.21.186 (me2-qa 003542: 'open' fired the door's SFXSeqEvt_SFXDoorInteraction 'Opened', but Kasumi's security room listens on
+    // 'UsedWhenHackable', the player's press on a bypass door, which starts its Kismet bypass game): 'use' is that press,
+    // SFXDoor.OnUse(Shepard) -> TriggerInteraction(User) (SFXGame.txt #23786/#23809). 'skillgame win' then ends the bypass game.
+    if (h == "use") {
+        Parms::DoorOnUse u{};
+        u.User = me;
+        const bool called = me && eb.Call(d, "OnUse", "SFXDoor", &u);
+        Log("Probe: door " + eb.FullPath(d) + " use: state " + std::to_string(before) + ", OnUse called " + std::to_string(called) +
+            ", state now " + std::to_string(Field<uint8_t>(d, Door_CurrentDoorState)));
+        return;
+    }
     Parms::SetDoorState s{};
     s.ToState = h == "open" ? 1 : 0;
     s.User = me;
@@ -1703,6 +1800,41 @@ void Stage1Probe::Door(const std::string& args) {
     m_doorCheck = d;
     m_doorCheckEpoch = eb.WorldEpoch();
     m_doorCheckAtMs = EngineBridge::NowMs() + 2000.0;
+}
+
+// v0.21.186 (me2-qa 003542): skillgame win [resources] | fail | cancel: every running BioSeqAct_SkillGame_Base op (bActive: the
+// bypass or hack game it opened is waiting) gets OnSuccess(resources) / OnFailure / OnCancel, the natives the game's own
+// screen calls when it ends (SFXGame.txt #17187-#17200). 'list' only names them.
+void Stage1Probe::SkillGame(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string what;
+    int resources = 0;
+    in >> what >> resources;
+    what = Lower(what);
+    if (what != "win" && what != "fail" && what != "cancel" && what != "list") { Log("Probe: skillgame win [resources] | fail | cancel | list"); return; }
+    UClass* cls = eb.FindClass("BioSeqAct_SkillGame_Base");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs) { Log("Probe: skillgame: no BioSeqAct_SkillGame_Base class / objects"); return; }
+    int seen = 0, running = 0;
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        ++seen;
+        if (!(Field<uint32_t>(o, SeqOp_Flags) & SeqOp_bActive)) continue;
+        ++running;
+        if (what == "list") { Log("Probe: skillgame: running " + eb.FullPath(o, 12) + " (" + eb.Name(eb.ClassOf(o)) + ")"); continue; }
+        bool called = false;
+        if (what == "win") {
+            Parms::SkillGameSuccess s{ resources };
+            called = eb.Call(o, "OnSuccess", "BioSeqAct_SkillGame_Base", &s);
+        } else {
+            called = eb.Call(o, what == "fail" ? "OnFailure" : "OnCancel", "BioSeqAct_SkillGame_Base", nullptr);
+        }
+        Log("Probe: skillgame " + what + ": " + eb.FullPath(o, 12) + " (" + eb.Name(eb.ClassOf(o)) + "): " + (called ? "called" : "NOT found") +
+            ", still running " + std::to_string((Field<uint32_t>(o, SeqOp_Flags) & SeqOp_bActive) != 0));
+    }
+    Log("Probe: skillgame " + what + ": " + std::to_string(running) + " running of " + std::to_string(seen) + " skill-game op(s)");
 }
 
 // kismetwatch [on|off]: every SeqEvent_Used of this world; each trigger (TriggerCount change) is logged with its
@@ -1901,11 +2033,125 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "face") Face(arg);
     else if (cmd == "shoot") Shoot(arg);   // v0.21.28 (automation item 3)
     else if (cmd == "weapon") Weapon(arg);   // v0.21.62
-    else if (cmd == "fight") Fight();
+    else if (cmd == "fight") Fight(arg);
     else if (cmd == "reply") Reply(arg);
     else if (cmd == "react") React(arg);   // v0.19.11 (Track 3 item 6 research)
     else if (cmd == "animwatch") AnimWatch(arg);   // v0.19.96 (REVIEW O2)
     else if (cmd == "hammer") HammerWatch(arg);    // v0.19.114 (the Hammerhead gunner, research)
+    else if (cmd == "shepbody") ShepBody(arg);     // v0.21.119 (a second Shepard body, research)
+    else if (cmd == "gamemodes") {   // v0.21.177 (me2-qa 003445: mode 7 stayed with every GUI panel removed)
+        // `gamemodes`: the game mode manager's modes (index, class, active, priority) and CurrentMode.
+        // `gamemodes disable <n>`: SFXGameModeManager.DisableMode(n) (ME2 dump SFXGame.txt #20101: deactivates it, then UpdateCurrentMode)
+        EngineBridge& eb = EngineBridge::Get();
+        std::istringstream ss(arg);
+        std::string verb; int which = -1;
+        ss >> verb >> which;
+        UObject* pc = eb.PC();
+        UObject* mgr = pc && eb.IsLiveObject(pc) && eb.IsA(pc, "BioPlayerController") ? Field<UObject*>(pc, BioPC_GameModeManager2) : nullptr;
+        if (!mgr || !eb.IsLiveObject(mgr)) { Log("Probe: gamemodes: no game mode manager"); }
+        else {
+            auto list = [&](const char* when) {
+                auto& modes = Field<TArray<UObject*>>(mgr, GameModeMgr_Modes);
+                std::string s;
+                for (int k = 0; modes.Data && k < modes.Count && k < 24; ++k) {
+                    UObject* m = modes.Data[k];
+                    if (!m || !eb.IsLiveObject(m)) continue;
+                    const bool act = (Field<uint32_t>(m, GameModeBase_Flags) & GameModeBase_bIsActive) != 0;
+                    s += " [" + std::to_string(k) + "] " + eb.Name(eb.ClassOf(m)) + (act ? " ACTIVE" : "") + " p" + std::to_string(Field<uint8_t>(m, GameModeBase_Priority)) + ";";
+                }
+                Log(std::string("Probe: gamemodes ") + when + ": current " + std::to_string(Field<uint8_t>(mgr, GameModeMgr_CurrentMode)) + ":" + s);
+            };
+            list("now");
+            if (Lower(verb) == "disable" && which >= 0 && which < 24) {
+                Parms::GameModeChange g{};
+                g.Mode = static_cast<uint8_t>(which);
+                const bool ok = eb.Call(mgr, "DisableMode", "SFXGameModeManager", &g);
+                Log("Probe: gamemodes disable " + std::to_string(which) + ": DisableMode " + (ok ? "called" : "FAILED"));
+                list("after");
+            }
+        }
+    }
+    else if (cmd == "guipanels") {   // v0.21.175 (me2-qa 003438: EndGm2 stayed in GUI mode 7 with nothing drawn)
+        // `guipanels`: the GUI manager's m_lstPanels: each panel's tag and handler class, the focus panel marked.
+        // `guipanels remove <n>`: BioSFManager.RemovePanel (ME2 dump Engine.txt #8322, native) on the n-th listed panel
+        EngineBridge& eb = EngineBridge::Get();
+        std::istringstream ss(arg);
+        std::string verb; int which = -1;
+        ss >> verb >> which;
+        UObject* pc = eb.PC();
+        Parms::ObjectReturn r{};
+        UObject* gui = (pc && eb.IsLiveObject(pc) && eb.Call(pc, "GetScaleFormManager", "PlayerController", &r)) ? static_cast<UObject*>(r.ReturnValue) : nullptr;
+        if (!gui || !eb.IsLiveObject(gui) || !eb.IsA(gui, "BioSFManager")) { Log("Probe: guipanels: no GUI manager"); }
+        else {
+            auto& panels = Field<TArray<UObject*>>(gui, SFManager_Panels);
+            UObject* focus = Field<UObject*>(gui, SFManager_FocusPanel);
+            const int count = panels.Data ? panels.Count : 0;
+            Log("Probe: guipanels: " + std::to_string(count) + " panel(s), game mode " + std::to_string(eb.CurrentGameMode()));
+            UObject* target = nullptr;
+            for (int k = 0; k < count && k < 32; ++k) {
+                UObject* pn = panels.Data[k];
+                if (!pn || !eb.IsLiveObject(pn)) { Log("Probe: guipanels: [" + std::to_string(k) + "] dead"); continue; }
+                Parms::ObjectReturn h{};
+                UObject* hd = eb.Call(pn, "GetDefaultHandler", "BioSFPanel", &h) ? static_cast<UObject*>(h.ReturnValue) : nullptr;
+                FNameRaw tag{};
+                memcpy(&tag, reinterpret_cast<const uint8_t*>(pn) + SFPanel_Tag, sizeof(tag));
+                Log("Probe: guipanels: [" + std::to_string(k) + "] " + eb.NameWithNumber(pn) + " tag " + eb.FNameToString(tag) + ", handler " +
+                    (hd && eb.IsLiveObject(hd) ? eb.NameWithNumber(hd) : std::string("none")) + (pn == focus ? " (focus)" : ""));
+                if (k == which) target = pn;
+            }
+            if (Lower(verb) == "remove") {
+                Parms::RemovePanel rp{ target, 0u, 0u };
+                const bool ok = target && eb.Call(gui, "RemovePanel", "BioSFManager", &rp);
+                Log("Probe: guipanels remove " + std::to_string(which) + ": " + (!target ? std::string("no such panel") :
+                    std::string(ok ? "RemovePanel returned " + std::to_string(rp.ReturnValue) : "the call FAILED")) +
+                    "; game mode now " + std::to_string(eb.CurrentGameMode()));
+            }
+        }
+    }
+    else if (cmd == "loadoutgui") {   // v0.21.172 (me2-qa 003423: the host's Squad Weapons screen on EndGm2 took no click)
+        // SFXSeqAct_ChooseLoadout: `loadoutgui close` calls its CharacterMenuHandler(0, 0), the screen's own close (as a client's
+        // ClientLoadoutCloseTick does), on every running one
+        EngineBridge& eb = EngineBridge::Get();
+        UClass* cls = eb.FindClass("SFXSeqAct_ChooseLoadout");
+        TArray<UObject*>* objs = eb.GObjects();
+        int found = 0, closed = 0;
+        for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            if (!(Field<uint32_t>(o, SeqOp_Flags) & 0x1u)) continue;
+            ++found;
+            bool ok = false;
+            if (arg == "close") { Parms::ChooseLoadoutMenu p{ 0u, 0 }; ok = eb.Call(o, "CharacterMenuHandler", "SFXSeqAct_ChooseLoadoutBase", &p); if (ok) ++closed; }
+            Log("Probe: loadoutgui: " + eb.FullPath(o, 8) + " (running)" + (arg == "close" ? (ok ? ": closed" : ": the close FAILED") : ""));
+        }
+        Log("Probe: loadoutgui " + arg + ": " + std::to_string(found) + " running, " + std::to_string(closed) + " closed" + (cls ? "" : " (class not loaded)"));
+    }
+    else if (cmd == "optionsgui" || cmd == "recordgui") {   // v0.21.162 (me2-qa 003377-003384: the prologue's new-game Options screen took no click or key)
+        // SFXSeqAct_ShowOptionsGUI (ME2 dump SFXGame.txt #30010-#30019): its Continue ends in onScreenClosed (m_bIsFinished); UpdateOp
+        // then fires Out 0 and Deactivated closes the panel. `optionsgui continue` does that for every running one.
+        // v0.21.168 (me2-qa 003401/003405: the mission start's squad Powers screen, Show_Squad_Level_Weapons, took no click): `recordgui
+        // continue` does the same for SFXSeqAct_ShowCharacterRecordGUI (#29992-#30001: onScreenClosed, then Deactivated removes the
+        // 'CharacterRecord' panel); points not spent stay unspent
+        EngineBridge& eb = EngineBridge::Get();
+        const char* opClass = cmd == "recordgui" ? "SFXSeqAct_ShowCharacterRecordGUI" : "SFXSeqAct_ShowOptionsGUI";
+        UClass* cls = eb.FindClass(opClass);
+        TArray<UObject*>* objs = eb.GObjects();
+        int found = 0, closed = 0;
+        for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            const bool active = (Field<uint32_t>(o, SeqOp_Flags) & 0x1u) != 0;
+            ++found;
+            std::string line = "Probe: " + cmd + ": " + eb.FullPath(o, 8) + (active ? " (running)" : " (not running)");
+            if (active && arg == "continue") {
+                const bool ok = eb.Call(o, "onScreenClosed", opClass, nullptr);
+                if (ok) ++closed;
+                line += ok ? ": onScreenClosed called (its Continue)" : ": onScreenClosed FAILED";
+            }
+            Log(line);
+        }
+        Log("Probe: " + cmd + " " + arg + ": " + std::to_string(found) + " op(s), " + std::to_string(closed) + " closed" + (cls ? "" : " (class not loaded)"));
+    }
     else if (cmd == "galaxy") Galaxy(arg);         // v0.19.149 (the galaxy map for every player, research)
     else if (cmd == "cover") { const size_t sp = arg.find(' '); CoverLE2::Probe(arg, sp == std::string::npos ? nullptr : FindPawn(arg.substr(sp + 1, arg.find(' ', sp + 1) == std::string::npos ? std::string::npos : arg.find(' ', sp + 1) - sp - 1))); }   // v0.19.175 (the user dd130618: other players' cover)
     else if (cmd == "selfdie") ClientDeathLE2::ProbeSelfDie(arg);   // v0.19.164 (the user 48da736d: a client's own death, the get-up test)
@@ -1932,6 +2178,7 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "handback") HandBack();
     else if (cmd == "henchrecords") HenchRecords();
     else if (cmd == "door") Door(arg);
+    else if (cmd == "skillgame") SkillGame(arg);   // v0.21.186
     else if (cmd == "kismetwatch") {
         m_kismetWatch = Lower(arg) != "off";
         m_usedEvents.clear();
@@ -2144,6 +2391,7 @@ void Stage1Probe::HammerWatch(const std::string& args) {
     if (Lower(what) == "target") { HammerLE2::TargetProbe(Lower(args)); return; }   // v0.21.102 (002722)
     if (Lower(what) == "split") { HammerLE2::SplitProbe(Lower(args)); return; }   // v0.21.108 (A4 split fire)
     if (Lower(what) == "goto") { std::string rest; std::getline(in, rest); HammerLE2::GotoForTest(rest); return; }   // v0.21.5
+    if (Lower(what) == "chase") { double s = 1.0; in >> s; HammerLE2::ChaseForTest(s); return; }   // v0.21.202 (me2-qa, the car chase)
     if (Lower(what) == "mine") { double s = 6.0; in >> s; HammerLE2::MineForTest(s); return; }   // v0.21.3 (me2-qa, H212-4)
     if (Lower(what) == "spawn" || Lower(what) == "drive" || Lower(what) == "leave" || Lower(what) == "remove" || Lower(what) == "killown") {   // v0.19.147 (killown v0.19.162, QA 001223)
         HammerSpawn(args);
@@ -2212,6 +2460,193 @@ void Stage1Probe::HammerWatchTick(double now) {
 //   hammer remove      destroys the vehicles we spawned (leave first)
 // v0.19.160 (QA 001219): the vehicles `hammer spawn` made here are ours: PortSquad's mirror of the host's Shepard skips them
 // (v0.19.161: HammerLE2 holds the list with its own vehicle)
+// v0.21.119 (the user, 15 Dec ~08:00: "See if you can work out the issue with adding bodies, but if it's unsolvable, A."): can ME2
+// spawn a second Shepard body (for a client playing its own Shepard where the host has no squad, as on Arrival)? The two earlier
+// crashes were both in the engine's native spawn (0x5845e0): `cooptest spawncopy` of a YMIR mech, 000108/000109, at +0x58486b, called
+// on our player pawn with no owner; `hammer spawn`, 001211, at +0x5848ba, called on the host's PC. The second was read from the dump:
+// the native spawn puts the actor in its OWNER's Outer as a level (+0x60 Actors, +0x2A4 a second list), the owner being SpawnOwner
+// else the caller, and the host PC's Outer gave garbage there. Spawning on the level's own Hammerhead fixed it, and ME2 spawns
+// Hammerheads, inventory managers and AI controllers since. So the body is spawned on an actor whose Outer is checked to be a Level:
+// `world` = the WorldInfo (its Outer is the persistent level), the default; `pawn` = our player pawn (000108's way, to confirm the
+// cause; refused unless its Outer is a Level, or with `force`). Template: `arch` = our Shepard's ObjectArchetype (never a live actor),
+// `none` = the class only; pActorType = our Shepard's. The body gets no controller and can't be damaged; `follow` puts it where the
+// host's Shepard is (the host's samples; with no session, 200 units ahead of us) each tick.
+void Stage1Probe::ShepBody(const std::string& args) {
+    std::istringstream in(args);
+    std::string what, a1, a2, a3;
+    in >> what >> a1 >> a2 >> a3;
+    what = Lower(what);
+    EngineBridge& eb = EngineBridge::Get();
+    auto nm = [&](UObject* o) { return o && eb.IsLiveObject(o) ? eb.NameWithNumber(o) + " (" + eb.Name(eb.ClassOf(o)) + ")" : std::string("none"); };
+    m_shepBodies.erase(std::remove_if(m_shepBodies.begin(), m_shepBodies.end(), [&](UObject* o) { return !o || !eb.IsLiveObject(o) || eb.IsPendingKill(o); }),
+                       m_shepBodies.end());
+    APawn* me = eb.PlayerPawn();
+    auto describe = [&](UObject* b) {
+        APawn* p = static_cast<APawn*>(b);
+        const FVector l = eb.Location(p);
+        UObject* outer = Field<UObject*>(b, Object_Outer);
+        char buf[240];
+        std::snprintf(buf, sizeof buf, " at (%.0f %.0f %.0f), physics %d, hidden %d, health %.0f/%.0f, outer ", l.X, l.Y, l.Z, Field<uint8_t>(b, Actor_Physics),
+                      (Field<uint32_t>(b, Actor_HiddenFlags) & Actor_bHidden) ? 1 : 0, eb.GetHealth(p), eb.GetMaxHealth(p));
+        return nm(b) + buf + nm(outer) + ", controller " + nm(eb.ControllerOf(p)) + ", weapon " + nm(Field<UObject*>(b, Pawn_Weapon)) +
+               ", pawn type " + nm(PortGame::ActorTypeOf(p)) + ", archetype " + nm(Field<UObject*>(b, Object_ObjectArchetype)) +
+               ", morph head " + nm(Field<UObject*>(b, BioPawn_MorphHead));   // v0.21.120
+    };
+    if (what == "info" || what.empty()) {
+        Log("Probe: shepbody: " + std::to_string(m_shepBodies.size()) + " bodies; our pawn " + (me ? describe(me) : std::string("none")));
+        for (UObject* b : m_shepBodies) Log("Probe: shepbody:   " + describe(b));
+        return;
+    }
+    if (what == "remove") {
+        for (UObject* b : m_shepBodies) { Parms::BoolReturn d{}; const bool ok = eb.Call(b, "Destroy", "Actor", &d); Log("Probe: shepbody: destroyed " + nm(b) + ": " + (ok ? "ok" : "FAILED")); }
+        m_shepBodies.clear();
+        m_shepUntilMs = 0;
+        return;
+    }
+    if (what == "follow") {
+        const double secs = a1.empty() ? 60.0 : std::atof(a1.c_str());
+        if (a1 == "off" || secs <= 0) { m_shepUntilMs = 0; Log("Probe: shepbody: follow off"); return; }
+        m_shepUntilMs = EngineBridge::NowMs() + std::min(secs, 600.0) * 1000.0;
+        m_shepNextLogMs = 0;
+        m_shepPuppet = Lower(a2) != "set";   // v0.21.120: the puppet mover (velocity, acceleration, walking) unless 'set' (.119's SetLocation)
+        Log("Probe: shepbody: follow for " + std::to_string(static_cast<int>(std::min(secs, 600.0))) + " s (" + std::to_string(m_shepBodies.size()) + " bodies), " +
+            (m_shepPuppet ? "by the puppet mover" : "by SetLocation only"));
+        return;
+    }
+    // v0.21.120 (002984: the spawned body had the default face): the game's own two steps. SpawnDefaultPawnFor gives a new player pawn
+    // its MorphHead (UpdateBodyAppearance falls back to the pawn type's m_oMorphFace when it is None); the outfit screen
+    // (SFXSFHandler_Personalization.ApplyChanges) calls SFXPawn_Player.CopyPawnAppearance(the UI pawn) on the player pawn, which copies
+    // the outfit IDs and calls UpdateAppearance. Here the body gets our MorphHead (shared, ours keeps it) and copies from our pawn.
+    if (what == "look") {
+        if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_Player")) { Log("Probe: shepbody: our pawn " + nm(me) + " is no SFXPawn_Player"); return; }
+        UObject* morph = Field<UObject*>(me, BioPawn_MorphHead);
+        if (morph && !eb.IsLiveObject(morph)) morph = nullptr;
+        if (m_shepBodies.empty()) Log("Probe: shepbody: no bodies to dress");
+        for (UObject* b : m_shepBodies) {
+            if (!eb.IsA(b, "SFXPawn_Player")) { Log("Probe: shepbody: " + nm(b) + " is no SFXPawn_Player"); continue; }
+            UObject* before = Field<UObject*>(b, BioPawn_MorphHead);
+            if (morph && Lower(a1) != "nohead") Field<UObject*>(b, BioPawn_MorphHead) = morph;
+            Parms::CopyPawnAppearance cp{ me };
+            const bool ok = eb.Call(b, "CopyPawnAppearance", "SFXPawn_Player", &cp);
+            Log("Probe: shepbody: look: " + nm(b) + " morph head " + nm(before) + " -> " + nm(Field<UObject*>(b, BioPawn_MorphHead)) + " (ours " + nm(morph) +
+                "), CopyPawnAppearance(" + nm(me) + "): " + (ok ? "ok" : "FAILED"));
+            // v0.21.121 (002994: our Shepard wore its breather helmet on the N7 wreck, the body a bare head): CopyPawnAppearance copies HelmetID
+            // but not OverrideHelmetID (ForceShowHelmet's, used first by UpdateBodyAppearance) nor bUseCasualAppearance; copy both, update again
+            const int32_t ovr = Field<int32_t>(me, PlayerPawn_OverrideHelmetID), ovrWas = Field<int32_t>(b, PlayerPawn_OverrideHelmetID);
+            const bool casual = (Field<uint32_t>(me, PlayerPawn_FlagsDB0) & PlayerPawn_bUseCasualAppearance) != 0;
+            const bool casualWas = (Field<uint32_t>(b, PlayerPawn_FlagsDB0) & PlayerPawn_bUseCasualAppearance) != 0;
+            if (Lower(a1) != "nohelmet") {
+                Field<int32_t>(b, PlayerPawn_OverrideHelmetID) = ovr;
+                uint32_t& f = Field<uint32_t>(b, PlayerPawn_FlagsDB0);
+                f = casual ? (f | PlayerPawn_bUseCasualAppearance) : (f & ~PlayerPawn_bUseCasualAppearance);
+                const bool up = eb.Call(b, "UpdateAppearance", "SFXPawn_Player", nullptr);
+                Log("Probe: shepbody: look: helmet " + std::to_string(Field<int32_t>(me, PlayerPawn_HelmetID)) + " (ours) / " +
+                    std::to_string(Field<int32_t>(b, PlayerPawn_HelmetID)) + " (body), override " + std::to_string(ovrWas) + " -> " + std::to_string(ovr) +
+                    ", casual " + (casualWas ? "1" : "0") + " -> " + (casual ? "1" : "0") + ", UpdateAppearance: " + (up ? "ok" : "FAILED"));
+            }
+            Log("Probe: shepbody:   " + describe(b));
+        }
+        return;
+    }
+    // v0.21.121 (002994: the body followed our yaw, so every still showed its back): 'turn <deg>' adds a yaw to what the bodies follow
+    // and turns them now (180 = they face the way we came, toward a camera behind them)
+    if (what == "turn") {
+        const double deg = a1.empty() ? 180.0 : std::atof(a1.c_str());
+        m_shepYawOff = static_cast<int32_t>(deg * 65536.0 / 360.0);
+        for (UObject* b : m_shepBodies) {
+            const FRotator r = Field<FRotator>(b, Actor_Rotation);
+            Parms::SetRotation rot{ { 0, r.Yaw + m_shepYawOff, 0 }, 0 };
+            eb.Call(b, "SetRotation", "Actor", &rot);
+            if (eb.IsA(b, "Pawn")) Field<FRotator>(b, Pawn_DesiredRotation) = FRotator(0, r.Yaw + m_shepYawOff, 0);
+        }
+        Log("Probe: shepbody: turn " + std::to_string(static_cast<int>(deg)) + " degrees (yaw offset " + std::to_string(m_shepYawOff) + ") on " +
+            std::to_string(m_shepBodies.size()) + " bodies");
+        return;
+    }
+    if (what != "spawn") { Log("Probe: shepbody: spawn [world|pawn] [arch|none] [force] | look [nohead|nohelmet] | turn [deg] | follow [s|off] [set] | info | remove"); return; }
+    if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "SFXPawn_Player")) { Log("Probe: shepbody: our pawn " + nm(me) + " is no SFXPawn_Player (play Shepard first)"); return; }
+    if (m_shepBodies.size() >= 3) { Log("Probe: shepbody: 3 bodies already; remove first"); return; }
+    const std::string ownerWay = Lower(a1).empty() ? "world" : Lower(a1);
+    const std::string tmplWay = (Lower(a2).empty() || Lower(a2) == "force") ? "arch" : Lower(a2);
+    const bool force = Lower(a2) == "force" || Lower(a3) == "force";
+    UObject* pcOuter = eb.PC() ? Field<UObject*>(eb.PC(), Object_Outer) : nullptr;
+    UObject* meOuter = Field<UObject*>(me, Object_Outer);
+    UObject* wi = eb.WorldInfo();
+    UObject* wiOuter = wi ? Field<UObject*>(wi, Object_Outer) : nullptr;
+    Log("Probe: shepbody: outers: our PC's " + nm(pcOuter) + ", our pawn's " + nm(meOuter) + ", the WorldInfo's " + nm(wiOuter));
+    UObject* owner = ownerWay == "pawn" ? static_cast<UObject*>(me) : wi;
+    UObject* ownerOuter = ownerWay == "pawn" ? meOuter : wiOuter;
+    if (!owner || !eb.IsLiveObject(owner)) { Log("Probe: shepbody: no " + ownerWay + " to spawn on"); return; }
+    if ((!ownerOuter || !eb.IsLiveObject(ownerOuter) || !eb.IsA(ownerOuter, "Level")) && !force) {
+        Log("Probe: shepbody: " + nm(owner) + "'s outer " + nm(ownerOuter) + " is no Level: not spawning (the crash's way; add force to try it)");
+        return;
+    }
+    UObject* arch = Field<UObject*>(me, Object_ObjectArchetype);
+    UObject* type = PortGame::ActorTypeOf(me);
+    if (tmplWay == "arch" && (!arch || !eb.IsLiveObject(arch) || arch == me)) { Log("Probe: shepbody: our pawn has no archetype to use"); return; }
+    if (!type) { Log("Probe: shepbody: our pawn has no pawn type (a spawn without one crashed ME2, 000108)"); return; }
+    const FVector l = eb.Location(me);
+    const FRotator r = Field<FRotator>(me, Actor_Rotation);
+    const double yaw = (r.Yaw & 0xFFFF) * (6.283185307179586 / 65536.0);
+    Parms::ActorSpawn sp{};
+    sp.SpawnClass = eb.ClassOf(me);
+    sp.SpawnOwner = owner;
+    sp.SpawnLocation = { l.X + static_cast<float>(std::cos(yaw) * 200.0), l.Y + static_cast<float>(std::sin(yaw) * 200.0), l.Z + 20.0f };
+    sp.SpawnRotation = { 0, r.Yaw, 0 };
+    sp.ActorTemplate = tmplWay == "arch" ? arch : nullptr;
+    sp.pActorType = type;
+    sp.bNoCollisionFail = 1;
+    Log("Probe: shepbody: Actor.Spawn(" + std::string(eb.Name(eb.ClassOf(me))) + ", template " + (sp.ActorTemplate ? eb.FullPath(arch, 12) : std::string("none")) +
+        ", pawn type " + nm(type) + ", on and owned by " + nm(owner) + ") 200 units ahead of us...");
+    const bool called = eb.Call(owner, "Spawn", "Actor", &sp);
+    UObject* b = static_cast<UObject*>(sp.ReturnValue);
+    if (!b || !eb.IsLiveObject(b)) { Log("Probe: shepbody: " + std::string(called ? "called" : "the call FAILED") + ", returned none"); return; }
+    m_shepBodies.push_back(b);
+    Field<uint32_t>(b, Actor_Flags27C) &= ~Actor_bCanBeDamaged;
+    Log("Probe: shepbody: spawned " + describe(b) + "; it can't be damaged");
+}
+
+void Stage1Probe::ShepBodyTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (now >= m_shepUntilMs) { m_shepUntilMs = 0; Log("Probe: shepbody: follow done"); return; }
+    APawn* me = eb.PlayerPawn();
+    TransformSample s{};
+    const bool host = NetManager::Get().IsClient() && PortSquad::Get().RemoteSample(0, now, s);
+    FVector at, vel(0, 0, 0);
+    int32_t yaw = 0;
+    if (host) { at = FVector(s.pos[0], s.pos[1], s.pos[2]); vel = FVector(s.vel[0], s.vel[1], s.vel[2]); yaw = s.yaw; }
+    else if (me && eb.IsLiveObject(me)) {
+        const FRotator r = Field<FRotator>(me, Actor_Rotation);
+        const double y = (r.Yaw & 0xFFFF) * (6.283185307179586 / 65536.0);
+        const FVector l = eb.Location(me);
+        at = FVector(l.X + static_cast<float>(std::cos(y) * 200.0), l.Y + static_cast<float>(std::sin(y) * 200.0), l.Z);
+        vel = Field<FVector>(me, Actor_Velocity);
+        yaw = r.Yaw;
+    } else return;
+    yaw += m_shepYawOff;   // v0.21.121 ('turn')
+    const bool logNow = now >= m_shepNextLogMs;
+    if (logNow) m_shepNextLogMs = now + 2000.0;
+    int k = 0;
+    for (UObject* b : m_shepBodies) {
+        if (!b || !eb.IsLiveObject(b) || eb.IsPendingKill(b)) continue;
+        const FVector spot(at.X, at.Y + 120.0f * k++, at.Z);
+        if (m_shepPuppet) eb.ApplyPuppetTransform(static_cast<APawn*>(b), spot, FRotator(0, yaw, 0), vel);   // v0.21.120: as the host's copies move
+        else {
+            Parms::SetLocation loc{ { spot.X, spot.Y, spot.Z }, 0 };
+            eb.Call(b, "SetLocation", "Actor", &loc);
+            Parms::SetRotation rot{ { 0, yaw, 0 }, 0 };
+            eb.Call(b, "SetRotation", "Actor", &rot);
+        }
+        if (logNow) {
+            const FVector l = eb.Location(static_cast<APawn*>(b));
+            char buf[200];
+            std::snprintf(buf, sizeof buf, ": at (%.0f %.0f %.0f), asked (%.0f %.0f %.0f) from %s, physics %d, speed asked %.0f, has %.0f", l.X, l.Y, l.Z, spot.X, spot.Y, spot.Z,
+                          host ? "the host's samples" : "our pawn", Field<uint8_t>(b, Actor_Physics), vel.Size2D(), Field<FVector>(b, Actor_Velocity).Size2D());
+            Log("Probe: shepbody: " + eb.NameWithNumber(b) + buf);
+        }
+    }
+}
+
 void Stage1Probe::HammerSpawn(const std::string& args) {
     std::istringstream in(args);
     std::string what;
@@ -2560,6 +2995,66 @@ void Stage1Probe::LandWatchTick() {
     }
 }
 
+// v0.21.130 (me2-qa 003125: the watcher's clicks never reached the cluster view, so the 15 Dec #2 out-of-fuel swing had no repro).
+// The PC galaxy handler's own "back" (SFXGame.txt #19998 BioSFHandler_PCGalaxyMap.HandleInputEvent): BUTTON_B_RELEASE in the cluster,
+// system or planet view (m_nCurrentState 2/3/4) calls oPanel.InvokeMethod("fakeRightClick"), the panel's right click, which goes one
+// view up. `galaxy cluster` makes that call; `galaxy state` logs the camera; `galaxy stick <x> <y> [s]` holds the handler's left stick
+// (m_fLeftStickX/Y, the gamepad path) for s seconds and logs the ship each second (does the native flight follow it?).
+static UObject* GalaxyHandlerNow() {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioSFHandler_GalaxyMap");
+    for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        const char* n = eb.Name(o);
+        if (n && std::strncmp(n, "Default__", 9) == 0) continue;
+        UObject* panel = Field<UObject*>(o, SFHandler_Panel);
+        if (panel && eb.IsLiveObject(panel) && eb.IsA(panel, "BioSFPanel")) return o;
+    }
+    return nullptr;
+}
+
+static std::string GalaxyCamLine(UObject* cam) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!cam) return "no galaxy camera (mode " + std::to_string(eb.CurrentGameMode()) + ")";
+    auto nm = [&](UObject* o) {
+        if (!o || !eb.IsLiveObject(o)) return std::string("none");
+        const std::string shown = PortGame::GalaxyObjectName(o);
+        return eb.NameWithNumber(o) + (shown.empty() ? std::string() : " '" + shown + "'");
+    };
+    UObject* ship = Field<UObject*>(cam, GalaxyCam_CenterObject);
+    const FVector at = ship && eb.IsLiveObject(ship) && eb.IsA(ship, "Actor") ? eb.Location(static_cast<AActor*>(ship)) : FVector();
+    const FVector dir = Field<FVector>(cam, GalaxyCam_ShipDesiredDirection);
+    UObject* inv = GalaxyInventory();
+    char b[256];
+    std::snprintf(b, sizeof(b), "; ship at (%.0f %.0f %.0f) speed %.1f, wanted direction (%.2f %.2f %.2f), fuel %.1f",
+                  at.X, at.Y, at.Z, Field<float>(cam, GalaxyCam_ShipMovementSpeed), dir.X, dir.Y, dir.Z,
+                  inv ? Field<float>(inv, SFXInventoryManager_CurrentFuel) : -1.0f);
+    return "state " + std::to_string(Field<int32_t>(cam, GalaxyCam_CurrentState)) + " (2 cluster, 3 system, 4 planet), cluster " +
+           nm(Field<UObject*>(cam, GalaxyCam_CurrentCluster)) + ", system " + nm(Field<UObject*>(cam, GalaxyCam_CurrentSystem)) +
+           ", selected " + nm(Field<UObject*>(cam, GalaxyCam_SelectedObject)) + " [" + PlanetNameForActor(Field<UObject*>(cam, GalaxyCam_SelectedObject)) +
+           "], selected system " + nm(Field<UObject*>(cam, GalaxyCam_SelectedSystem)) + ", relay " + nm(Field<UObject*>(cam, GalaxyCam_MassRelayObject)) + b;
+}
+
+void Stage1Probe::GalaxyStickTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* h = GalaxyHandlerNow();
+    const bool done = now >= m_stickUntilMs || !h;
+    if (h) {
+        Field<float>(h, GalaxyHandler_LeftStickX) = done ? 0.0f : m_stickX;
+        Field<float>(h, GalaxyHandler_LeftStickY) = done ? 0.0f : m_stickY;
+    }
+    if (done) {
+        m_stickUntilMs = 0;
+        Log(std::string("Probe: galaxy stick: ") + (h ? "done, stick back to 0; " : "the galaxy handler went; ") + GalaxyCamLine(GalaxyCamNow()));
+        return;
+    }
+    if (now < m_stickNextMs) return;
+    m_stickNextMs = now + 1000.0;
+    Log("Probe: galaxy stick: " + GalaxyCamLine(GalaxyCamNow()) + ", mode " + std::to_string(eb.CurrentGameMode()));
+}
+
 void Stage1Probe::Galaxy(const std::string& args) {
     std::istringstream in(args);
     std::string what;
@@ -2601,6 +3096,23 @@ void Stage1Probe::Galaxy(const std::string& args) {
     // 25 fuel and takes 25 credits per call, only in a system view (m_nCurrentState 3) with the depot selected. `galaxy buyfuel [n]`
     // selects the system's depot (m_pDepotObject) and makes n calls (default 4, at most 40; stops when BuyFuel says no). On a client
     // the credits go through the host like any purchase of its own (StoreCredits): judge res.credits on both screens afterwards.
+    // v0.21.126 (the 15 Dec people session, ME2 #2: out of fuel, the ship flew off and swung back and forth until the game was restarted):
+    // `galaxy setfuel <n>` writes our pawn's SFXInventoryManager.CurrentFuel (the depot's fuel, GalaxyLE2), so a flight runs out on purpose
+    if (what == "setfuel") {
+        float n = 0.0f;
+        in >> n;
+        UObject* pc = eb.PC();
+        UObject* pawn = pc ? Field<UObject*>(pc, Controller_Pawn) : nullptr;
+        UObject* inv = pawn && eb.IsLiveObject(pawn) ? Field<UObject*>(pawn, Pawn_InvManager) : nullptr;
+        if (!inv || !eb.IsLiveObject(inv) || !eb.IsA(inv, "SFXInventoryManager")) { Log("Probe: galaxy setfuel: no SFXInventoryManager on our pawn"); return; }
+        float& fuel = Field<float>(inv, SFXInventoryManager_CurrentFuel);
+        const float was = fuel;
+        fuel = std::max(0.0f, std::min(n, 10000.0f));
+        char line[160];
+        snprintf(line, sizeof(line), "Probe: galaxy setfuel: CurrentFuel %.1f -> %.1f on %s", was, fuel, eb.NameWithNumber(pawn).c_str());
+        Log(line);
+        return;
+    }
     if (what == "buyfuel") {
         int n = 4;
         in >> n;
@@ -2635,6 +3147,39 @@ void Stage1Probe::Galaxy(const std::string& args) {
         Log("Probe: galaxy buyfuel at " + eb.NameWithNumber(depot) + ": " + fb + "; before: " + before + "; after: " + GalaxyLine());
         return;
     }
+    if (what == "state") { Log("Probe: galaxy state: " + GalaxyCamLine(GalaxyCamNow())); return; }   // v0.21.130
+    if (what == "cluster") {   // v0.21.130: the game's own right click on the galaxy panel, one view up
+        UObject* cam = GalaxyCamNow();
+        UObject* h = GalaxyHandlerNow();
+        const int32_t state = cam ? Field<int32_t>(cam, GalaxyCam_CurrentState) : -1;
+        if (!cam || !h || state < 2 || state > 4) {
+            Log("Probe: galaxy cluster: needs the galaxy map in a cluster, system or planet view (" + std::string(h ? "" : "no galaxy handler; ") + GalaxyCamLine(cam) + ")");
+            return;
+        }
+        UObject* panel = Field<UObject*>(h, SFHandler_Panel);
+        static wchar_t s_name[] = L"fakeRightClick";
+        Parms::InvokeMethod p{};
+        p.sMethodName = { s_name, 15, 15 };   // with the terminating zero, as FStrings count
+        const bool ok = eb.Call(panel, "InvokeMethod", "BioSFPanel", &p);
+        Log("Probe: galaxy cluster: " + eb.NameWithNumber(h) + " panel InvokeMethod(fakeRightClick) " + (ok ? "called" : "FAILED") +
+            " from state " + std::to_string(state) + "; now " + GalaxyCamLine(cam) + " (the view changes over the next frames: `galaxy state`)");
+        return;
+    }
+    if (what == "stick") {   // v0.21.130
+        float x = 0, y = 0;
+        double secs = 5.0;
+        in >> x >> y >> secs;
+        if (!GalaxyHandlerNow() || !GalaxyCamNow()) { Log("Probe: galaxy stick: no galaxy map open (mode " + std::to_string(eb.CurrentGameMode()) + ")"); return; }
+        m_stickX = std::max(-1.0f, std::min(x, 1.0f));
+        m_stickY = std::max(-1.0f, std::min(y, 1.0f));
+        const double now = EngineBridge::NowMs();
+        m_stickUntilMs = now + std::max(0.5, std::min(secs > 0 ? secs : 5.0, 60.0)) * 1000.0;
+        m_stickNextMs = now;
+        char b[96];
+        std::snprintf(b, sizeof(b), "Probe: galaxy stick %.2f %.2f for %.1f s: ", m_stickX, m_stickY, (m_stickUntilMs - now) / 1000.0);
+        Log(b + GalaxyCamLine(GalaxyCamNow()));
+        return;
+    }
     if (what == "off") { m_galaxyUntilMs = 0; Log("Probe: galaxy watch: off"); return; }
     if (what == "objects") { std::string f; in >> f; GalaxyObjects(f, nullptr); return; }   // v0.19.150
     if (what == "landblock") { std::string f; in >> f; GalaxyLandBlock(Lower(f), m_landBlocked, m_landEvents); return; }   // v0.19.154
@@ -2658,7 +3203,7 @@ void Stage1Probe::Galaxy(const std::string& args) {
         Log("Probe: galaxy watch for " + std::to_string(static_cast<int>((m_galaxyUntilMs - now) / 1000.0)) + " s: " + GalaxyLine());
         return;
     }
-    Log("Probe: galaxy [watch [s] | off | give <resource 0-9> <amount> | scan [off] | launch | objects [filter] | orbit force <name part> | landblock on|off|state | buyfuel [n]]");
+    Log("Probe: galaxy [watch [s] | off | give <resource 0-9> <amount> | scan [off] | launch | objects [filter] | orbit force <name part> | landblock on|off|state | buyfuel [n] | setfuel <n> | state | cluster | stick <x> <y> [s]]");
 }
 
 void Stage1Probe::GalaxyTick(double now) {
@@ -3243,7 +3788,9 @@ void Stage1Probe::Tick() {
     ReactWatchTick(now);   // v0.19.11
     if (m_animUntilMs > 0) AnimWatchTick(now);   // v0.19.96
     if (m_hammerUntilMs > 0) HammerWatchTick(now);   // v0.19.114
+    if (m_shepUntilMs > 0) ShepBodyTick(now);        // v0.21.119
     if (m_galaxyUntilMs > 0) GalaxyTick(now);        // v0.19.149
+    if (m_stickUntilMs > 0) GalaxyStickTick(now);    // v0.21.130
     if (!m_landEvents.empty()) LandWatchTick();      // v0.19.155
     if (m_heavyWatchUntilMs > 0) HeavyWatchTick(now);   // v0.19.141
     if (m_petUntilMs > 0) PetWatchTick(now);   // v0.19.116

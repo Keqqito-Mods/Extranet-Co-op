@@ -152,7 +152,14 @@ void WatchResources(double now) {
     for (int i = 1; i < kResCount; ++i) {   // minerals found, probes launched
         if (kRes[i] == 9 || !d[i]) continue;
         if (kRes[i] == 8 && d[i] > 0) { Log("GalaxyLE2: our probes rose by " + std::to_string(d[i]) + " with no credits spent; not sent"); continue; }
-        if (kRes[i] != 8 && d[i] < 0) { Log("GalaxyLE2: our " + std::string(ResName(kRes[i])) + " fell by " + std::to_string(-d[i]) + "; not sent"); continue; }
+        // v0.21.127 (me2-qa 003056, the 15 Dec session's out-of-fuel note): at the helm only the game's out-of-fuel penalty takes minerals
+        // (BioCameraBehaviorGalaxy.OutOfFuelPenalty, SFXGame.txt #3338: Rand(distance * 10) + 500 of one mineral, AdjustResource on our own
+        // pawn's inventory), and it stayed on our copy ('differs res.iridium' to the end). The party's minerals are the host's: sent as a loss.
+        if (kRes[i] != 8 && d[i] < 0) {
+            Log("GalaxyLE2: our " + std::string(ResName(kRes[i])) + " fell by " + std::to_string(-d[i]) + " (the out-of-fuel penalty); sent to the host");
+            SendRes(GalaxyActionOp::Resource, kRes[i], d[i], 0);
+            continue;
+        }
         SendRes(GalaxyActionOp::Resource, kRes[i], d[i], 0);
     }
 }
@@ -516,7 +523,8 @@ void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
     const int res = p.a;
     const bool buy = p.op == GalaxyActionOp::Buy;
     const bool okKind = buy ? (res == 8 || res == 9) && p.b > 0 && p.b <= 1000 && p.c >= 0 && p.c <= 1000000
-                            : (res >= 4 && res <= 7 && p.b > 0 && p.b <= 100000) || (res == 8 && p.b < 0 && p.b >= -10);
+                            : (res >= 4 && res <= 7 && p.b > 0 && p.b <= 100000) || (res == 8 && p.b < 0 && p.b >= -10) ||
+                              (res >= 4 && res <= 7 && p.b < 0 && p.b >= -20000);   // v0.21.127: the pilot's out-of-fuel penalty
     if (PortHelm::Get().Pilot() != slot || !okKind) {
         Log("GalaxyLE2: " + who + "'s " + (buy ? "purchase" : "resource change") + " (" + std::to_string(p.b) + " " + ResName(res) + "): refused (" +
             (PortHelm::Get().Pilot() != slot ? "no helm" : "not a probe, find or purchase") + ")");
@@ -533,9 +541,11 @@ void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
         return;
     }
     if (res == 8 && p.b < 0 && have + p.b < 0) { r.a = have; send(); Log("GalaxyLE2: " + who + "'s probe launch: the party has no probes; declined"); return; }
+    int32_t change = p.b;
+    if (res >= 4 && res <= 7 && change < 0 && have + change < 0) change = -have;   // v0.21.127: a penalty takes at most what the party has
     // v0.21.71 (me2-qa 002294): fuel is each player's own (SFXInventoryManager.CurrentFuel, not resource 9): a client's depot fuel
     // stays on its own game; the party pays its credits here
-    bool ok = (buy && res == 9) ? true : AdjustRes(inv, res, p.b, false);
+    bool ok = (buy && res == 9) ? true : (change == 0 ? true : AdjustRes(inv, res, change, false));
     if (ok && buy && p.c > 0) ok = AdjustRes(inv, 0, -p.c, false);
     GetRes(inv, res, r.a);
     r.result = ok ? GalaxyActionCode::Ok : GalaxyActionCode::Failed;
@@ -543,7 +553,8 @@ void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
     const std::string planet = SafeString(p.path);
     Log("GalaxyLE2: " + who + "'s " + (buy ? "purchase: " : "") + std::to_string(p.b) + " " + ResName(res) + (buy ? " for " + std::to_string(p.c) + " credits" : " at " + planet) +
         ": " + (ok ? "applied" : "FAILED") + (res == 9 ? "; the fuel is its own" : "; the party has " + std::to_string(r.a)));   // v0.21.72 (002309)
-    if (ok && res >= 4 && res <= 7) Status(who + "'s probe found " + std::to_string(p.b) + " " + ResName(res) + (planet.empty() ? std::string() : " on " + planet) + ".");
+    if (ok && res >= 4 && res <= 7 && p.b < 0) Status(who + " ran out of fuel: the party lost " + std::to_string(-change) + " " + ResName(res) + ".");
+    else if (ok && res >= 4 && res <= 7) Status(who + "'s probe found " + std::to_string(p.b) + " " + ResName(res) + (planet.empty() ? std::string() : " on " + planet) + ".");
     else if (ok && buy) Status(who + " bought " + std::to_string(p.b) + " " + ResName(res) + " for " + std::to_string(p.c) + " credits.");
 }
 

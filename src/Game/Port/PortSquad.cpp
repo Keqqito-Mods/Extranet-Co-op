@@ -14,15 +14,18 @@
 #include "Util/Validation.hpp"
 #include "GameState.hpp"
 #include "PortBorrow.hpp"
+#include "PortCombat.hpp"
 #include "PortRevive.hpp"
 #include "PortGame.hpp"
 #include "PortScenes.hpp"
 #include "PortHelm.hpp"
 #include "PortWorld.hpp"
 #include "PortStateNet.hpp"
+#include "PortIntro.hpp"   // v0.21.124 (the host body waits while the host chooses the squad)
 #include "StateNet.hpp"
 #if ME_GAME == 1
 #include "DownPoseLE1.hpp"   // v0.21.224 (src/Game/LE1)
+#include "FallGuardLE1.hpp"  // v0.21.254 (src/Game/LE1)
 #endif
 
 namespace ME3Coop {
@@ -267,6 +270,27 @@ void PortSquad::RefreshPawnCache() {
     // v0.20.136 (ME1 QA 001267): while we hold a squadmate, the game may name another pawn for our Shepard (ME1: the Mako's driver
     // once the host has left the Mako); the mirror follows on the next transform
     if (m_possessed && m_originalShepard) m_originalShepard = PortGame::OwnShepard(m_originalShepard);
+#if ME_GAME == 1
+    // v0.21.240 (me1-qa 002932, n20 on .239: after Eden Prime's RiverAmbush scene gave Kaidan back, something re-possessed our copy
+    // of the host's Shepard within 28 s with no line of ours, so the probe's goto and the revive's distance used the wrong pawn
+    // and the second revive failed): while we hold a squadmate, our PlayerController driving the host's Shepard copy is never ours;
+    // the squadmate is taken back (the moment logged, so the cause can be found)
+    {
+        static double s_retakeMs = 0;
+        static int s_retakeLogs = 0;
+        const double nowMs = EngineBridge::NowMs();
+        if (m_possessed && m_originalShepard && IsLivePawn(m_possessed) && NetManager::Get().IsClient() &&
+            eb.PlayerPawn() == m_originalShepard && nowMs - s_retakeMs > 1000.0) {
+            s_retakeMs = nowMs;
+            PortGame::BeforePossess(m_possessed);
+            const bool ok = eb.PossessWithPlayerController(m_possessed);
+            if (ok) eb.SetViewTarget(m_possessed);
+            if (s_retakeLogs < 20 && ++s_retakeLogs)
+                Log("PortSquad: our PlayerController was driving " + eb.NameWithNumber(m_originalShepard) + " (the host's Shepard copy) while we hold " +
+                    eb.NameWithNumber(m_possessed) + "; took " + eb.NameWithNumber(m_possessed) + " back: " + (ok ? "OK" : "FAILED"));
+        }
+    }
+#endif
     if (m_mirror && !IsLivePawn(m_mirror)) m_mirror = nullptr;
     for (auto it = m_puppets.begin(); it != m_puppets.end();) it = IsLivePawn(*it) ? std::next(it) : m_puppets.erase(it);
 }
@@ -314,6 +338,12 @@ APawn* HostVehicleCopy() { return s_hostVehicleCopy ? s_hostVehicleCopy() : null
 static OwnShepardFn s_ownShepard = nullptr;   // v0.20.136
 void RegisterOwnShepard(OwnShepardFn fn) { s_ownShepard = fn; }
 APawn* OwnShepard(APawn* playerPawn) { return s_ownShepard && playerPawn ? s_ownShepard(playerPawn) : playerPawn; }
+static bool s_fallbackHostBody = false;   // v0.21.122 (ME2 registers; constant-initialised, so any registration order works)
+void RegisterFallbackHostBody(bool on) { s_fallbackHostBody = on; }
+bool FallbackHostBody() { return s_fallbackHostBody; }
+static SoloCombatMapFn s_soloCombatMap = nullptr;   // v0.21.141 (ME2 registers)
+void RegisterSoloCombatMap(SoloCombatMapFn fn) { s_soloCombatMap = fn; }
+bool SoloCombatMap() { return s_soloCombatMap && s_soloCombatMap(); }
 static OnFootInSpecialFn s_onFootInSpecial = nullptr;   // v0.21.41 (ME1)
 void RegisterOnFootInSpecial(OnFootInSpecialFn fn) { s_onFootInSpecial = fn; }
 bool OnFootInSpecial(uint8_t slot) { return s_onFootInSpecial && s_onFootInSpecial(slot); }
@@ -373,6 +403,11 @@ void PortSquad::RefreshAvailable() {
     // "The host has squadmates here": a mission, or a hub with squadmates to claim. Clients take control only then.
     const bool here = eb.InMission() || !out.empty();
     if (here != m_hostInMission) { m_hostInMission = here; m_rosterDirty = true; }
+#if ME_GAME == 1
+    // v0.21.282: and whether our own squad is Shepard alone here (the clients' games may still hold theirs: MirrorHostSoloSquad)
+    const bool solo = here && !eb.InMission();
+    if (solo != m_hostSoloSquad) { m_hostSoloSquad = solo; m_rosterDirty = true; }
+#endif
     // v0.19.21 (docs/LE2/WORKLIST_2026-10-29b): say when this world turns into a mission or back into a hub (a squad
     // follows Shepard), with the squad, so a hub that turns into a mission mid-way shows in the log.
     const int nowMission = eb.InMission() ? 1 : 0;
@@ -450,13 +485,13 @@ void PortSquad::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     if (!net.IsActive() || !eb.InGame()) {
-        if (PortGame::HubBodyMode() && PortGame::HostBody()) PortGame::HostBodyTick(false, FVector(0, 0, 0), FRotator{}, FVector(0, 0, 0), nullptr);
+        if ((PortGame::HubBodyMode() || PortGame::FallbackHostBody()) && PortGame::HostBody()) PortGame::HostBodyTick(false, FVector(0, 0, 0), FRotator{}, FVector(0, 0, 0), nullptr);
         return;
     }
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) HostTick(now); else ClientTick(now);
-    if (PortGame::HubBodyMode()) HostBodyTick(now);   // v0.20.45 (ME1 F3)
-    if (PortGame::HubBodyMode() && !eb.InMission() && eb.WorldSettled()) { ScanHubSquad(now); KeepBodyLevelsShown(now); }
+    if (PortGame::HubBodyMode() || PortGame::FallbackHostBody()) HostBodyTick(now);   // v0.20.45 (ME1 F3); v0.21.122 (ME2's fallback)
+    if (PortGame::HubBodyMode() && !eb.InMission() && eb.WorldSettled()) { ScanHubSquad(now); KeepBodyLevelsNow("our game's streaming"); KeepBodyLevelsShown(now); }
     if (!PortGame::HubBodyMode() && !eb.InMission() && eb.WorldSettled()) { RefreshHiddenSquad(now); KeepClaimLevelsShown(now); }   // v0.19.23
     OthersSelectTick();
 }
@@ -578,8 +613,20 @@ void PortSquad::AutoClaim(double now) {
     const bool stale = missing && now - m_claimMissingSinceMs > 5000.0;
     if ((mine && !stale) || !m_hostInMission || !eb.InMission() || now < m_autoClaimMs) return;
     if (!stale && m_autoClaimEpoch == eb.WorldEpoch()) return;
+    // v0.21.307 (me1-qa 003642: the host's last snapshot had both squadmates down, and the claim took one of them): one the host
+    // reports as down only when there is no other
+    uint8_t pick = 0, downPick = 0;
     for (uint8_t id : m_available) {
-        if (IsClaimed(id) || !FindCompanion(id)) continue;
+        APawn* body = IsClaimed(id) ? nullptr : FindCompanion(id);
+        if (!body) continue;
+        bool dead = false;
+        const bool down = (PortCombat::Get().HostHas(PortCombat::Get().NetIdOf(body), &dead) && dead) || eb.IsDownOrDead(body);
+        if (!down) { pick = id; break; }
+        if (!downPick) downPick = id;
+    }
+    if (downPick) Log(std::string("PortSquad: ") + NameOf(downPick) + " is down on the host; " + (pick ? std::string("claiming ") + NameOf(pick) + " instead" : "no other squadmate is free"));
+    if (!pick) pick = downPick;
+    if (const uint8_t id = pick) {
         m_autoClaimEpoch = eb.WorldEpoch();
         m_autoClaimMs = now + 3000.0;
         m_claimMissingSinceMs = 0;
@@ -620,6 +667,9 @@ void PortSquad::HandBackForHelm() {
     m_preLendPos = eb.Location(m_possessed);
     m_preLendYaw = eb.Rotation(m_possessed).Yaw;
     m_preLendValid = true;
+    m_preLendHostValid = false;
+    m_lendGiveBack = true;
+    m_lendGiveBackEpoch = eb.WorldEpoch();
     char line[200];
     snprintf(line, sizeof(line), "PortSquad: keeping our spot for after the galaxy map: (%.0f, %.0f, %.0f) yaw %d", m_preLendPos.X, m_preLendPos.Y,
              m_preLendPos.Z, m_preLendYaw);
@@ -634,8 +684,99 @@ void PortSquad::HandBackForHelm() {
     HoldHelmLevel(s_helmPkg, "our squadmate handed back for the galaxy map");
 }
 
+#if ME_GAME == 1
+// v0.21.282 (me1-qa 003419 against 003381/003385/003390, Virmire's salarian camp): the host's squad goes in Kirrahe's script
+// (jug20_sal_captainkirrahe_dlg: his ambient action station, SequenceReference_6, fires Interrupted -> SequenceReference_3 "Mark the
+// squad empty" / "Delete the henchmen", SeqAct_Destroy). That output is native: on a client it fired in 003375/003378/003419 (our
+// own Kirrahe touch on the drive-in; the squad went, the camp's Kaidan was our body) and not in 003381/003385/003390 (one run of
+// SequenceReference_6 here against the host's two), so the beach's squad stayed and 3 s after the Mako we possessed its Kaidan,
+// with 3 squadmates on different pawns on the two screens. When the host's own squad is Shepard alone here (roster bit 0x2) for
+// kSoloMirrorMs and ours still holds squadmates, ours go as the host's did; our game then counts this as a hub (BodyTick).
+void PortSquad::MirrorHostSoloSquad(double now) {
+    constexpr double kSoloMirrorMs = 1500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient()) return;
+    // v0.21.301 (me1-qa 003611: our drop to Eden Prime ran 25 s before the host's; the host's roster still said Shepard alone, from the
+    // Normandy, 814 s old, and our new mission squad was destroyed for good): a squad that came to us after the host's roster said so means we are ahead
+    // of the host, not behind it; it is kept for kSoloAheadMs (the host's own squad comes meanwhile and ends its solo)
+    constexpr double kSoloAheadMs = 120000.0;
+    if (m_ourSquadEpoch != eb.WorldEpoch()) { m_ourSquadEpoch = eb.WorldEpoch(); m_ourSquadSinceMs = 0; }
+    bool held = false;
+    if (eb.InMission())
+        for (APawn* p : PortGame::SquadMembers())
+            if (p != eb.PlayerPawn() && p != m_originalShepard && eb.IsA(p, "BioPawn") && !eb.IsA(p, "SFXPawn_Player")) { held = true; break; }
+    if (!held) m_ourSquadSinceMs = 0;
+    else if (m_ourSquadSinceMs <= 0) m_ourSquadSinceMs = now;
+    if (!m_hostSoloSquad || m_hostSpecialMode != 0 || !eb.InMission()) return;
+    if (held && m_ourSquadSinceMs > m_hostSoloSinceMs && now - m_ourSquadSinceMs < kSoloAheadMs) {
+        if (m_soloAheadLoggedMs != m_ourSquadSinceMs) {
+            m_soloAheadLoggedMs = m_ourSquadSinceMs;
+            Log("PortSquad: our squad here is newer than the host's roster (Shepard alone for " +
+                std::to_string(static_cast<int>((now - m_hostSoloSinceMs) / 1000.0)) + " s): we are ahead of the host; our squadmates stay, and we wait for its squad");
+        }
+        return;
+    }
+    if (now - m_hostSoloSinceMs < kSoloMirrorMs || !eb.WorldSettled() || !PortWorld::Get().SameMapAsHost()) return;
+    if (m_possessed) { Release("the host's squad left it here (the host plays Shepard alone)"); return; }
+    APawn* me = eb.PlayerPawn();
+    std::string gone;
+    for (APawn* p : PortGame::SquadMembers()) {
+        if (p == me || p == m_originalShepard || !eb.IsA(p, "BioPawn") || eb.IsA(p, "SFXPawn_Player")) continue;
+        Parms::BoolReturn d{};
+        eb.Call(p, "Destroy", "Actor", &d);
+        gone += (gone.empty() ? "" : ", ") + eb.NameWithNumber(p) + (d.ReturnValue ? "" : " (refused)");
+    }
+    if (!gone.empty() && m_soloMirrorLogs < 20) {
+        ++m_soloMirrorLogs;
+        Log("PortSquad: the host's squad is Shepard alone here, ours still held " + gone + ": destroyed, as the host's game did (" +
+            std::to_string(static_cast<int>(now - m_hostSoloSinceMs)) + " ms after the host's roster said so)");
+    }
+}
+#endif
+
+#if ME_GAME == 1
+// v0.21.315 (me1-qa 003740: a client that rode to Virmire's camp stood in the host's Shepard, and stepping aside didn't last): a client
+// that watched the host in the Mako was still watching when the map became a hub (the host's squad is stored there), and in a hub nothing
+// ended that: our Shepard mirrored the host's and our input stayed locked for as long as we were there. The watch ends once our PC is
+// out of our copy of the Mako and has walked with the host for 1 s, outside talks and cutscenes; then we step aside from the host.
+void PortSquad::EndWatchInHub(double now) {
+    static double s_sinceMs = 0;
+    if (!m_watching) { s_sinceMs = 0; return; }
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    const int mode = eb.CurrentGameMode();
+    const bool ready = eb.WorldSettled() && me && IsLivePawn(me) && !eb.IsA(me, "Vehicle") && m_hostSpecialMode == 0 && m_mirror == me &&
+                       !PortGame::IsConversationMode(mode) && !PortGame::IsCinematicMode(mode);
+    if (!ready) { s_sinceMs = 0; return; }
+    if (s_sinceMs <= 0) { s_sinceMs = now; return; }
+    if (now - s_sinceMs < 1000.0) return;
+    s_sinceMs = 0;
+    m_watching = false;
+    eb.SetInputLocked(false);
+    SetShepardMirror(nullptr);
+    // its collision when the mirror began was the Mako seat's (off): a walking Shepard's again
+    Parms::SetCollision sc{ 1u, 1u, 0u };
+    eb.Call(me, "SetCollision", "Actor", &sc);
+    Field<uint32_t>(me, Actor_CollideFlags) |= Actor_bCollideWorld;
+    const uint8_t phys = Field<uint8_t>(me, Actor_Physics);
+    if (phys == Physics_None) {
+        Parms::SetPhysics ph{ Physics_Falling, {} };
+        eb.Call(me, "SetPhysics", "Actor", &ph);
+    }
+    if (m_body) { m_bodyTakenMs = now; m_stepAfterScene = true; }
+    Log("PortSquad: this map is a hub now and the host is on foot: we no longer watch it; " + eb.NameWithNumber(me) +
+        " is ours to walk again (physics was " + std::to_string(phys) + ")");
+}
+#endif
+
 void PortSquad::UpdatePossession(double now) {
     EngineBridge& eb = EngineBridge::Get();
+#if ME_GAME == 1
+    MirrorHostSoloSquad(now);   // v0.21.282
+#endif
+#if ME_GAME == 1
+    if (PortGame::HubBodyMode() && !eb.InMission()) EndWatchInHub(now);   // v0.21.315
+#endif
     if (PortGame::HubBodyMode() && !eb.InMission()) { BodyTick(); return; }   // R2: no possession in these hubs
     if (m_body) EndBody("we left the hub");
     if (m_lentUnselectable) RestoreLentSelectable();
@@ -654,24 +795,76 @@ void PortSquad::UpdatePossession(double now) {
     const bool special = m_hostSpecialMode != 0 && !PortGame::OnFootInSpecial(me);
     const bool want = mine && !lent && !watching && !atHelm && m_hostInMission && !special && (eb.InMission() || FindCompanion(mine) != nullptr);
     // v0.19.134: nor while our copy of the host's ended conversation still runs here (PortTalk ends it; ME1's +0xc856f6)
-    const bool canAcquire = want && !m_hostCinematic && !PortTalk::Get().StaleHostTalkHere();   // never take control during the host's cutscene (it places the squad)
+    // v0.21.145 (me2-qa 003297: the host launched BioP_N7DriveBy while we were still on BioP_N7ShipWreck waiting for its save; we
+    // possessed Tali there, moved her to the host's DriveBy coordinates, and she fell out of our level and died): a squadmate is
+    // taken only in the host's own map, never while we wait to follow it to another one
+    bool otherMap = false;
+    {
+        std::string ours = eb.MapName(), host = PortWorld::Get().HostMap();
+        for (char& c : ours) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        for (char& c : host) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        otherMap = !ours.empty() && !host.empty() && ours != host;
+    }
+    bool settling = false;   // v0.21.278
+    bool canAcquire = want && !otherMap && !m_hostCinematic && !PortTalk::Get().StaleHostTalkHere();   // never take control during the host's cutscene (it places the squad)
+#if ME_GAME == 1
+    // v0.21.278 (me1-qa 003369, 003350: Virmire, the host got out of the Mako at the salarian camp; we possessed the beach's Kaidan,
+    // BioPawn_5, 0.01 s after "the host's special section ended", and our game hung, then crashed at +0xC7592B. On the host the camp's
+    // JUG00 ADD_HENCHMEN touch (Sequence_235's NoncombatZone) took the squad away 0.5 s after the exit, "BIOA_JUG00 counts as a hub
+    // now"; its replay here then took away the squadmate we had just possessed): after the host's special section a squadmate is
+    // taken kSpecialSettleMs later, once the host's next roster (its hub or mission) and the level's replayed runs are here
+    constexpr double kSpecialSettleMs = 3000.0;
+    if (canAcquire && !m_possessed && m_specialEndMs > 0 && now - m_specialEndMs < kSpecialSettleMs) {
+        canAcquire = false;
+        settling = true;
+        static double s_settleLoggedFor = -1;
+        if (s_settleLoggedFor != m_specialEndMs) {
+            s_settleLoggedFor = m_specialEndMs;
+            Log("PortSquad: the host's special section just ended: " + std::string(NameOf(mine)) + " is taken in " +
+                std::to_string(static_cast<int>(kSpecialSettleMs)) + " ms (the host's squad and the level's runs settle first)");
+        }
+        m_status = std::string("The host got out. You get ") + NameOf(mine) + " in a moment...";
+    }
+    // v0.21.282: nor while the host's own squad is Shepard alone here (MirrorHostSoloSquad takes our squad's leftovers away)
+    if (canAcquire && !m_possessed && m_hostSoloSquad) { canAcquire = false; settling = true; }
+#endif
+    if (want && otherMap && !m_possessed) {
+        static uint64_t s_otherMapEpoch = 0;
+        if (s_otherMapEpoch != eb.WorldEpoch()) {
+            s_otherMapEpoch = eb.WorldEpoch();
+            Log("PortSquad: the host is on " + PortWorld::Get().HostMap() + ", we are on " + eb.MapName() + ": " + NameOf(mine) + " is taken once we follow it there");
+        }
+        m_status = std::string("The host is on another map. You get ") + NameOf(mine) + " when you follow it there.";
+    }
 
     if (m_possessed) {
         if (!want && (lent || watching || atHelm) && !eb.InMission()) {   // R3: in a hub, control comes back where we stood
             m_preLendPos = eb.Location(m_possessed);
             m_preLendYaw = eb.Rotation(m_possessed).Yaw;
             m_preLendValid = true;
+            m_lendGiveBack = true;
+            m_lendGiveBackEpoch = eb.WorldEpoch();
+            // ME2 v0.21.187 (me2-qa 003560, PtyMtL vault: the spot kept at the lend read (0, 0, 0); after the vault scene Kasumi went
+            // back there, out of every art level, and fell 260000 units): the world origin is no spot to keep, and where the host's
+            // Shepard stood is kept too, so a scene that takes the party elsewhere doesn't send us back (the restore below)
+            if (std::fabs(m_preLendPos.X) < 1.0f && std::fabs(m_preLendPos.Y) < 1.0f && std::fabs(m_preLendPos.Z) < 1.0f) m_preLendValid = false;
+            {
+                TransformSample hs;
+                m_preLendHostValid = !m_remote[0].Empty() && m_remote[0].Sample(now, hs);
+                if (m_preLendHostValid) m_preLendHostPos = FVector(hs.pos[0], hs.pos[1], hs.pos[2]);
+            }
             {   // v0.19.97 (P95-1, 000834/000837: "back where we stood: OK", then Jacob outside the hull): where it was kept
-                char line[200];
-                snprintf(line, sizeof(line), "PortSquad: keeping our spot for after the host's scene: (%.0f, %.0f, %.0f) yaw %d (%s)",
-                         m_preLendPos.X, m_preLendPos.Y, m_preLendPos.Z, m_preLendYaw, lent ? "lent" : "watching");
+                char line[220];
+                snprintf(line, sizeof(line), "PortSquad: keeping our spot for after the host's scene: (%.0f, %.0f, %.0f) yaw %d (%s)%s",
+                         m_preLendPos.X, m_preLendPos.Y, m_preLendPos.Z, m_preLendYaw, lent ? "lent" : "watching",
+                         m_preLendValid ? "" : ": the world origin, not kept");
                 Log(line);
             }
         }
         if (!want) Release(lent ? "the story needs it" : watching ? "we watch the host's hub talk" : atHelm ? "we are at the galaxy map (Shepard's)" : m_hostSpecialMode ? "the host is in a special section" : "claim released or left the mission");
         else if (Identify(m_possessed) != mine) { Release("you claimed another squadmate"); m_nextPossessMs = 0; }
     }
-    if (want && !canAcquire && !m_possessed) m_status = "Waiting for the host's cutscene to end...";
+    if (want && !canAcquire && !m_possessed && !settling) m_status = "Waiting for the host's cutscene to end...";
     if (lent && !m_possessed) m_status = std::string(NameOf(mine)) + " is needed by the story. Watching the host until the scene is over.";
     else if (watching && mine && !m_possessed) m_status = "Watching the host's talk. You get " + std::string(NameOf(mine)) + " back when it is over.";
     else if (atHelm && mine && !m_possessed) m_status = "At the galaxy map. You get " + std::string(NameOf(mine)) + " back when you close it.";
@@ -741,6 +934,48 @@ void PortSquad::UpdatePossession(double now) {
                          eb.NameWithNumber(comp).c_str(), dist, parkedInHub ? ", in a hub, after the possession" : "", loc.ReturnValue ? "OK" : "REFUSED");
                 Log(line);
             };
+            // ME2 v0.21.189 (me2-qa 003578, PtyMtL vault: the give-back moved Kasumi beside the host, but our copy hadn't shown the
+            // vault's art level BioA_PtyMtL_300Vault (our game shows it only on our own pawn's trigger touch), so she fell 95000
+            // units): a give-back with no kept spot that goes beside the host first needs a floor there. Without one, the art levels
+            // the host shows are shown here and the possession waits (up to 15 s) for the floor
+            bool holdForFloor = false;
+            if (m_lendGiveBack && m_lendGiveBackEpoch == eb.WorldEpoch() && !m_preLendValid && !eb.InMission()) {
+                const FVector at = eb.Location(comp);
+                const bool origin = std::fabs(at.X) < 1.0f && std::fabs(at.Y) < 1.0f;
+                if (origin || dist > kMaxCompanionStartDistance) {
+                    Parms::ActorTrace t{};
+                    t.TraceStart = { hostPos.X, hostPos.Y, hostPos.Z + 40.0f };
+                    t.TraceEnd = { hostPos.X, hostPos.Y, hostPos.Z - 400.0f };
+                    t.bTraceActors = 0;
+                    UObject* tpc = eb.PC();
+                    const bool floor = tpc && eb.Call(tpc, "Trace", "Actor", &t) && t.ReturnValue;
+                    if (!floor) {
+                        if (m_giveBackWaitMs <= 0.0) m_giveBackWaitMs = now;
+                        const int asked = ShowHostArtLevels(now);
+                        if (now - m_giveBackWaitMs < 15000.0) {
+                            holdForFloor = true;
+                            m_nextPossessMs = now + 500.0;
+                            static uint64_t s_holdLogEpoch = 0;
+                            if (s_holdLogEpoch != eb.WorldEpoch() || asked) {
+                                s_holdLogEpoch = eb.WorldEpoch();
+                                char line[200];
+                                snprintf(line, sizeof(line), "PortSquad: given back with no spot kept, but no floor under the host's Shepard here yet (%.0f, %.0f, %.0f); "
+                                         "%d of the host's art levels asked; we wait to take %s", hostPos.X, hostPos.Y, hostPos.Z, asked, NameOf(mine));
+                                Log(line);
+                            }
+                            m_status = "Waiting for the level by the host...";
+                        } else {
+                            Log("PortSquad: no floor under the host's Shepard here after 15 s; we take our squadmate anyway");
+                        }
+                    } else if (m_giveBackWaitMs > 0.0) {
+                        char line[120];
+                        snprintf(line, sizeof(line), "PortSquad: a floor under the host's Shepard here after %.1f s", (now - m_giveBackWaitMs) / 1000.0);
+                        Log(line);
+                    }
+                }
+            }
+            if (!holdForFloor) {
+            m_giveBackWaitMs = 0.0;
             if (dist > kMaxCompanionStartDistance && eb.InMission()) moveBesideHost();   // a hub squadmate stays where it stands
             {
                 const std::vector<APawn*> squadBefore = PortGame::SquadMembers();
@@ -762,6 +997,30 @@ void PortSquad::UpdatePossession(double now) {
                 pick |= Pawn_bCanPickupInventory;
                 // v0.19.98 (P97-2, 000848: the kept spot by the deck-2 elevator was restored exactly, then Jacob fell 170 units out
                 // of the hull: its floor was gone by the end of the talk): a floor under the kept spot first, else we stay put
+                // ME2 v0.21.187 (me2-qa 003560): a scene that moved the host's Shepard far (the PtyMtL vault door's scene) took
+                // the party elsewhere: we stay where the scene left us (beside him if that is far from him too)
+                if (m_preLendValid && m_preLendHostValid && !eb.InMission() && (hostPos - m_preLendHostPos).Size() > kMaxCompanionStartDistance) {
+                    char line[220];
+                    snprintf(line, sizeof(line), "PortSquad: the host's scene moved its Shepard %.0f units (to (%.0f, %.0f, %.0f)): not back to our kept spot; "
+                             "we stay where the scene left us", (hostPos - m_preLendHostPos).Size(), hostPos.X, hostPos.Y, hostPos.Z);
+                    Log(line);
+                    m_preLendValid = false;
+                    if (dist > kMaxCompanionStartDistance) moveBesideHost();
+                }
+                m_preLendHostValid = false;
+                // ME2 v0.21.188 (me2-qa 003572, PtyMtL vault: no spot was kept (the origin), and the give-back left Kasumi where the
+                // story had parked her, (0, 0, -74), 8000 units from the host; she fell): a give-back with no spot to go back to,
+                // far from the host's Shepard or at the world origin, goes beside him
+                if (m_lendGiveBack && m_lendGiveBackEpoch == eb.WorldEpoch() && !m_preLendValid && !eb.InMission()) {
+                    const FVector at = eb.Location(comp);
+                    const bool origin = std::fabs(at.X) < 1.0f && std::fabs(at.Y) < 1.0f;
+                    if (origin || dist > kMaxCompanionStartDistance) {
+                        Log(std::string("PortSquad: given back with no spot kept, ") + (origin ? "at the world origin" : "far from the host's Shepard") +
+                            ": beside him");
+                        moveBesideHost();
+                    }
+                }
+                m_lendGiveBack = false;
                 if (m_preLendValid && !eb.InMission()) {
                     Parms::ActorTrace t{};
                     t.TraceStart = { m_preLendPos.X, m_preLendPos.Y, m_preLendPos.Z + 40.0f };
@@ -775,6 +1034,9 @@ void PortSquad::UpdatePossession(double now) {
                                  m_preLendPos.X, m_preLendPos.Y, m_preLendPos.Z, hit ? "the trace hit 150+ units lower" : "the trace hit nothing");
                         Log(line);
                         m_preLendValid = false;
+                        // v0.21.179 (me2-qa 003450, PtyMtL: the scene ended in another room, the car ride's set; Kasumi stayed there):
+                        // far from the host's Shepard as well, it goes beside him
+                        if (dist > kMaxCompanionStartDistance) moveBesideHost();
                     }
                 }
                 if (m_preLendValid && !eb.InMission()) {   // R3: back where we stood before the host's scene
@@ -814,6 +1076,7 @@ void PortSquad::UpdatePossession(double now) {
                 PortGame::AfterHandBack(comp);
                 m_status = "Possession failed (see the log). Retrying...";
             }
+            }   // !holdForFloor (v0.21.189)
         }
     }
 
@@ -867,6 +1130,47 @@ void PortSquad::StationTick(APawn* body, double now) {
     }
 }
 
+#if ME_GAME == 1
+// v0.21.303 (me1-qa 003616: a client that reloaded during the host's talk with Chakwas stood inside the host's Shepard, half of each face
+// in the host's close-up): a client loads the host's save, so it starts where the host's Shepard stood; it walks off by itself, but not
+// when the host's talk goes on. Within 15 s of taking our body, if it stands in the host's Shepard, it steps 130 units aside once.
+void PortSquad::StepAsideFromHost(APawn* shepard, double now) {
+    if (m_bodyTakenMs <= 0) return;
+    // v0.21.305: after a scene, only once the watch is over (it may put our Shepard back where it stood)
+    if (m_stepAfterScene && PortScenes::Get().HubWatching()) { m_bodyTakenMs = now; return; }
+    if (now - m_bodyTakenMs > 15000.0) { m_bodyTakenMs = 0; return; }
+    FVector host;
+    if (!RecentPosition(0, host, 1000.0)) return;   // no sample from it yet
+    m_bodyTakenMs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    const FVector at = eb.Location(shepard);
+    if ((at - host).Size2D() > 60.0f || std::fabs(at.Z - host.Z) > 150.0f) return;
+    UObject* pc = eb.PC();
+    if (!pc) return;
+    const double yaw = eb.Rotation(shepard).Yaw * (3.14159265358979 / 32768.0);
+    static const double kTurns[] = { 3.93, 2.36, 3.14, 4.71, 1.57, 5.5, 0.79 };   // behind left, behind right, behind, left, right, ahead
+    for (const double turn : kTurns) {
+        const float cx = static_cast<float>(std::cos(yaw + turn)), cy = static_cast<float>(std::sin(yaw + turn));
+        Parms::ActorTrace wall{};   // room for the body too: 40 units more than the step
+        wall.TraceStart = { at.X, at.Y, at.Z };
+        wall.TraceEnd = { at.X + cx * 170.0f, at.Y + cy * 170.0f, at.Z };
+        wall.bTraceActors = 0;
+        if (!eb.Call(pc, "Trace", "Actor", &wall) || wall.ReturnValue) continue;
+        Parms::ActorTrace floor{};
+        floor.TraceStart = { at.X + cx * 130.0f, at.Y + cy * 130.0f, at.Z };
+        floor.TraceEnd = { at.X + cx * 130.0f, at.Y + cy * 130.0f, at.Z - 160.0f };
+        floor.bTraceActors = 0;
+        if (!eb.Call(pc, "Trace", "Actor", &floor) || !floor.ReturnValue) continue;
+        Parms::SetLocation loc{ { at.X + cx * 130.0f, at.Y + cy * 130.0f, at.Z }, 0 };
+        eb.Call(shepard, "SetLocation", "Actor", &loc);
+        if (!loc.ReturnValue) continue;
+        Log(std::string("PortSquad: ") + (m_stepAfterScene ? "after the scene we stand" : "we loaded in") + " where the host's Shepard stands (" + std::to_string(static_cast<int>((at - host).Size2D())) + " units): stepped 130 units aside");
+        return;
+    }
+    Log(std::string("PortSquad: ") + (m_stepAfterScene ? "after the scene we stand" : "we loaded in") + " where the host's Shepard stands, and no free spot was found beside it: left there");
+}
+#endif
+
 void PortSquad::BodyTick() {
     EngineBridge& eb = EngineBridge::Get();
     if (m_possessed) Release("ME1 hubs use a body instead");
@@ -908,6 +1212,10 @@ void PortSquad::BodyTick() {
         m_body = comp;
         m_bodyShepard = shepard;
         m_bodyHomePos = eb.Location(comp); m_bodyHomeRot = eb.Rotation(comp); m_bodyHasHome = true;   // v0.21.27
+#if ME_GAME == 1
+        m_bodyTakenMs = EngineBridge::NowMs();
+        m_stepAfterScene = m_bodySceneSeen = false;
+#endif
         SetPuppet(comp, true);
         const uint32_t f = Field<uint32_t>(comp, Actor_CollideFlags);
         m_bodyHadCollide = (f & Actor_bCollideActors) != 0;
@@ -928,6 +1236,12 @@ void PortSquad::BodyTick() {
     // v0.20.51 (the 5 Nov people session, A5: our Shepard stood inside the lent Kaidan during the host's talk): while the host's
     // story has our body, the body stays shown and our Shepard hidden; our Shepard shows only in a scene of our own
     const bool scene = (PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode)) && !PortBorrow::Get().MineLent();
+#if ME_GAME == 1
+    // v0.21.305 (me1-qa 003622: a squadmate claimed in a running talk, and one that had stepped aside before it, stood in the host's
+    // Shepard once the talk was over; the talk places our Shepard): the check runs again when a scene ends here
+    if (scene) m_bodySceneSeen = true;
+    else if (m_bodySceneSeen) { m_bodySceneSeen = false; m_bodyTakenMs = EngineBridge::NowMs(); m_stepAfterScene = true; }
+#endif
     if (scene != m_bodyShowsShepard) {
         m_bodyShowsShepard = scene;
         Parms::SetHidden hs{ scene ? 0u : 1u };
@@ -936,6 +1250,9 @@ void PortSquad::BodyTick() {
         eb.Call(m_body, "SetHidden", "Actor", &hb);
         Log(std::string("PortSquad: ") + (scene ? "a scene: our Shepard shows, our body hides" : "our body shows, our Shepard hides"));
     }
+#if ME_GAME == 1
+    if (!scene) StepAsideFromHost(shepard, EngineBridge::NowMs());   // v0.21.303
+#endif
     if (!scene) eb.ApplyPuppetTransform(m_body, eb.Location(shepard), eb.Rotation(shepard), eb.Velocity(shepard));
 }
 
@@ -947,7 +1264,19 @@ void PortSquad::HostBodyTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     TransformSample s{};
-    bool want = net.IsClient() && !eb.InMission() && eb.WorldSettled() && !m_possessed && !m_watching;
+    // v0.21.122 (ME2, PortGame::FallbackHostBody): outside ME1's hub mode, only while we play our own Shepard as the fallback (the
+    // host has no squad here: no squadmate to claim, so LocalShepard is our player pawn, not the host's copy), in a mission or not
+    // v0.21.123 (me2-qa 003011): (1) right after a join, before its claim landed, a client plays its Shepard too and got a body for 3 s
+    // (N7ShipWreck): the fallback also needs the host's word that it has no squad here (a roster from the last 5 s listing none);
+    // (2) the body stood in view during the host's opening cinematic while we were on our pre-mission screens: hidden then too
+    const bool hubMode = PortGame::HubBodyMode();
+    bool want = net.IsClient() && eb.WorldSettled() && !m_possessed && !m_watching &&
+                (hubMode ? !eb.InMission() : (LocalShepard() && LocalShepard() == eb.PlayerPawn() && m_available.empty() &&
+                                              m_rosterRecvMs > 0 && now - m_rosterRecvMs < 5000.0 && !m_hostCinematic &&
+                                              !PortIntro::Get().ClientWaitingForSquad() &&   // v0.21.124 (003012: the host at its squad screen)
+                                              m_rosterSquadEpoch != eb.WorldEpoch()));
+    // v0.21.125 (me2-qa 003020): never in a world where the host's roster named a squad: leaving N7ShipWreck for Arrival, the host's
+    // last rosters there listed none (its world was going) and a body showed for 1.5 s before the host's map change was announced
     // v0.20.50 (the 5 Nov ME1 people session: every client load failed with "The save cannot currently be accessed" after a host
     // body was spawned in the client's main-menu world): only in the host's own map, never at the main menu
     if (want) {
@@ -967,8 +1296,23 @@ void PortSquad::HostBodyTick(double now) {
         if (PortGame::HostBody()) PortGame::HostBodyTick(false, FVector(0, 0, 0), FRotator{}, FVector(0, 0, 0), nullptr);
         return;
     }
+#if ME_GAME == 1
+    // v0.21.309 (me1-qa 003690: a client with no squadmate to claim is its own Shepard, loaded in where the host's stands, both seen in
+    // one spot): it steps aside too, once each time the host's body comes up (a load, a scene's end)
+    const bool ownShepard = hubMode && !m_body && LocalShepard() && LocalShepard() == eb.PlayerPawn();
+    if (ownShepard && m_hostBodyWantMs <= 0) {
+        static uint64_t s_epoch = 0;
+        m_stepAfterScene = s_epoch == eb.WorldEpoch();
+        s_epoch = eb.WorldEpoch();
+        m_bodyTakenMs = now;
+    }
+#endif
     if (m_hostBodyWantMs <= 0) m_hostBodyWantMs = now;
-    if (now - m_hostBodyWantMs < 1000.0) return;
+    // v0.21.122: the fallback waits 5 s (a client plays its Shepard for a moment after a load too, until its claim lands)
+    if (now - m_hostBodyWantMs < (hubMode ? 1000.0 : 5000.0)) return;
+#if ME_GAME == 1
+    if (ownShepard) StepAsideFromHost(eb.PlayerPawn(), now);
+#endif
     APawn* lightFrom = (m_body && IsLivePawn(m_body)) ? m_body : eb.PlayerPawn();
     PortGame::HostBodyTick(true, FVector(s.pos[0], s.pos[1], s.pos[2]), FRotator(s.pitch, s.yaw, s.roll), FVector(s.vel[0], s.vel[1], s.vel[2]), lightFrom);
 }
@@ -1148,6 +1492,111 @@ void PortSquad::KeepBodyLevelsShown(double now) {
     }
 }
 
+// v0.21.244 (ME1, 15 Dec people session note 1, "frequent loading screens" with Wrex claimed: KeepBodyLevelsShown found
+// BIOA_NOR10_11_DSG "not loaded" every 2-3 s on the host and on Alex's client while Wrex walked the upper decks, each streaming
+// trigger the players crossed having asked his room away; each show was then a load from disk, and Alex's Wrex was a new pawn each
+// time). A room the game asks away while still in memory (LoadedLevel set) is asked back here before the engine's streaming update
+// acts on it. More than 40 in 10 s pauses this for 10 s (a trigger storm); a room already gone is left to KeepBodyLevelsShown.
+void PortSquad::KeepBodyLevelsNow(const char* why) {
+    if (!PortGame::HubBodyMode()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (!net.IsActive() || !eb.InGame() || eb.InMission() || !eb.WorldSettled()) return;
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.PC()) return;
+    const double now = EngineBridge::NowMs();
+    if (now < m_keptPauseUntilMs) return;
+    const uint64_t epoch = eb.WorldEpoch();
+    if (m_bodyLevelLsEpoch != epoch) {
+        for (auto& l : m_bodyLevelLs) l = nullptr;
+        for (auto& p : m_bodyLevelLsPkg) p.clear();
+        m_bodyLevelLsEpoch = epoch;
+    }
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        const std::string& pkg = m_bodyLevel[s];
+        if (pkg.empty() || !m_claims[s]) continue;
+        if (m_bodyLevelLsPkg[s] != pkg) {
+            m_bodyLevelLsPkg[s] = pkg;
+            m_bodyLevelLs[s] = nullptr;
+            auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+            for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i)
+                if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), pkg.c_str()) == 0) {
+                    m_bodyLevelLs[s] = levels.Data[i];
+                    break;
+                }
+        }
+        UObject* ls = m_bodyLevelLs[s];
+        if (!ls || !eb.IsLiveObject(ls)) continue;
+        const uint32_t f = Field<uint32_t>(ls, LevelStreaming_Flags);
+        if ((f & LevelStreaming_bShouldBeVisible) && (f & LevelStreaming_bShouldBeLoaded)) continue;
+        if (!Field<UObject*>(ls, LevelStreaming_LoadedLevel)) continue;   // gone already: KeepBodyLevelsShown loads it again
+        if (now - m_keptWindowMs > 10000.0) { m_keptWindowMs = now; m_keptInWindow = 0; }
+        if (++m_keptInWindow > 40) {
+            m_keptPauseUntilMs = now + 10000.0;
+            Log("PortSquad: our game asked a body's room away more than 40 times in 10 s; not keeping it at once for 10 s (" + pkg + ")");
+            return;
+        }
+        Parms::UpdateLevelStreaming u{ Field<FNameRaw>(ls, LevelStreaming_PackageName), 1u, 1u, 0u };
+        const bool called = eb.Call(eb.PC(), "ClientUpdateLevelStreamingStatus", "PlayerController", &u);
+        const int n = ++m_keptNow;
+        if (n <= 20 || n % 100 == 0)
+            Log(std::string("PortSquad: ") + why + " asked " + pkg + " away (" + (net.IsClient() ? std::string("our body's room") : PlayerName(s) + "'s squadmate's room") +
+                ", still loaded" + ((f & LevelStreaming_bIsVisible) ? ", shown" : "") + "); kept at once: " + (called ? "OK" : "FAILED") + " (" + std::to_string(n) + " in all)");
+    }
+    // v0.21.296: the room of the host's talk we started here (KeepTalkLevel)
+    if (m_talkLevelPkg.empty()) return;
+    if (m_talkLevelEpoch != epoch) { m_talkLevelPkg.clear(); m_talkLevelLs = nullptr; return; }
+    {
+        PortGame::ConvState c;
+        if (PortGame::ReadConversation(c) && c.active && !c.ended && !c.ambient) m_talkLevelUntilMs = std::max(m_talkLevelUntilMs, now + 1500.0);
+    }
+    if (now > m_talkLevelUntilMs) {
+        Log("PortSquad: the host's talk here is over: " + m_talkLevelPkg + " is left to our game again (" + std::to_string(m_talkKept) + " keep(s))");
+        m_talkLevelPkg.clear(); m_talkLevelLs = nullptr;
+        return;
+    }
+    if (!m_talkLevelLs) {
+        auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+        for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i)
+            if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), m_talkLevelPkg.c_str()) == 0) {
+                m_talkLevelLs = levels.Data[i];
+                break;
+            }
+        if (!m_talkLevelLs) {   // the persistent level, or not a streaming level: nothing to keep
+            m_talkLevelPkg.clear();
+            return;
+        }
+    }
+    UObject* ls = m_talkLevelLs;
+    if (!eb.IsLiveObject(ls)) { m_talkLevelPkg.clear(); m_talkLevelLs = nullptr; return; }
+    const uint32_t f = Field<uint32_t>(ls, LevelStreaming_Flags);
+    if ((f & LevelStreaming_bShouldBeVisible) && (f & LevelStreaming_bShouldBeLoaded)) return;
+    if (!Field<UObject*>(ls, LevelStreaming_LoadedLevel)) return;   // gone already: the talk's start (PortScenes) shows it again
+    if (now - m_keptWindowMs > 10000.0) { m_keptWindowMs = now; m_keptInWindow = 0; }
+    if (++m_keptInWindow > 40) {
+        m_keptPauseUntilMs = now + 10000.0;
+        Log("PortSquad: our game asked the host's talk's room away more than 40 times in 10 s; not keeping it at once for 10 s (" + m_talkLevelPkg + ")");
+        return;
+    }
+    Parms::UpdateLevelStreaming u{ Field<FNameRaw>(ls, LevelStreaming_PackageName), 1u, 1u, 0u };
+    const bool called = eb.Call(eb.PC(), "ClientUpdateLevelStreamingStatus", "PlayerController", &u);
+    if (++m_talkKept <= 20 || m_talkKept % 100 == 0)
+        Log(std::string("PortSquad: ") + why + " asked " + m_talkLevelPkg + " away (the room of the host's talk that plays here, still loaded" +
+            ((f & LevelStreaming_bIsVisible) ? ", shown" : "") + "); kept at once: " + (called ? "OK" : "FAILED") + " (" + std::to_string(m_talkKept) + " in this talk)");
+}
+
+void PortSquad::KeepTalkLevel(const std::string& pkg, double untilMs) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (pkg.empty()) return;
+    if (_stricmp(pkg.c_str(), m_talkLevelPkg.c_str()) != 0 || m_talkLevelEpoch != eb.WorldEpoch()) {
+        m_talkLevelPkg = pkg; m_talkLevelLs = nullptr; m_talkKept = 0;
+        m_talkLevelEpoch = eb.WorldEpoch();
+        m_talkLevelUntilMs = untilMs;
+        Log("PortSquad: keeping " + pkg + " shown while the host's talk there plays here (a streaming change that asks it away is undone at once)");
+    }
+    m_talkLevelUntilMs = std::max(m_talkLevelUntilMs, untilMs);
+}
+
 // v0.20.5 (item 2): once per reason, why the body isn't here: the host's list, else every pawn of ours with that id
 // (level and its state, in the pawn list, hidden, controller, distance from our Shepard)
 void PortSquad::LogBodyMissing(uint8_t id) {
@@ -1238,6 +1687,33 @@ bool PortSquad::ShowLevel(const std::string& pkg, const std::string& why, double
         Log("PortSquad: showing " + pkg + " (" + LevelStateName(eb.StreamingLevelState(pkg)) + " here): " + why + ": " +
             (called ? "OK" : "FAILED") + (b.total > 1 ? " (" + std::to_string(b.total) + " times in this world)" : ""));
     return called;
+}
+
+// v0.21.189 (me2-qa 003578): every art level (bioa_) the host shows (its StateNet stream.<package> value a & 2: should show) that
+// isn't shown or on its way in here is asked through ShowLevel. ME1 reports no stream values: nothing is asked there.
+int PortSquad::ShowHostArtLevels(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.PC()) return 0;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    std::vector<std::string> pkgs;
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i) {
+        UObject* ls = levels.Data[i];
+        if (!ls || !eb.IsLiveObject(ls)) continue;
+        const uint32_t f = Field<uint32_t>(ls, LevelStreaming_Flags);
+        if ((f & LevelStreaming_bShouldBeVisible) && (f & LevelStreaming_bShouldBeLoaded)) continue;
+        std::string pkg = eb.FNameToString(Field<FNameRaw>(ls, LevelStreaming_PackageName));
+        std::string lower = pkg;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower.rfind("bioa_", 0) != 0) continue;
+        int32_t host[3] = {};
+        if (!StateNet::PeerValue(kSlotHost, "stream." + lower, StateNet::Field::Custom, host) || !(host[0] & 2)) continue;
+        pkgs.push_back(pkg);
+    }
+    int asked = 0;
+    for (const std::string& pkg : pkgs)
+        if (ShowLevel(pkg, "the host shows it, and our squadmate is given back beside the host's Shepard", now)) ++asked;
+    return asked;
 }
 
 void PortSquad::KeepClaimLevelsShown(double now) {
@@ -1531,10 +2007,18 @@ void PortSquad::SendLocalTransform(double now) {
     const PortGame::RemoteVehicleSupport* rv = PortGame::GetRemoteVehicleSupport();
     const bool ownVehicle = !host && rv && rv->sample && eb.PlayerPawn() && PortGame::IsOwnVehicle(eb.PlayerPawn());
     if (ownVehicle) pawn = eb.PlayerPawn();
+    // v0.21.283 (ME1, me1-qa 003429/003434: on the host's screen our Kaidan, BioPawn_9, stood inside the host's Shepard through
+    // Kirrahe's talk): in a scene our Shepard shows here on the talk's stage, where the host's stands, and our body hides where it was;
+    // the host's copy of our body follows what we send, so in that scene we send the body's own spot
+    if (!host && !ownVehicle && !m_possessed && m_body && m_bodyShowsShepard && IsLivePawn(m_body)) pawn = m_body;
     if (!pawn) return;
     // v0.20.82 (ME1 QA's 000957): a client sends only on the host's map. At the main menu InMission() is false, so ME1's
     // hub-Shepard rule sent our menu pawn, and the host took the claimed Garrus's AI away for it mid-fight.
     if (!host && (!eb.WorldSettled() || !PortWorld::Get().SameMapAsHost())) return;
+    // v0.21.166 (me2-qa 003391/003398: the host's first samples from a new map came ~8 s before its map announce, and a client still on
+    // the old map put its squadmate on those coordinates: it fell out of the level, again and again): the host sends only once this
+    // world's map has gone out
+    if (host && !PortWorld::Get().HostAnnouncedThisWorld()) return;
     m_lastSendMs = now;
     PawnTransformPacket p{};
     p.playerIndex = net.MySlot();
@@ -1597,6 +2081,27 @@ void PortSquad::ApplyRemoteTransforms(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     const uint8_t me = net.MySlot();
+    // v0.21.163 (ME2 me2-qa 003384: the host opened the prologue while we stayed on ShipWreck; our copy of its Shepard took the
+    // prologue's coordinates, a deadly spot here, and our Shepard died there 214 times after the claim's hand-back): a client on
+    // another map than the host's puts no transforms of the host's world on its pawns
+    if (net.IsClient() && !PortWorld::Get().HostMap().empty() && !PortWorld::Get().SameMapAsHost()) {   // v0.21.164 (me1-code): only a known other map
+        if (!m_otherMapLogged) {
+            m_otherMapLogged = true;
+            // v0.21.165 (me2-qa 003391: the host's announce came ~8 s after its first samples from the new map, so our copy of its Shepard
+            // already stood on the new map's coordinates here and died at the claim's hand-back): our copy of the host's Shepard goes
+            // beside the squadmate we play, on this map
+            std::string moved;
+            APawn* shep = LocalShepard();
+            if (shep && m_possessed && shep != m_possessed && eb.IsLiveObject(shep) && eb.IsLiveObject(m_possessed) && !eb.IsA(shep, "Vehicle")) {
+                const FVector at = eb.Location(m_possessed);
+                Parms::SetLocation sl{ { at.X + 120.0f, at.Y, at.Z + 20.0f }, 0 };
+                moved = eb.Call(shep, "SetLocation", "Actor", &sl) ? "; our copy of its Shepard put beside " + eb.NameWithNumber(m_possessed) : "; our copy of its Shepard could NOT be moved here";
+            }
+            Log("PortSquad: the host is on another map: its transforms wait until we are on its map" + moved);
+        }
+        return;
+    }
+    m_otherMapLogged = false;
     for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {
         // Client: our own slot only while the host's story has our squadmate (its copy follows the host's, PortBorrow).
         if ((slot == me && !(net.IsClient() && PortBorrow::Get().MineLent())) || m_remote[slot].Empty()) continue;
@@ -1621,6 +2126,9 @@ void PortSquad::ApplyRemoteTransforms(double now) {
             if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortGame::IsCinematicMode(eb.CurrentGameMode())) continue;
             // v0.21.224 (DownPoseLE1): while our copy of the downed host's Shepard lies in its ragdoll, the host's transforms wait
             if (DownPoseLE1::HoldsTransforms(pawn)) continue;
+            // v0.21.254 (me1-qa 003110): our copy of the host's Mako, still our PC's pawn after the host got out, took the host's walking
+            // Shepard samples until our exit and ended on the host's Shepard (our camera in its hull)
+            if (FallGuardLE1::HoldsHostSamples(pawn)) continue;
 #endif
         } else {
             pawn = FindCompanion(m_claims[slot]);
@@ -1740,7 +2248,7 @@ void PortSquad::HandleClaimResponse(const SelectSquadmateResponsePacket& p) {
 void PortSquad::BroadcastRoster() {
     NetManager& net = NetManager::Get();
     SquadRosterResponsePacket p{};
-    p.inMission = m_hostInMission ? 1 : 0;
+    p.inMission = m_hostInMission ? (m_hostSoloSquad ? 3 : 1) : 0;   // v0.21.282: bit 0x2 = the host's squad is Shepard alone (ME1)
     p.availableSquadCount = static_cast<uint8_t>(std::min<size_t>(m_available.size(), 8));
     for (uint8_t i = 0; i < p.availableSquadCount; ++i) p.availableSquad[i] = Wire(m_available[i]);
     for (uint8_t s = 0; s < kMaxPlayers; ++s) {
@@ -1757,14 +2265,20 @@ void PortSquad::BroadcastRoster() {
 
 void PortSquad::HandleRoster(const SquadRosterResponsePacket& p) {
     if (!NetManager::Get().IsClient()) return;
-    m_hostInMission = p.inMission != 0;
+    m_rosterRecvMs = EngineBridge::NowMs();
+    m_hostInMission = (p.inMission & 1) != 0;
+    const bool solo = (p.inMission & 2) != 0;   // v0.21.282
+    if (solo && !m_hostSoloSquad) m_hostSoloSinceMs = m_rosterRecvMs;
+    m_hostSoloSquad = solo;
     const uint8_t special = PortGame::SpecialSectionName(p.hostSpecialMode) ? p.hostSpecialMode : 0;
     if (special != m_hostSpecialMode)
         Log(special ? std::string("PortSquad: the host entered ") + PortGame::SpecialSectionName(special) + "; watching the host"
                     : std::string("PortSquad: the host's special section ended"));
+    if (m_hostSpecialMode && !special) m_specialEndMs = EngineBridge::NowMs();   // v0.21.278
     m_hostSpecialMode = special;
     m_available.clear();
     for (uint8_t i = 0; i < p.availableSquadCount && i < 8; ++i) if (const uint8_t id = FromWire(p.availableSquad[i])) m_available.push_back(id);
+    if (!m_available.empty()) m_rosterSquadEpoch = EngineBridge::Get().WorldEpoch();   // v0.21.125 (host body)
     for (uint8_t s = 0; s < kMaxPlayers; ++s) {
         m_claims[s] = FromWire(p.claimedByPlayer[s]);
         m_online[s] = p.slotConnected[s] != 0;
@@ -1782,6 +2296,10 @@ void PortSquad::BroadcastVitals() {
     for (uint8_t s = 0; s < kMaxPlayers; ++s) {
         if (s != 0 && (!m_claims[s] || !net.IsSlotReady(s))) continue;
         APawn* pawn = PawnForSlot(s);
+        // v0.21.243 (ME1): while the host drives, its player pawn is the vehicle (no pawn health): Shepard's numbers are its driver's
+        if (s == 0 && pawn)
+            if (const PortGame::SpecialSupport* sp = PortGame::GetSpecialSupport(); sp && sp->vitalsPawn)
+                if (APawn* v = sp->vitalsPawn(pawn)) pawn = v;
         if (!pawn) continue;
         PlayerVitalsEntry& e = p.entries[p.count++];
         e.playerIndex = s;
@@ -1938,6 +2456,11 @@ void PortSquad::FillSnapshot(GameSnapshot& s) {
         h.me = slot == me;
         h.name = PlayerName(slot);
         h.squad = slot == 0 ? "Shepard" : (m_claims[slot] ? NameOf(m_claims[slot]) : "no squadmate");
+        // v0.21.161 (me2-qa 003360, N7Mmnt6: Shepard goes alone; our list read 'Tali (you)' while we played our own Shepard): with
+        // the host's word that it has no squad here (as HostBodyTick's fallback), a client playing no squadmate is its Shepard
+        if (h.me && net.IsClient() && !m_possessed && !m_watching && m_available.empty() && m_rosterRecvMs > 0 &&
+            EngineBridge::NowMs() - m_rosterRecvMs < 5000.0 && m_rosterSquadEpoch != eb.WorldEpoch() && (eb.InMission() || !PortGame::HubBodyMode()))
+            h.squad = "Shepard (no squad here)";
         if (m_haveVitals[slot]) {
             const PlayerVitalsEntry& v = m_vitals[slot];
             h.hasVitals = true;
@@ -1954,6 +2477,14 @@ void PortSquad::FillSnapshot(GameSnapshot& s) {
                 h.hasHead = true;
                 h.headX = l.X; h.headY = l.Y; h.headZ = l.Z + kHeadOffset;
             } else if (m_remoteRecvMs[0] > 0 && EngineBridge::NowMs() - m_remoteRecvMs[0] < 3000.0 && m_remote[0].Sample(EngineBridge::NowMs(), hostAt)) {
+                h.hasHead = true;
+                h.headX = hostAt.pos[0]; h.headY = hostAt.pos[1]; h.headZ = hostAt.pos[2] + kHeadOffset;
+            }
+        } else if (!h.me && slot == 0 && net.IsClient() && LocalShepard() && LocalShepard() == eb.PlayerPawn()) {
+            // v0.21.118 (me2-qa 002969, Arrival by `open`: the host has no squad, we play our own Shepard as the fallback): our
+            // Shepard is ours to walk, not the host's copy, so the host's tag stood over our own head (tag1 882 units off). It
+            // follows the host's received position then, as ME1's hub tag does
+            if (m_remoteRecvMs[0] > 0 && EngineBridge::NowMs() - m_remoteRecvMs[0] < 3000.0 && m_remote[0].Sample(EngineBridge::NowMs(), hostAt)) {
                 h.hasHead = true;
                 h.headX = hostAt.pos[0]; h.headY = hostAt.pos[1]; h.headZ = hostAt.pos[2] + kHeadOffset;
             }

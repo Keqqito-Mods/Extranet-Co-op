@@ -36,6 +36,12 @@ public:
     // v0.10.0: one rank the way SFXGUI_SquadRecord.PurchasePowerRank does it (IncreaseRank + EvolvePower); public since
     // v0.18.10 (ExtraPowers buys rank 1 of a learned power with it)
     bool RankUp(APawn* pawn, const std::string& power, int evo, std::string& why);
+    // v0.21.131 (me3-qa 003537: the launch's squad menu listed no powers): with no squadmate pawn in this area (the Normandy's
+    // squad selection) the squadmate's FHenchmanSaveRecord in SFXEngine.HenchmanRecords holds its powers and points, as
+    // SFXGUI_Store.TalentResetHelper edits them; the costs are SFXPowerCustomAction's default RankCosts, as there
+    static uint8_t* RecordOf(SquadmateID id);
+    bool RecordRankUp(uint8_t* rec, const std::string& power, int evo, std::string& why);
+    static void RecordEvolved(uint8_t* rec, const std::string& power, int evolved[6]);   // 0 none, 1 A, 2 B at each rank
 private:
     SquadUpgrade() = default;
     bool AutoLevel(APawn* pawn, int& before, int& after, std::string& why);
@@ -46,6 +52,8 @@ private:
     UObject* LevelUpSystemDefault();
 
     UObject* m_cdo = nullptr;
+    int DefaultRankCost(int cur);
+    UObject* m_powerCdo = nullptr;
     std::string m_status;
 };
 

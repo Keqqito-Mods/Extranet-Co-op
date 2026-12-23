@@ -34,12 +34,16 @@ namespace ME3Coop {
 class PortScenes {
 public:
     static PortScenes& Get();
+    void ProbeHoldLate(double ms) { m_holdLateMs = ms; }   // v0.21.312 (cooptest holdlate): a talk found from now on is held this much later
     // v0.20.29 (ME1 QA's 000636): a conversation op this game has seen play as ambient (kept local) since the world loaded
     bool KnownAmbientOp(UObject* op) const { return m_ambientLogged.count(op) != 0; }
     // v0.20.31 (ME1 WORKLIST_2026-11-03 F4), v0.20.32 (000646: a far talk is decided only after 8 s, the wheel came at 0.14 s):
     // host, in a hub: the newest hub talk (last 5 minutes) is 1 sent to a player, 0 decided for nobody (its 8 s are over), -1 not
     // decided yet, -2 none known
     int HostHubTalkState(double now) const;
+    // v0.21.293 (ME1, me1-qa 003570): host: a client told us it is in a new world (its plot table ask after every load); a player whose
+    // squadmate the story borrowed sends no transforms, so this counts as "in our world" for a running talk or cutscene
+    void NoteClientWorld(uint8_t slot);
     void Initialize();
     void Tick();
     void OnSessionEnded();
@@ -67,6 +71,8 @@ private:
         UObject* op = nullptr;
         int32_t gobjIndex = -1;
         int32_t lastCount = 0;
+        int32_t sendBase = 0;          // v0.21.153 (host, ME2 respawn factories): ActivateCount when found; runs since it minus runsSent = unsent
+        int32_t runsSent = 0;
         bool interp = false, conv = false, attach = false, toggle = false;
         bool factory = false;          // SeqAct_ActorFactory (and subclasses)
         bool movie = false;            // v0.19.84: BioSeqAct_MovieBink (ME2's arrival cutscenes alternate Bink movies and matinees)
@@ -76,13 +82,21 @@ private:
         bool held = false;             // v0.21.99 (ME2, F2697): a spawner whose input links we disabled on a client (heldMask: which)
         uint32_t heldMask = 0;
         bool holdLogged = false;
+        bool activeLogged = false;   // v0.21.279 (ME1 ConvHoldTick)
+        int playClears = 0;          // v0.21.280 (ME1 ConvHoldTick)
+        bool everHeld = false;         // v0.21.156 (ME2): held on this client at some point: its runs here are the host's we started
+        double hostStartMs = 0;        // v0.21.158 (ME2): when we last started a host run of this factory here
+        double holdSeenMs = 0;       // v0.21.312 (cooptest holdlate): when ConvHoldTick first saw this talk
         double releaseUntilMs = 0;     // v0.21.99: the host's run is being started here: not held until then
+        int32_t releaseCount = -1;     // v0.21.146: its ActivateCount when released; held again as soon as one run went by
     };
     struct PendingStart { std::string path; uint32_t hash = 0; uint8_t kind = 0; uint8_t input = 0xFF; double arrivedMs = 0;
                           UObject* op = nullptr; int32_t countAtArrival = -1; bool ranJustBefore = false;
                           bool waitLogged = false; bool feederLogged = false;   // waitLogged: v0.19.91 (a host movie waiting for our chain)
-                          bool lendWaitLogged = false; };   // ME1 v0.21.205
-    struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; };   // hostShown: v0.19.82
+                          bool lendWaitLogged = false;   // ME1 v0.21.205
+                          bool spawnWaitLogged = false;  // ME2 v0.21.195
+                          double levelAskMs = 0; };      // ME1 v0.21.289: when we last asked its level shown
+    struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; uint8_t squadId = 0; };   // hostShown: v0.19.82; squadId: ME1 v0.21.294
 
     bool Alive(const Op& o) const;
     void ScanSlice();
@@ -94,16 +108,48 @@ private:
     void Report(Op& o);
     void SpawnHoldTick(bool on, double now);   // v0.21.99 (ME2, F2697): a client's spawners follow the host's runs
     void ReleaseHold(Op& o);
-    void HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now);
+    void ConvHoldTick(bool on, double now);    // v0.21.277 (ME1, me1-qa 003366): a client's story talks wait for the host's while it is in the Mako
+    void HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now, bool force = false);   // force: v0.21.153 (a spawner's unsent run)
     // v0.19.9 (D1) hubs. Host: conversation ops started here, waiting up to 8 s to see whose squadmate they use.
     // v0.20.5: askedBy = the player whose accepted hub use started it (0 none)
     struct HubTalk { UObject* op = nullptr; uint8_t input = 0xFF; double atMs = 0; uint8_t sentMask = 0; uint8_t askedBy = 0; };
+#if ME_GAME == 1
+    void AdoptRunningTalk(double now);   // v0.21.294 (me1-qa 003580): our talk began before any player joined
+    int32_t m_adoptTriedRes = 0;
+    double m_adoptTriedMs = 0;
+#endif
     std::vector<HubTalk> m_hubTalks;
     double m_lastHubTalkMs = 0; uint8_t m_lastHubTalkSent = 0;   // v0.20.31: the newest host hub talk and who got it
     void HostHubTalkTick(double now);
     uint8_t HubTalkSlots(UObject* op, std::string* why) const;                    // why: per slot (kMaxPlayers)
     uint8_t HubNearSlots(const HubTalk& t, std::string* why, std::string* notWhy) const;   // v0.20.5
     void HostSendHubOp(UObject* op, uint8_t input, uint8_t slot);
+    // v0.21.289 (ME1, DECISIONS bc8cb9c4: a player joins a running scene partway): host: the conversation op whose talk runs now, and
+    // which players have it; a player that comes (back) into our world while it runs (a join, a reload) is sent it and the picks so far
+    struct LiveTalk { UObject* op = nullptr; uint8_t input = 0xFF; uint8_t forMask = 0, gotMask = 0; double atMs = 0;
+                      double absentMs[kMaxPlayers] = {}, presentMs[kMaxPlayers] = {};
+                      // v0.21.291 (me1-qa 003561): a hub talk is for whoever its rules pick when they arrive too (its squadmate is in
+                      // it, it asked, or it is near); checked once a second per player not yet in forMask
+                      bool hub = false; uint8_t askedBy = 0; double evalMs[kMaxPlayers] = {}; };
+    LiveTalk m_liveTalk;
+    void NoteLiveTalk(UObject* op, uint8_t input, uint8_t forMask, uint8_t gotMask, double now);
+    void HostLiveTalkTick(double now);
+#if ME_GAME == 1
+    // v0.21.290 (ME1, DECISIONS bc8cb9c4, the cutscene half): host: the cinematic matinee playing now and who has it; a player that
+    // comes (back) into our world while it plays is sent its start, its bindings and where it is (KismetOpSeek). Client: the host's
+    // positions by matinee, and our late starts' ForceStartPosition, put back once the matinee plays
+    struct LiveScene { UObject* op = nullptr; double atMs = 0; uint8_t gotMask = 0; double absentMs[kMaxPlayers] = {}, presentMs[kMaxPlayers] = {}; };
+    LiveScene m_liveScene;
+    double m_clientWorldMs[kMaxPlayers] = {};   // v0.21.293
+    bool InOurWorld(uint8_t slot, double now, double& sinceMs);   // v0.21.293: transforms, or a new-world note not yet answered
+    struct Seek { float pos = 0, rate = 1; double atMs = 0; };
+    std::unordered_map<uint32_t, Seek> m_seeks;
+    struct SeekWatch { UObject* op = nullptr; float want = 0; double startMs = 0; uint32_t forceFlagWas = 0; float forceWas = 0;
+                       bool restored = false, checked = false; std::string path; };
+    std::vector<SeekWatch> m_seekWatch;
+    void HostLiveSceneTick(double now);
+    void SeekWatchTick(double now);
+#endif
     // Client: the host's talk with our squadmate plays here; where our (ME1 body mode) Shepard stood goes back after it.
     struct HubWatch { bool active = false; double startMs = 0, quietSinceMs = 0; APawn* shepard = nullptr; FVector pos; int32_t yaw = 0; uint64_t epoch = 0; };
     HubWatch m_hubWatch;
@@ -166,6 +212,12 @@ private:
     struct LevelLinger { double untilMs = 0; std::string why; };
     std::unordered_map<std::string, LevelLinger> m_levelLinger;
     std::string m_keptSetLogged;   // v0.19.135: the kept levels and their reasons, logged on change
+    // v0.21.131 (me2-qa 003154, Haestrom: BioD_SunTlA_401CDArrival, which our game was taking out, was shown again for a host
+    // ToggleHidden still due there, and stayed shown 8 min after the keep ended, host 0,0,0 / client 3,1,0): the levels a keep
+    // showed against our game's own streaming; once no reason holds one, it takes the host's streaming state (StateNet's stream.*)
+    // where the host has it hidden
+    std::unordered_map<std::string, uint64_t> m_sceneReShown;   // package -> world epoch
+    void HandSceneLevelsBack(const std::vector<std::string>& kept);
 public:
     bool KeepingSceneLevels() const { return !m_levelLinger.empty(); }   // v0.19.133: client, a level kept for a scene
 private:
@@ -189,7 +241,20 @@ private:
     int m_logs = 0, m_guardLogs = 0;
     int m_holdLogs = 0, m_heldCount = 0;   // v0.21.99
     bool m_holdOn = false;
+    bool m_missionWorld = false;   // ME2 v0.21.144: this world was a mission once (stays one while the game stores the squad)
+    bool m_missionHubLogged = false;
     double m_holdPollMs = 0;
+    bool m_convHoldOn = false;     // v0.21.277 (ME1)
+    double m_convHoldPollMs = 0;
+    double m_holdLateMs = 0;   // v0.21.312 (cooptest holdlate)
+    double m_soloWheelMs = 0;   // v0.21.311 (ME1): since when a held talk of ours waits on its wheel without the host
+    int m_soloEnds = 0;
+#if ME_GAME == 1
+    struct SoloMuted { UObject* op = nullptr; int32_t gobjIndex = -1; double untilMs = 0; int n = 0; int32_t count[8] = {}; };
+    SoloMuted m_soloMute;       // v0.21.314: the ended talk's op, its outputs' link counts
+    void SoloMute(UObject* op, double now);
+    void SoloMuteTick(double now);
+#endif
     int m_sent = 0, m_started = 0;
     bool m_sawActivated = false, m_forced = false;
 };

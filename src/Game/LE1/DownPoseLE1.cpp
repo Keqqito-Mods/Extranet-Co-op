@@ -95,7 +95,20 @@ void Feign(APawn* p, bool down, const char* why) {
     UObject* beh = BehaviorOf(p);
     if (!beh) return;
     Parms::FeignDeath f{ down ? 1u : 0u, 0u };
+    // v0.21.241 (me1-qa 002952: on a client, FeignDeath(true) on our copy of the host's Shepard, whose Controller still names our
+    // PlayerController (Possess leaves it, ARCHITECTURE 5z85), made our PC drive that copy at every down, with no Possess call; the get-ups
+    // didn't; PortSquad's v0.21.240 guard took the squadmate back 25-35 ms later): during the call the copy's Controller field is
+    // cleared, and put back right after, so the ragdoll never reaches our PC
+    UObject* pc = eb.PC();
+    UObject*& ctrl = Field<UObject*>(p, Pawn_Controller);
+    UObject* keptCtrl = nullptr;
+    if (pc && ctrl == pc && p != eb.PlayerPawn()) { keptCtrl = ctrl; ctrl = nullptr; }
     const bool ok = eb.Call(beh, "FeignDeath", "BioPawnBehavior", &f);
+    if (keptCtrl) {
+        if (!ctrl) ctrl = keptCtrl;
+        if (s_logs < 40) Log(std::string("DownPose: ") + eb.NameWithNumber(p) + " names our PlayerController: its Controller field was cleared during FeignDeath(" +
+                             (down ? "true" : "false") + ") and put back; we drive " + (eb.PlayerPawn() ? eb.NameWithNumber(eb.PlayerPawn()) : std::string("nobody")) + " after it");
+    }
     char line[260];
     snprintf(line, sizeof line, "DownPose: %s %s (%s): FeignDeath(%s) %s; physics %u, remain-in-ragdoll %d", Who(p), down ? "lies down" : "gets up", why,
              down ? "true" : "false", ok ? "called" : "FAILED", Field<uint8_t>(p, Actor_Physics), Field<int32_t>(beh, PawnBehavior_RemainInRagdoll));
@@ -163,7 +176,13 @@ void Tick() {
     if (now >= s_reLayAtMs && Field<uint8_t>(target, Actor_Physics) != Physics_RigidBody) {
         s_reLayAtMs = now + 1000.0;
         Parms::BoolReturn r{};
+        // v0.21.241: as in Feign, our PlayerController kept out of the ragdoll's reach
+        UObject* pc = eb.PC();
+        UObject*& ctrl = Field<UObject*>(target, Pawn_Controller);
+        UObject* keptCtrl = (pc && ctrl == pc && target != eb.PlayerPawn()) ? ctrl : nullptr;
+        if (keptCtrl) ctrl = nullptr;
         const bool ok = eb.Call(target, "InitRagdoll", "BioPawn", &r);
+        if (keptCtrl && !ctrl) ctrl = keptCtrl;
         if (s_logs++ < 40) Log(std::string("DownPose: ") + Who(target) + " stood up while still down; down again (InitRagdoll " + (ok && r.ReturnValue ? "ok" : "refused") + ")");
     }
 }

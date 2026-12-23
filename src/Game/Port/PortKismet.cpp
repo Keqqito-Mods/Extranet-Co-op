@@ -11,6 +11,7 @@
 #include "GameState.hpp"
 #include "PortCombat.hpp"
 #include "PortGame.hpp"
+#include "PortPlot.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
 
@@ -116,6 +117,9 @@ void PortKismet::OnSessionEnded() {
         if (restored) Log("PortKismet: " + std::to_string(restored) + " slowed touch event(s) back to their own retrigger delay");
     }
     m_pending.clear();
+#if ME_GAME == 1
+    m_noSquadSinceMs = 0; m_noSquadStage = 0;
+#endif
     m_hostAsks.clear();
     m_hubPrompt = HubPromptState{};
     m_hubWaiting = false;
@@ -127,6 +131,10 @@ void PortKismet::ResetWorld() {
     m_byPtr.clear();
     m_byHash.clear();
     m_pending.clear();
+#if ME_GAME == 1
+    m_noSquadSinceMs = 0; m_noSquadStage = 0;
+    m_lastMissionMs = 0;
+#endif
     m_hostAsks.clear();
     m_cursor = 0;
     m_fullPass = false;
@@ -149,6 +157,7 @@ bool PortKismet::Alive(const Entry& e) const {
 
 void PortKismet::Snapshot(Entry& e) const {
     e.downstream.clear();
+    e.targetCounts.clear();
     auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
     if (!outs.Data || outs.Count <= 0 || outs.Count > 32) return;
     for (int i = 0; i < outs.Count; ++i) {
@@ -156,7 +165,12 @@ void PortKismet::Snapshot(Entry& e) const {
         int32_t sum = 0;
         for (int k = 0; targets.Data && k < targets.Count && k < 64; ++k) {
             UObject* op = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
-            if (op && IsValidReadPtr(op, SeqOp_ActivateCount + 4)) sum += Field<int32_t>(op, SeqOp_ActivateCount);
+            const bool ok = op && IsValidReadPtr(op, SeqOp_ActivateCount + 4);
+            if (ok) sum += Field<int32_t>(op, SeqOp_ActivateCount);
+            // v0.21.197 (me2-qa 003682: BioD_PtyMtL_410Gunship's SeqEvent_Death_0 had fired, but its output 'only looked fired'): the
+            // engine doesn't count a run of an op that is already bActive (MassEffect2.exe+0x72619f, MassEffect1.exe+0x51cd5f), as a CombatController is all
+            // through its fight, so an op that runs at the snapshot proves nothing by standing still: not judged (-1)
+            e.targetCounts.push_back(ok && !(Field<uint32_t>(op, SeqOp_Flags) & SeqOp_bActive) ? Field<int32_t>(op, SeqOp_ActivateCount) : -1);
         }
         e.downstream.push_back(sum);
     }
@@ -168,7 +182,107 @@ uint32_t PortKismet::FiredOutputs(const Entry& e) const {
     uint32_t mask = 0;
     for (size_t i = 0; i < now.downstream.size() && i < e.downstream.size() && i < 32; ++i)
         if (now.downstream[i] > e.downstream[i]) mask |= 1u << i;
+    const uint32_t unfired = mask ? mask & UnfiredOutputs(e, now) : 0;
+    if (unfired) {
+        static int s_logs = 0;
+        if (s_logs < 40) {
+            ++s_logs;
+            char line[128];
+            snprintf(line, sizeof(line), ": outputs 0x%X only looked fired (another chain ran one of their ops); left out", unfired);
+            Log("PortKismet: " + e.path + line);
+        }
+    }
+    return mask & ~unfired;
+}
+
+// ME2 v0.21.194 (me2-qa 003660/003665: the client alone played twrli1_loginplease): the snapshot is as old as the event's last run,
+// so an op that another chain ran meanwhile made an output look fired. BioD_Exp1Lvl1_370OfficeAirlk's door event leads on output 3
+// (UsedWhenPlotLocked) to the talk and to SeqAct_SetBool_0; the terminal's use runs SetBool_0 too, and the door's next run was sent as
+// outputs 0x8. The engine raises ActivateCount each time it starts an op that isn't bActive (USequence::ExecuteActiveOps,
+// MassEffect2.exe+0x726198..0x7261ae), so an output with a linked action or condition that is idle and whose count stands still did
+// not fire. Not judged: disabled or delayed links, ops still running, sub-sequences (their inner events run instead).
+// ME1 from v0.21.310: its engine counts the same way (MassEffect1.exe+0x51cd57..0x51cd6e; the link delays read at +0x51cf51/57).
+uint32_t PortKismet::UnfiredOutputs(const Entry& e, const Entry& now) const {
+    if (now.targetCounts.size() != e.targetCounts.size()) return 0;
+    EngineBridge& eb = EngineBridge::Get();
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    if (!outs.Data || outs.Count <= 0 || outs.Count > 32) return 0;
+    uint32_t mask = 0;
+    size_t n = 0;
+    for (int i = 0; i < outs.Count; ++i) {
+        uint8_t* out = outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride;
+        const bool plain = !(Field<uint32_t>(out, SeqOutputLink_Flags) & SeqOutputLink_bDisabled) && Field<float>(out, SeqOutputLink_ActivateDelay) <= 0.0f;
+        auto& targets = Field<TArray<uint8_t>>(out, SeqOutputLink_Links);
+        for (int k = 0; targets.Data && k < targets.Count && k < 64; ++k, ++n) {
+            if (n >= now.targetCounts.size()) return 0;
+            if (!plain || (mask & (1u << i)) || e.targetCounts[n] < 0 || now.targetCounts[n] < 0 || now.targetCounts[n] != e.targetCounts[n]) continue;
+            uint8_t* link = targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride;
+            UObject* op = Field<UObject*>(link, SeqOutputInputLink_LinkedOp);
+            if (!eb.IsLiveObject(op) || (!eb.IsA(op, "SequenceAction") && !eb.IsA(op, "SequenceCondition"))) continue;
+            if (Field<uint32_t>(op, SeqOp_Flags) & SeqOp_bActive) continue;
+            const int32_t in = Field<int32_t>(link, SeqOutputInputLink_InputLinkIdx);
+            auto& ins = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
+            if (!ins.Data || in < 0 || in >= ins.Count) continue;
+            uint8_t* il = ins.Data + static_cast<size_t>(in) * SeqInputLink_Stride;
+            if ((Field<uint32_t>(il, SeqInputLink_Flags) & SeqInputLink_bDisabled) || Field<float>(il, SeqInputLink_ActivateDelay) > 0.0f) continue;
+            mask |= 1u << i;
+        }
+    }
     return mask;
+}
+
+// ME2 v0.21.194: no output seen firing and every linked one surely unfired: the event ran an output nothing hangs on (a touch's
+// UnTouched, a door's plain use). It is sent as that output; a mask of 0 makes the client run output 0, which the host didn't
+// (003665: Baria_Frontiers.SeqEvent_Touch_4's UnTouched, sent as 0x0, ran its Touched again on the client).
+uint32_t PortKismet::SilentOutput(const Entry& e) const {
+    Entry now = e;
+    Snapshot(now);
+    const uint32_t unfired = UnfiredOutputs(e, now);
+    if (!unfired) return 0;
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    uint32_t silent = 0;
+    for (int i = 0; outs.Data && i < outs.Count && i < 32; ++i) {
+        if (Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links).Count <= 0) { if (!silent) silent = 1u << i; }
+        else if (!(unfired & (1u << i))) return 0;
+    }
+    return silent;
+}
+
+// v0.21.281 (ME1, me1-qa 003381: Virmire JUG00 ADD_HENCHMEN.SeqEvent_Touch_0's Touched and UnTouched both lead to SequenceReference_1,
+// so FiredOutputs saw both rise and the host sent outputs 0x3; the client fired both, its Sequence_235 entered and left the
+// NoncombatZone at once, and its squad stayed while the host's went: the client possessed the beach Kaidan while the host puppeted the
+// camp's): a touch event whose outputs 0 and 1 both read as fired and share a linked op is told apart by its TouchedList: someone in
+// it now = Touched (0x1), empty = UnTouched (0x2). Other bits are kept.
+uint32_t PortKismet::TouchSide(const Entry& e, uint32_t mask) const {
+#if ME_GAME == 1 || ME_GAME == 2   // v0.21.162: ME2 too (me1-code's offer; LE2 TouchedList 0x148)
+    if (!e.isTouch || (mask & 0x3u) != 0x3u) return mask;
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    if (!outs.Data || outs.Count < 2) return mask;
+    auto linked = [&](int i, int k) -> UObject* {
+        auto& t = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        return (t.Data && k < t.Count) ? Field<UObject*>(t.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp) : nullptr;
+    };
+    auto count = [&](int i) {
+        auto& t = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        return t.Data ? std::min(t.Count, 64) : 0;
+    };
+    bool shared = false;
+    for (int a = 0; a < count(0) && !shared; ++a)
+        for (int b = 0; b < count(1) && !shared; ++b) shared = linked(0, a) && linked(0, a) == linked(1, b);
+    if (!shared) return mask;
+    const auto& touched = Field<TArray<UObject*>>(e.evt, SeqEventTouch_TouchedList);
+    const bool inside = touched.Data && touched.Count > 0;
+    const uint32_t side = inside ? 0x1u : 0x2u;
+    static int s_logs = 0;
+    if (s_logs < 20) {
+        ++s_logs;
+        Log("PortKismet: " + e.path + ": Touched and UnTouched lead to the same op; " + std::to_string(inside ? touched.Count : 0) +
+            " in it now, so this run was its " + (inside ? "Touched" : "UnTouched") + " (only that output sent)");
+    }
+    return (mask & ~0x3u) | side;
+#else
+    return mask;
+#endif
 }
 
 uint32_t PortKismet::ImpulseMask(const Entry& e) const {
@@ -229,6 +343,10 @@ void PortKismet::ScanSlice() {
         // buttons through a BioSeqEvt_PlayerInput in BIOA_STA60_09casino_DSG's Main_Sequence.Gambling, and the host-only rule switched
         // our copy off. Since v0.21.22 that game is its user's own screen, so its input is ours
         if (e.hostOnly && e.path.find("Main_Sequence.Gambling") != std::string::npos) e.hostOnly = false;
+#if ME_GAME == 1
+        // v0.21.300: a timed bar's cancel key is its user's: ours works here, and the host's press isn't sent
+        if (e.hostOnly && eb.IsA(o, "BioSeqEvt_PlayerInput") && SeqHasBar(Field<UObject*>(o, SeqObj_ParentSequence))) { e.hostOnly = false; e.localOnly = true; }
+#endif
 #if ME_GAME == 2
         // v0.21.30 (me2-qa 001900: after the host launched from BlbGtl's squad screen the client couldn't leave the pre-mission screens:
         // its Escape on Squad Weapons went back to Powers). ME2 dump BioP_BlbGtl.txt, Sequence_0.Hench_GUI_During_Map_Load:
@@ -406,17 +524,39 @@ void PortKismet::Tick() {
         if (m_hostOnlyBlocked) HostOnlyBlockTick(false);   // v0.20.75: the host's fires are sent in missions only
         if (HubActive()) { ScanSlice(); HubTick(EngineBridge::NowMs()); }
         else if (m_hubBlockedCount) HubRestore("hub uses are all local now (setting hubUseMode)");
+#if ME_GAME == 1
+        // v0.21.311 (me1-qa 003707: Virmire's camp turned into a hub 38 ms after the host left the Mako, before Kirrahe's touch and
+        // ADD_HENCHMEN's second one had settled for their send; 290 ms in 003441, where both went out): in the same world the host
+        // still sends what fires in the first second of a hub
+        if (net.IsHost() && m_lastMissionMs > 0) {
+            const double hubNow = EngineBridge::NowMs();
+            if (hubNow - m_lastMissionMs < 1000.0) HostPoll(hubNow, true);
+            else m_lastMissionMs = 0;
+        }
+        ClientNoSquadTick(EngineBridge::NowMs());   // v0.21.302
+#endif
         return;
     }
     ScanSlice();
     const double now = EngineBridge::NowMs();
+#if ME_GAME == 1
+    if (m_noSquadStage) Log("PortKismet: our mission squad is here; the rest of the host's events follow as usual");
+    m_noSquadSinceMs = 0; m_noSquadStage = 0;
+    m_lastMissionMs = now;
+#endif
     if (net.IsClient()) {
         if (now >= m_touchNextMs) { m_touchNextMs = now + 500.0; TouchBlock(PortSquad::Get().IsPossessing() && GameState::Get().Settings().hostOnlyTriggers.load()); }
         ClientApplyPending(now);
         ClientReportUses(now);
+#if ME_GAME == 1
+        BarTick(now);
+#endif
         OwnUseTick(now);
     } else {
         HostPoll(now);
+#if ME_GAME == 1
+        BarTick(now);
+#endif
         HostRetryAsks(now);
         OwnUseTick(now);
     }
@@ -432,10 +572,10 @@ void PortKismet::Tick() {
 }
 
 // Host (and the kismetwatch probe): a count that rose is sent once its outputs have run.
-void PortKismet::HostPoll(double now) {
+void PortKismet::HostPoll(double now, bool hubJustBegan) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
-    const bool send = net.IsHost() && net.ConnectedClientCount() > 0 && eb.InMission();
+    const bool send = net.IsHost() && net.ConnectedClientCount() > 0 && (eb.InMission() || hubJustBegan);
     for (auto& e : m_events) {
         if (!e.evt || !Alive(e)) { e.evt = nullptr; continue; }
         const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
@@ -457,8 +597,9 @@ void PortKismet::HostPoll(double now) {
                 Log("PortKismet: " + e.path + line);
             }
         }
-        if (e.pendingSinceMs <= 0 || now - e.pendingSinceMs < kOutputSettleMs) continue;
-        const uint32_t mask = e.impulseMask | FiredOutputs(e);
+        if (e.pendingSinceMs <= 0 || now - e.pendingSinceMs < m_settleMs) continue;
+        uint32_t mask = TouchSide(e, e.impulseMask | FiredOutputs(e));   // v0.21.281 (ME1)
+        if (!mask) mask = SilentOutput(e);   // ME2 v0.21.194, ME1 v0.21.310
         e.lastCount = std::max(c, e.pendingCount);
         e.pendingSinceMs = 0;
         Snapshot(e);
@@ -482,6 +623,9 @@ void PortKismet::HostPoll(double now) {
             if (e.repeatsHeld++ == 0) Log("PortKismet: " + e.path + " fires again within 1 s; repeats are sent at most once a second");
             continue;
         }
+#if ME_GAME == 1
+        if (net.IsHost() && net.IsActive() && !e.localOnly && TimedBarOf(e)) { BarStart(e, mask, now); continue; }   // v0.21.300
+#endif
         if (send && personal.empty() && !e.localOnly) {
             e.lastSentMs = now;
             e.lastSentMask = mask;
@@ -504,8 +648,8 @@ void PortKismet::HostPoll(double now) {
         }
         if (m_logged < kMaxLogged && ((send && !e.localOnly) || m_watch)) {
             ++m_logged;
-            char line[80];
-            snprintf(line, sizeof(line), " (count %d, outputs 0x%X)", e.lastCount, mask);
+            char line[120];
+            snprintf(line, sizeof(line), " (count %d, outputs 0x%X)%s", e.lastCount, mask, hubJustBegan ? ", in a hub's first second" : "");
             Log(std::string("PortKismet: ") + (!personal.empty() ? "kept (personal screen " + personal + ") " : e.localOnly ? "local " : send ? "sent " : "fired ") +
                 e.path + line);
         }
@@ -581,6 +725,9 @@ void PortKismet::ClientReportUses(double now) {
         e.pendingSinceMs = 0;
         Snapshot(e);
         if (!send) continue;
+#if ME_GAME == 1
+        if (e.ownAsk && TimedBarOf(e)) { BarStart(e, mask, now); continue; }   // v0.21.300
+#endif
         if (e.ownAsk) { AskHostOwnFire(e, mask); continue; }
         if (!PersonalOf(e).empty()) {
             if (m_logged < kMaxLogged) { ++m_logged; Log("PortKismet: we used " + e.path + ": a personal screen (" + e.personal + "), ours alone"); }
@@ -638,13 +785,42 @@ void PortKismet::OwnUseTick(double now) {
         (PortSquad::Get().IsPossessing() ? " (our squadmate)" : "") + "; " + m_ownUse.path);
 }
 
-void PortKismet::ClientApplyPending(double now) {
+#if ME_GAME == 1
+// v0.21.302 (me1-qa 003615: on the drop to Eden Prime the client's own squad setup never ran, and the host's events, which could have
+// run it, waited in m_pending for a mission squad the client could only get from them): the host sends these events in missions only, so
+// once they have waited 5 s here outside a scene, its mission touches are applied (the landing's first touch runs the whole chain);
+// 7 s later, still without a squad, all of them (the squad setup's own remote event among them).
+void PortKismet::ClientNoSquadTick(double now) {
+    if (!NetManager::Get().IsClient() || !GameState::Get().Settings().kismetSync.load() || m_pending.empty() || !PortWorld::Get().SameMapAsHost()) {
+        m_noSquadSinceMs = 0;
+        m_noSquadStage = 0;
+        return;
+    }
+    const int mode = EngineBridge::Get().CurrentGameMode();
+    if (m_noSquadStage == 0 && (PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode))) { m_noSquadSinceMs = now; return; }
+    if (m_noSquadSinceMs <= 0) m_noSquadSinceMs = now;
+    if (!m_fullPass) return;   // our events aren't all known yet
+    const double waited = now - m_noSquadSinceMs;
+    if (m_noSquadStage == 0 && waited >= 5000.0) {
+        m_noSquadStage = 1;
+        Log("PortKismet: the host is in a mission and we have no mission squad 5 s on: applying its mission touches (" + std::to_string(m_pending.size()) + " event(s) wait here)");
+        ClientApplyPending(now, true);
+    } else if (m_noSquadStage >= 1 && waited >= 12000.0) {
+        if (m_noSquadStage == 1) Log("PortKismet: still no mission squad 12 s on: applying all of the host's " + std::to_string(m_pending.size()) + " waiting event(s)");
+        m_noSquadStage = 2;
+        ClientApplyPending(now);
+    }
+}
+#endif
+
+void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
     EngineBridge& eb = EngineBridge::Get();
     if (m_pending.empty() || !PortWorld::Get().SameMapAsHost()) return;
     std::vector<PendingEvt> keep;
     for (auto& pd : m_pending) {
         const std::string path = pd.pkt.path;
         Entry* e = FindOrDup(pd.pkt.pathHash, path, std::string(pd.pkt.originator));   // v0.21.27: attached copies too
+        if (touchesOnly && (!e || !e->isTouch || path.rfind("BIOA_NOR", 0) == 0)) { keep.push_back(pd); continue; }   // v0.21.302
         if (!e) {
             // R1.3 (ME3 V10/V2): an event in a level that is still streaming in here waits for it (up to 3 minutes)
             if (m_fullPass && now - pd.firstMs > kPendingTtlMs && !PortWorld::Get().LevelStillLoading(path, now - pd.firstMs < 180000.0)) {
@@ -669,6 +845,9 @@ void PortKismet::ClientApplyPending(double now) {
             if (pd.waited && ours) Log("PortKismet: our own re_SpawnHenchmenFinished came " + std::to_string(static_cast<int>(now - pd.firstMs)) + " ms after the host's");
             COOP_EXPECT_MSG(ours, "V289.squadspawn", "our own re_SpawnHenchmenFinished didn't come within 30 s of the host's; the host's is used: " + path);
         }
+#endif
+#if ME_GAME == 1
+        if (TimedBarOf(*e)) { BarApply(*e, "the host's game"); continue; }   // v0.21.300: a finished bar's result (cancelled tries make the counts differ)
 #endif
         if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= pd.pkt.triggerCount) {   // our Kismet fired it already
             // v0.20.80 (ME1 QA's 000942: an op-net flag on a host touch the client never logged): say so, capped per world
@@ -916,6 +1095,158 @@ void PortKismet::AskHostOwnFire(Entry& e, uint32_t mask) {
     }
 }
 
+#if ME_GAME == 1
+// v0.21.300 (the 19 Dec session's #7, me1-qa 003608: a client's disarm showed the "Disarming" bar on the host's screen, crouched its
+// Shepard and took its Escape). Eden Prime's charges (BIOA_PRO10_11_DSG DemolitionCharges.BioSeqEvt_ArtPlaceableUsed_0.._3) start
+// REF_UNCMineralSurvey_<n>: BioSeqAct_MiniGame (a game mode) + BioSeqAct_Crouch on the local player, a 5 s DUI bar, Escape cancels it
+// (BioSeqEvt_PlayerInput); its "Succeeded" output runs the plot transition and adds 1 to the charge count (plot int 59). A replayed
+// use ran a whole bar of its own on every screen: a cancel on one left the others to disarm the charge. Now only the user has the
+// bar; its use is sent once the bar succeeds, and the other screens run what "Succeeded" leads to.
+bool PortKismet::SeqHasBar(UObject* seq) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!seq || !eb.IsLiveObject(seq) || !eb.IsA(seq, "Sequence")) return false;
+    // SequenceObjects is empty in the cooked levels: walk from the input links, inside this sequence only
+    std::vector<UObject*> todo, seen;
+    auto& ins = Field<TArray<uint8_t>>(seq, SeqOp_InputLinks);
+    for (int i = 0; ins.Data && i < ins.Count && i < 4; ++i)
+        if (UObject* t = Field<UObject*>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_LinkedOp)) todo.push_back(t);
+    bool mode = false, fill = false;
+    while (!todo.empty() && seen.size() < 48 && !(mode && fill)) {
+        UObject* op = todo.front();
+        todo.erase(todo.begin());
+        if (!op || !eb.IsLiveObject(op) || std::find(seen.begin(), seen.end(), op) != seen.end() || Field<UObject*>(op, SeqObj_ParentSequence) != seq) continue;
+        seen.push_back(op);
+        if (eb.IsA(op, "BioSeqAct_MiniGame")) mode = true;
+        if (eb.IsA(op, "BioSeqAct_DUISetBarFillPercent")) fill = true;
+        if (!eb.IsA(op, "Sequence")) HubChainNext(op, todo);
+    }
+    return mode && fill;
+}
+
+bool PortKismet::TimedBarOf(Entry& e) {
+    if (e.barState) {
+        if (e.barState == 2 && !EngineBridge::Get().IsLiveObject(e.barSeq)) e.barState = 1;
+        return e.barState == 2;
+    }
+    EngineBridge& eb = EngineBridge::Get();
+    e.barState = 1;
+    if (!e.evt || !eb.IsA(e.evt, "BioSeqEvt_ArtPlaceableUsed")) return false;
+    std::vector<UObject*> frontier{ e.evt };
+    for (int depth = 0; depth < 3 && !frontier.empty(); ++depth) {
+        std::vector<UObject*> next;
+        for (UObject* op : frontier) if (op && eb.IsLiveObject(op) && !eb.IsA(op, "Sequence")) HubChainNext(op, next);
+        for (UObject* op : next) {
+            if (!op || !eb.IsLiveObject(op) || !eb.IsA(op, "Sequence") || !SeqHasBar(op)) continue;
+            auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+            UObject* won = nullptr; UObject* over = nullptr;
+            for (int i = 0; outs.Data && i < outs.Count && i < 8; ++i) {
+                uint8_t* link = outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride;
+                UObject* fin = Field<UObject*>(link, SeqOutputLink_LinkedOp);
+                if (!fin || !eb.IsLiveObject(fin) || !eb.IsA(fin, "SequenceOp")) continue;
+                if (EngineBridge::FStringToUtf8(Field<FStringRaw>(link, SeqOutputLink_LinkDesc)) == "Succeeded") won = fin; else over = fin;
+            }
+            if (!won || !over) continue;
+            e.barState = 2; e.barSeq = op; e.barWon = won; e.barOver = over;
+            Log("PortKismet: " + e.path + " starts a timed bar (" + eb.NameWithNumber(op) + "): its user's own; the others get its result when it succeeds");
+            return true;
+        }
+        frontier.swap(next);
+    }
+    return false;
+}
+
+void PortKismet::BarStart(Entry& e, uint32_t mask, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsLiveObject(e.barWon) || !eb.IsLiveObject(e.barOver)) return;
+    e.barSinceMs = now; e.barOverMs = 0; e.barMask = mask;
+    e.barWonCount = Field<int32_t>(e.barWon, SeqOp_ActivateCount);
+    e.barOverCount = Field<int32_t>(e.barOver, SeqOp_ActivateCount);
+    Log("PortKismet: we used " + e.path + ": our own timed bar runs; sent when it succeeds");
+}
+
+void PortKismet::BroadcastFire(Entry& e, uint32_t mask, const std::string& originator) {
+    NetManager& net = NetManager::Get();
+    if (!net.IsHost() || net.ConnectedClientCount() <= 0) return;
+    KismetEventPacket k{};
+    k.triggerCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+    k.outputMask = mask;
+    k.pathHash = e.hash;
+    CopyToField(k.path, e.path);
+    CopyToField(k.originator, originator);
+    e.lastSentMs = EngineBridge::NowMs();
+    e.lastSentMask = mask;
+    net.Broadcast(CH_WORLD, k, true);
+    ++m_sent;
+}
+
+void PortKismet::BarTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& e : m_events) {
+        if (e.barSinceMs <= 0) continue;
+        if (!e.evt || !Alive(e) || !eb.IsLiveObject(e.barWon) || !eb.IsLiveObject(e.barOver)) { e.barSinceMs = 0; continue; }
+        const std::string took = std::to_string(static_cast<int>(now - e.barSinceMs)) + " ms";
+        if (Field<int32_t>(e.barWon, SeqOp_ActivateCount) > e.barWonCount) {
+            e.barSinceMs = 0;
+            e.barDone = true;
+            Log("PortKismet: our timed bar of " + e.path + " succeeded after " + took + ": sent now");
+            if (NetManager::Get().IsClient()) { AskHostOwnFire(e, e.barMask); continue; }
+            UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+            BroadcastFire(e, e.barMask, orig && eb.IsLiveObject(orig) && !eb.IsPendingKill(orig) ? eb.FullPath(orig, 12) : std::string());
+            continue;
+        }
+        // the other output comes at every end of the bar, a success too (in the same Kismet run): 300 ms for the success to show
+        if (e.barOverMs <= 0 && Field<int32_t>(e.barOver, SeqOp_ActivateCount) > e.barOverCount) e.barOverMs = now;
+        if (e.barOverMs > 0 ? now - e.barOverMs < 300.0 : now - e.barSinceMs < 60000.0) continue;
+        Log("PortKismet: our timed bar of " + e.path + (e.barOverMs > 0 ? " was cancelled after " : " never ended in ") + took + ": nothing sent");
+        e.barSinceMs = 0;
+    }
+}
+
+bool PortKismet::BarApply(Entry& e, const char* who) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (e.barDone || (e.barSinceMs > 0 && Field<int32_t>(e.barWon, SeqOp_ActivateCount) > e.barWonCount)) {
+        Log("PortKismet: " + std::string(who) + " finished the timed bar of " + e.path + ": done here already");
+        return false;
+    }
+    if (e.barSinceMs > 0) {   // ours runs on the same thing: end it the game's way (what its cancel key starts), or it would count twice
+        int cancelled = 0;
+        for (auto& c : m_events) {
+            if (!c.evt || !Alive(c) || !eb.IsA(c.evt, "BioSeqEvt_PlayerInput") || Field<UObject*>(c.evt, SeqObj_ParentSequence) != e.barSeq) continue;
+            auto& outs = Field<TArray<uint8_t>>(c.evt, SeqOp_OutputLinks);
+            for (int i = 0; outs.Data && i < outs.Count && i < 32 && !cancelled; ++i) {
+                auto& to = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+                if (!to.Data || to.Count <= 0) continue;
+                UObject* op = Field<UObject*>(to.Data, SeqOutputInputLink_LinkedOp);
+                if (!op || !eb.IsLiveObject(op)) continue;
+                Parms::ForceActivateInput f{ Field<int32_t>(to.Data, SeqOutputInputLink_InputLinkIdx) };
+                if (eb.Call(op, "ForceActivateInput", "SequenceOp", &f)) ++cancelled;
+            }
+        }
+        e.barSinceMs = 0;
+        Log("PortKismet: " + std::string(who) + " finished " + e.path + " first: our own bar " + (cancelled ? "cancelled" : "could NOT be cancelled"));
+    }
+    PortPlot::Get().OwnChainRuns();
+    int started = 0;
+    auto& outs = Field<TArray<uint8_t>>(e.barSeq, SeqOp_OutputLinks);
+    for (int i = 0; outs.Data && i < outs.Count && i < 8; ++i) {
+        uint8_t* link = outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride;
+        if (Field<UObject*>(link, SeqOutputLink_LinkedOp) != e.barWon) continue;
+        auto& to = Field<TArray<uint8_t>>(link, SeqOutputLink_Links);
+        for (int k = 0; to.Data && k < to.Count && k < 16; ++k) {
+            uint8_t* t = to.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride;
+            UObject* op = Field<UObject*>(t, SeqOutputInputLink_LinkedOp);
+            if (!op || !eb.IsLiveObject(op) || eb.IsPendingKill(op)) continue;
+            Parms::ForceActivateInput f{ Field<int32_t>(t, SeqOutputInputLink_InputLinkIdx) };
+            if (eb.Call(op, "ForceActivateInput", "SequenceOp", &f)) ++started;
+        }
+    }
+    e.barDone = started > 0;
+    if (started) ++m_applied;
+    Log("PortKismet: " + std::string(who) + " finished the timed bar of " + e.path + ": its result runs here (" + std::to_string(started) + " op(s)), no bar");
+    return started > 0;
+}
+#endif
+
 // ME2 v0.21.72 (me2-qa 002308, D2: Player 2 shot an Omega barrel in 202Warzone while the host had that level loaded but hidden):
 // SeqAct_AttachToEvent makes a level's attached copies only once the level is shown, so the host had no such event yet and dropped
 // the client's fire; its barrel stayed whole for good. A client's damage event waits until the level is visible here, then 3 s more
@@ -970,7 +1301,12 @@ void PortKismet::HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p) {
         return;
     }
     if (IsElevatorUse(*e)) { Log("PortKismet: " + who + "'s own fire of " + path + ": an elevator, ours to run (refused)"); return; }   // v0.20.89
-    if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= p.triggerCount) { Log("PortKismet: " + who + "'s own fire of " + path + ": already fired here"); return; }
+#if ME_GAME == 1
+    const bool bar = TimedBarOf(*e);   // v0.21.300: the player's bar succeeded; cancelled tries make the counts differ, so barDone decides
+#else
+    const bool bar = false;
+#endif
+    if (!bar && Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= p.triggerCount) { Log("PortKismet: " + who + "'s own fire of " + path + ": already fired here"); return; }
     if (!PersonalOf(*e).empty() && !IsSharedFind(eb.Name(eb.ClassOf(e->evt)))) { Log("PortKismet: " + who + "'s own fire of " + path + ": a personal screen (" + e->personal + "), not here"); return; }
     UObject* originator = Field<UObject*>(e->evt, SeqEvent_Originator);
     if (!originator || !eb.IsLiveObject(originator)) originator = ObjectByPath(std::string(p.originator));
@@ -991,8 +1327,32 @@ void PortKismet::HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p) {
             return;
         }
     }
+#if ME_GAME == 1
+    if (bar) {
+        if (BarApply(*e, who.c_str())) BroadcastFire(*e, p.outputMask, std::string(p.originator));
+        return;
+    }
+#endif
     const bool ok = Activate(*e, p.outputMask, std::string(p.originator), comp, (who + " own fire").c_str());
-    Log("PortKismet: " + who + "'s own fire of " + path + (ok ? ": fired here too" : ": REFUSED here"));
+    // v0.21.287 (ME1 people session 19 Dec, #7: Eden Prime's DemolitionCharges; each client's ArtPlaceableUsed fired here but never on
+    // the other client, so their charge counts differed and Alex used Hannah's charge _3 again): Activate takes the new count as
+    // seen, so HostPoll never sent it on. It goes to every client now; the one that fired it has that count already
+    // (its "ours is at N already" line), which also lets two copies on one PC show the send.
+    bool sent = false;
+    if (ok && NetManager::Get().IsHost() && NetManager::Get().ConnectedClientCount() > 0 && PersonalOf(*e).empty() && !e->localOnly) {
+        KismetEventPacket k{};
+        k.triggerCount = Field<int32_t>(e->evt, SeqEvent_TriggerCount);
+        k.outputMask = p.outputMask;
+        k.pathHash = e->hash;
+        CopyToField(k.path, e->path);
+        CopyToField(k.originator, std::string(p.originator));
+        e->lastSentMs = EngineBridge::NowMs();
+        e->lastSentMask = p.outputMask;
+        NetManager::Get().Broadcast(CH_WORLD, k, true);
+        ++m_sent;
+        sent = true;
+    }
+    Log("PortKismet: " + who + "'s own fire of " + path + (ok ? ": fired here too" : ": REFUSED here") + (sent ? "; sent to the other players" : ""));
 }
 
 // v0.20.75 (census A2): a client's copies of events only the host's own action should fire (its press, physics, its view) are

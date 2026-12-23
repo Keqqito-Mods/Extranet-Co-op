@@ -1,7 +1,7 @@
 #pragma once
 // ME3LECoop.ini next to the ASI (v0.6.0, roadmap stage 1 item 15): key and gamepad bindings.
 //
-//   [Keys]     Overlay=F11  Overlay2=Insert  Revive=Space  Ping=G  Chat=Enter  Power1=Alt+1 ... Power4=Alt+4
+//   [Keys]     Overlay=F11  Overlay2=Insert  Revive=Space  Ping=G (ME1: B)  Chat=Enter  Power1=Alt+1 ... Power4=Alt+4
 //   [Gamepad]  Enabled=1  Revive=A  Ping=DPadUp
 //
 // Names: Util/KeyNames.hpp. Read once at init (missing entries are written with their defaults);

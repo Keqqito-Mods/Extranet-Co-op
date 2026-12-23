@@ -125,6 +125,7 @@ void PortHelm::HostSetPilot(uint8_t slot, const char* why) {
     Log("PortHelm: the helm: " + (slot == kHelmNobody ? std::string("nobody") : PlayerName(slot)) + " (" + why + "; was " + PlayerName(m_pilot) + ")");
     const uint8_t was = m_pilot;
     m_pilot = slot;
+    m_pilotState = GalaxyStatePacket{};   // v0.21.126
     if (was != kHelmNobody && was != 0) {   // a client's map: the other clients' boxes close (its own off may never come: a crash)
         GalaxyStatePacket off{};
         off.active = kGalaxyOff;
@@ -179,6 +180,7 @@ void PortHelm::HostClientGalaxy(uint8_t slot, const GalaxyStatePacket& p) {
     const double now = EngineBridge::NowMs();
     if (p.active != kGalaxyOff) { m_pilotOnMs = std::max(m_pilotOnMs, now); m_pilotOffMs = 0; }   // the grace after a grant stays
     else if (m_pilotOffMs <= 0) m_pilotOffMs = now;
+    m_pilotState = p;   // v0.21.126: for the host's own box (it showed only "PLAYER N AT THE GALAXY MAP")
     NetManager::Get().Broadcast(CH_WORLD, p, true, slot);
 }
 
@@ -292,7 +294,12 @@ void PortHelm::FillSnapshot(GameSnapshot& s) const {
     if (!net.IsActive() || m_pilot == kHelmNobody || m_pilot == 0) return;   // nobody, or the host: PortLayer's box as before
     if (net.IsHost()) {
         s.galaxyTitle = "PLAYER " + std::to_string(m_pilot + 1) + " AT THE GALAXY MAP";
-        s.hostGalaxy = PlayerName(m_pilot) + " is at the galaxy map; you can use it when they close it";
+        // v0.21.126 (the 15 Dec session, ME1 #3 / ME2 #1: "The host did not see the 'Traveling through...' messages"): the pilot's own
+        // map state, as the clients' boxes show it
+        const std::string where = m_pilotState.active != kGalaxyOff
+            ? PortWorld::GalaxyLine(m_pilotState.active, SafeString(m_pilotState.cluster), SafeString(m_pilotState.system), SafeString(m_pilotState.planet))
+            : std::string();
+        s.hostGalaxy = (where.empty() ? PlayerName(m_pilot) + " is at the galaxy map" : PlayerName(m_pilot) + ": " + where) + "; you can use it when they close it";
         return;
     }
     if (m_pilot == net.MySlot()) { s.hostGalaxy.clear(); return; }   // we fly it ourselves

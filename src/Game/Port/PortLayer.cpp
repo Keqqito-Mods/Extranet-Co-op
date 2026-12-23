@@ -210,6 +210,11 @@ void FillSnapshot(GameSnapshot& s) {
         s.fullScreenGui = mode == "GUI" || mode == "Movie" || mode == "Galaxy" || mode == "Orbital" || mode == "Minigame";
     }
     squad.FillSnapshot(s);
+    {   // ME2 v0.21.128 (me2-qa 003069): the power and weapon wheels write their power's name and text at the bottom left, under
+        // our squadmate bar: no bar while one is open
+        const std::string mode = PortGame::ModeName(EngineBridge::Get().CurrentGameMode());
+        if (mode == "PowerWheel" || mode == "WeaponWheel") s.selfBar = false;
+    }
     const auto st = combat.GetStats();
     s.enemiesTracked = st.tracked;
     s.enemiesUnmatched = st.unmatched;
@@ -219,7 +224,9 @@ void FillSnapshot(GameSnapshot& s) {
     s.myPowers = combat.MyPowers();
     s.lastPowerResult = combat.LastPowerResult();
     const HostSaveStatus& hs = PortSave::Get().ClientStatus();
-    s.hostSaveKnown = hs.known;
+    // v0.21.308 (me1-qa 003625): while the host can't save where it is, its newest file is from elsewhere (another career even): not shown
+    // (the overlay's "Host is on ..." and Diagnostics' "Host save: ...")
+    s.hostSaveKnown = hs.known && PortSave::Get().HostWhere() != HostMenuWhere::CantSaveHere;
     s.hostSaveCareer = hs.career;
     s.hostSaveFile = hs.file;
     s.hostSaveAgeSeconds = hs.ageSeconds;

@@ -42,6 +42,7 @@ std::string Summary();                         // "v1 LE3 2026-11-07 (abc1234): 
 Policy PolicyOfClassName(const std::string& className);   // exact name (case-insensitive), Unknown if none
 Policy PolicyOf(UClass* cls);                  // game thread: exact class, else the first parent with a row; cached per class
 const Gate* GateTargeting(const std::string& opPath);              // the gate guarding this op, or nullptr
+std::vector<const Gate*> GatesOnBool(uint32_t plotBool);            // v0.21.302: the run-once gates on this plot bool
 std::vector<const Group*> GroupsOf(const std::string& matineePath);
 std::vector<const StreamState*> StatesOf(const std::string& level);
 

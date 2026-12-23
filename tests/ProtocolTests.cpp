@@ -138,9 +138,9 @@ static void TestRules() {
     mh->count = static_cast<uint8_t>(kMaxSubLevels);
     CHECK(CheckPacket(maxLevels.data(), maxLevels.size(), true, true) == PacketVerdict::Accept);
 #if ME_GAME == 3
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 460);   // v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 461);   // v0.21.82: HostMissionFailed (0x6D) from the ME3 host. (460 = v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
 #elif ME_GAME == 1
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 517);   // ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 525);   // ME1 v0.21.321: GrenadeOp::Arm. (524 = ME1 v0.21.319: Grenade (0x6F). (523 = ME1 v0.21.307: ShepardLook kShepLookCrew. (522 = ME1 v0.21.294: KismetOpBind reserved[0] = the squadmate id. (521 = ME1 v0.21.290: KismetOpSeek (0x6E). (520 = ME1 v0.21.282: SquadRosterResponse.inMission bit 0x2 (the host's squad is Shepard alone). (518/519 are ME2's. (517 = ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
 #else
     CHECK(ME3LE_COOP_PROTOCOL_VERSION == 519);   // ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
     CHECK((MovementFlags::CoverActionMask & 0x03FF) == 0 && (MovementFlags::CoverActionMask >> MovementFlags::CoverActionShift) == 0xF && (MovementFlags::OwnVehicle & (MovementFlags::CoverActionMask | 0x03FF)) == 0);
@@ -211,6 +211,7 @@ static void TestRules() {
     auto* obb = reinterpret_cast<const uint8_t*>(&ob);
     CHECK(sizeof(KismetOpBindPacket) == 4 + 4 + 12 + kMaxOpGroupName + kMaxOpActorClass + kMaxKismetPath);
     CHECK(offsetof(KismetOpBindPacket, flags) == 1);   // protocol 445 (S6): kOpBindHostShown
+    CHECK(offsetof(KismetOpBindPacket, reserved) == 2);   // ME1 protocol 522: reserved[0] = the squadmate id
     CHECK(CheckPacket(obb, sizeof(ob), /*fromHost=*/true, true) == PacketVerdict::Accept);
     CHECK(CheckPacket(obb, sizeof(ob), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
     CHECK(CheckPacket(obb, sizeof(ob) + 1, /*fromHost=*/true, true) != PacketVerdict::Accept);
@@ -630,12 +631,25 @@ static void TestInject() {
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size() - 1, /*fromHost=*/true, true) == PacketVerdict::BadSize);
     CHECK(!BuildInjectPacket("missionfailed serial=70000", s, err));
+    // ME1 521: a host matinee's position for a late copy (H -> C)
+    CHECK(sizeof(KismetOpSeekPacket) == 16 && offsetof(KismetOpSeekPacket, opPathHash) == 4 && offsetof(KismetOpSeekPacket, position) == 8);
+    CHECK(BuildInjectPacket("opseek path=BIOA_PRO10_02_DSG.TheWorld.PersistentLevel.Main_Sequence.SeqAct_Interp_1 pos=12 rate=1", s, err));
+    CHECK(s.bytes.size() == sizeof(KismetOpSeekPacket));
+    {
+        const auto* sk = reinterpret_cast<const KismetOpSeekPacket*>(s.bytes.data());
+        CHECK(sk->type == PacketType::KismetOpSeek && sk->position == 12.0f && sk->playRate == 1.0f &&
+              sk->opPathHash == Fnv1a32("BIOA_PRO10_02_DSG.TheWorld.PersistentLevel.Main_Sequence.SeqAct_Interp_1"));
+    }
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/true, true) == PacketVerdict::Accept);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size() - 1, /*fromHost=*/true, true) == PacketVerdict::BadSize);
+    CHECK(!BuildInjectPacket("opseek pos=3", s, err));
     // ME1 511: the host's Shepard's look (H -> C)
-    CHECK(BuildInjectPacket("shepardlook armor=i12.m3.l5 helmet=1", s, err));
+    CHECK(BuildInjectPacket("shepardlook armor=i12.m3.l5 helmet=1 crew=1", s, err));
     CHECK(s.bytes.size() == sizeof(ShepardLookPacket));
     {
         const auto* sl = reinterpret_cast<const ShepardLookPacket*>(s.bytes.data());
-        CHECK(sl->type == PacketType::ShepardLook && (sl->flags & kShepLookHelmet) && std::string(sl->armor) == "i12.m3.l5");
+        CHECK(sl->type == PacketType::ShepardLook && sl->flags == (kShepLookHelmet | kShepLookCrew) && std::string(sl->armor) == "i12.m3.l5");
     }
     // ME1/ME2 516: a host enemy's power on the clients' copies (H -> C)
     {
@@ -872,6 +886,24 @@ static void TestInject() {
     CHECK(reinterpret_cast<const BodyAnimPacket*>(s.bytes.data())->playing == 0);
     CHECK(!BuildInjectPacket("bodyanim", s, err));
     CHECK(!BuildInjectPacket("bodyanim seq=x playing=2", s, err));
+    // ME1 v0.21.319 (protocol 524): grenades, both directions, one fixed size
+    CHECK(BuildInjectPacket("grenade op=state id=7 slot=2 stuck=1 left=4 x=100 y=-200.5 z=30 vx=1300", s, err));
+    CHECK(s.bytes.size() == sizeof(GrenadePacket));
+    {
+        const auto* gr = reinterpret_cast<const GrenadePacket*>(s.bytes.data());
+        CHECK(gr->op == GrenadeOp::State && gr->id == 7 && gr->slot == 2 && gr->stuck == 1 && gr->left == 4);
+        CHECK(gr->pos[0] == 100.0f && gr->pos[1] == -200.5f && gr->pos[2] == 30.0f && gr->vel[0] == 1300.0f);
+    }
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), true, true) == PacketVerdict::Accept);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size() - 1, true, true) == PacketVerdict::BadSize);
+    CHECK(BuildInjectPacket("grenade op=throw x=1 y=2 z=3", s, err));
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), false, true) == PacketVerdict::Accept);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), false, false) != PacketVerdict::Accept);
+    CHECK(BuildInjectPacket("grenade op=arm slot=2", s, err));   // 525
+    CHECK(reinterpret_cast<const GrenadePacket*>(s.bytes.data())->op == GrenadeOp::Arm && reinterpret_cast<const GrenadePacket*>(s.bytes.data())->slot == 2);
+    CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), true, true) == PacketVerdict::Accept);
+    CHECK(!BuildInjectPacket("grenade", s, err));
+    CHECK(!BuildInjectPacket("grenade op=state left=200", s, err));
     // v0.20.113 (ME1 D2, protocol 506): the Mako gunner seat, both directions, one fixed size
     CHECK(BuildInjectPacket("makogunner op=aim x=100 y=-200.5 z=30 fire=3 target=77 seq=9", s, err));
     CHECK(s.bytes.size() == sizeof(MakoGunnerPacket));

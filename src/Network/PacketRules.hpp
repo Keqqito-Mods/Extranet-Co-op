@@ -200,10 +200,14 @@ inline PacketRule GetPacketRule(PacketType t) {
             return { FromHost, sizeof(OwnVehicleStatePacket), sizeof(OwnVehicleStatePacket), false };
         case PacketType::HostMissionFailed: // ME2 519: the host's mission-failed screen, on or left
             return { FromHost, sizeof(HostMissionFailedPacket), sizeof(HostMissionFailedPacket), false };
+        case PacketType::KismetOpSeek:      // ME1 521: a host matinee's position for a late copy
+            return { FromHost, sizeof(KismetOpSeekPacket), sizeof(KismetOpSeekPacket), false };
         case PacketType::ShepardLook:       // ME1 511: the host's Shepard's armour and helmet
             return { FromHost, sizeof(ShepardLookPacket), sizeof(ShepardLookPacket), false };
         case PacketType::GalaxyNotice:      // ME1/ME2 515: a galaxy-map message the host's game showed
             return { FromHost, sizeof(GalaxyNoticePacket), sizeof(GalaxyNoticePacket), false };
+        case PacketType::Grenade:           // ME1 524: the host's grenades (H -> C), a client's throw (C -> H)
+            return { FromClient | FromHost, sizeof(GrenadePacket), sizeof(GrenadePacket), false };
         case PacketType::EnemyCastFx:       // ME1/ME2 516: a host enemy's power on the clients' copies
             return { FromHost, sizeof(EnemyCastFxPacket), sizeof(EnemyCastFxPacket), false };
         case PacketType::KismetUseRequest:

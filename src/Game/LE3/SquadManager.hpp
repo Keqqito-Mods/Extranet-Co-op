@@ -82,6 +82,8 @@ public:
     void InjectRemoteSample(uint8_t slot, const TransformSample& s) {
         if (slot < kMaxPlayers && m_remote[slot].Push(s, EngineBridge::NowMs())) m_remoteRecvMs[slot] = EngineBridge::NowMs();
     }
+    // v0.21.89: host: Shepard's own body, the gun's Driver while the host mans a mounted gun (null if neither is a BioPawn)
+    APawn* HostShepardBody();
     APawn* LocalShepard() { return PawnForSlot(0); }   // Shepard in this world (the host's, mirrored on clients)
     SquadmateID IdentifySquadmate(APawn* pawn);
     bool IsPartyPawn(APawn* pawn);                 // Shepard or any henchman
@@ -232,6 +234,7 @@ private:
     double m_applyWatchLastMs[kMaxPlayers] = {};
     bool m_hostDowned = false;                 // host
     double m_allDownSinceMs = 0, m_lastHealthCheckMs = 0;
+    double m_joinWaitLoggedMs = 0;   // v0.21.145: the down (its start time) whose wait for a loading player was logged
     PlayerVitalsEntry m_hostVitals{};          // client: slot 0
     PlayerVitalsEntry m_allVitals[kMaxPlayers] = {};   // v0.6.0: every slot (host: what it sends; client: received)
     bool m_haveVitals[kMaxPlayers] = {};
@@ -267,6 +270,8 @@ private:
     bool m_compHadPickup = false;                // v0.13.0: bCanPickupInventory before we set it on our squadmate
     uint32_t m_compFlags574 = 0, m_compFlags578 = 0;   // v0.18.6 (T6/T7.7): its traversal flags before we turned Shepard's on
     double m_nextPossessAttemptMs = 0;
+    double m_parkedSinceMs = 0, m_nextParkedTryMs = 0;   // v0.21.142: the squadmate we play is at the parking spot
+    int m_parkedLogs = 0;
     std::string m_possessionStatus;
     std::unordered_set<APawn*> m_puppetsWithAIDisabled;
     std::vector<APawn*> m_pawns;                               // PawnList, refreshed every frame
@@ -329,6 +334,7 @@ private:
     static bool LendIsKismetAction(const std::string& reason);   // v0.18.4 (S2.5)
     void PutOnSolidGround(APawn* pawn);                           // v0.18.8b (22c S3): out of geometry after a no-collision lend
     static std::string WhyActionRefused(APawn* me, int ca);       // v0.18.8b (22c M1)
+    bool FinishAmbientPoint(APawn* pawn, std::string& what);   // v0.21.83: an interaction point nothing waits on, finished with no lend
     bool CompleteBringHere(APawn* pawn, std::string& what, bool anyPoint = false);   // v0.18.8 (R3): a "bring the squad here" interaction point; v0.18.15 (L3): any point
     void SendLentTransforms(double now);
     void HandleStoryBorrow(const StoryBorrowPacket& p);
@@ -412,7 +418,33 @@ private:
     // physics 2 while standing, Garrus in 10 of 11 casts, the host's Shepard in cover): a puppet's physics was never set, so a copy
     // that fell once stayed in PHYS_Falling under SetLocation. A copy falling while its player isn't (|vz| < 60) for 0.5 s walks again
     void PuppetFallWatch(uint8_t slot, APawn* pawn, float senderVz, double now);
+    // v0.21.83 (15 Dec people session, report ME3 #3: co-op players floated 4-5 ft on the host's screen until a cutscene; no log
+    // line said so): the host logs when a player's copy's mesh offset or collision height leaves what it was in normal play, and
+    // when a climb ends (diagnostic)
+    struct ShapeWatch { APawn* pawn = nullptr; uint64_t epoch = 0; float meshZ = 0, cylH = 0; bool haveBase = false, off = false; double nextMs = 0;
+                        int offChecks = 0, fixes = 0; };   // v0.21.85: standing checks in a row drawn off; height fixes in this world
+    ShapeWatch m_shape[kMaxPlayers];
+    int m_shapeLogs = 0, m_climbEndLogs = 0;
+    void PuppetShapeWatch(uint8_t slot, APawn* pawn, bool traversing, double now);
     double m_puppetFallSinceMs[kMaxPlayers] = {};
+    // v0.21.92 (me3-qa 003178): since when this slot's copy has been refused its player's position (0 = moved)
+    double m_moveRefusedSinceMs[kMaxPlayers] = {};
+    // v0.21.144 (003750/003764): a player's squadmate we push against stops blocking us until we are apart
+    struct PuppetYield { APawn* pawn = nullptr; double sinceMs = 0, pushSinceMs = 0; FVector pushFrom; };
+    PuppetYield m_yield[kMaxPlayers];
+    int m_yieldLogs = 0;
+    void YieldTick(double now);
+    // v0.21.149 (003804): the host is in an Atlas its game spawned; our game still has to spawn its own at the same spot
+    double m_atlasWaitSinceMs = 0;
+    uint64_t m_atlasWaitEpoch = 0;
+    bool m_atlasWaiting = false;
+    bool WaitForOurAtlas(APawn* shepard, const FVector& hostPos, double now);
+    // v0.21.149 (003793): since when the host's number and our own health haven't moved
+    float m_hpLocalLast = -1;
+    double m_hpHostSinceMs = 0, m_hpLocalSinceMs = 0;
+    void SetPuppetBlocks(APawn* pawn, bool blocks);
+    int m_moveRefusedLogs = 0;
+    void PuppetMoveRefused(uint8_t slot, APawn* pawn, const FVector& want, bool moved, double now);
     int m_puppetFallLogs = 0;
     int m_physLogs = 0;
     // v0.18.22 (WORKLIST_2026-10-27 S12.1: co-op players saw no level-up notice): host: Shepard's CharacterLevel, and a chat

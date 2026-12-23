@@ -636,11 +636,41 @@ void OnAfter(UObject* object, const FNameRaw& fname, void* parms) {
     }
 }
 
+// v0.21.137 / v0.21.167: a wheel handler without its controller gets our live PlayerController back (before our tick and, since
+// v0.21.167, right after the game's PlayerTick too: me2-qa 003402's client crashed at +0xbe3e7a 0.3 s after its own Return closed
+// a message box; that input runs inside PlayerTick, after our tick, and the wheel's native GUI tick read the None the same frame)
+void GuardWheelController(const char* when) {
+    // v0.21.137 (me2-qa 003228, Overlord's third base: the client crashed at +0xbe3e7a again, 0xA68 read off a None m_pPlayerController,
+    // as the host's arrival scene started; neither OnPanelRemoved nor GameSessionEnded reached ProcessEvent, so v0.21.3's set-back never
+    // ran): every tick, a wheel handler without its controller gets our live PlayerController back before its own tick reads it.
+    {
+        EngineBridge& eb = EngineBridge::Get();
+        UObject* pc = eb.PC();
+        if (pc && eb.IsLiveObject(pc) && !eb.IsPendingKill(pc) && eb.IsA(pc, "BioPlayerController")) {
+            if (UObject* h = Handler()) {
+                UObject*& ctl = Field<UObject*>(h, PowerWheel_PlayerController);
+                if (!ctl) {
+                    ctl = pc;
+                    static int logs = 0;
+                    if (logs++ < 20) {
+                        UObject* mgr = GuiManager();
+                        UObject* gp = mgr ? Field<UObject*>(mgr, GuiManager_Player) : nullptr;
+                        Log("PowerWheelRoute: the wheel's player controller was None outside its own events (" + std::string(when) + "); set back to our " + eb.NameWithNumber(pc) +
+                            " (the GUI's player " + (gp ? (eb.IsLiveObject(gp) ? eb.NameWithNumber(gp) : std::string("(freed)")) : std::string("None")) +
+                            ", game mode " + std::to_string(eb.CurrentGameMode()) + ")");
+                    }
+                }
+            }
+        }
+    }
+}
+
 void Tick() {
     Resolve();
     const double now = EngineBridge::NowMs();
     static double nextGuard = 0;
     if (now >= nextGuard) { nextGuard = now + 500.0; GuardGuiPlayer("the 500 ms check", nullptr); }   // v0.21.2
+    GuardWheelController("before our tick");
     NetManager& net = NetManager::Get();
     APawn* me = net.IsClient() ? PortSquad::Get().PossessedPawn() : nullptr;
     if (me != s.possessed) {

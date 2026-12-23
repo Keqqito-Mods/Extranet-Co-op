@@ -16,6 +16,7 @@
 #include "Gamepad.hpp"
 #include "PadCombos.hpp"
 #include "GameState.hpp"
+#include "SaveSync.hpp"
 #include "SquadManager.hpp"
 
 namespace ME3Coop {
@@ -244,6 +245,17 @@ void CoopHud::NoticeTick(double now) {
         m_noticeEpoch = eb.WorldEpoch();
         if (m_noticeShowing && m_notice.wait && !m_notice.fromStatus) ShowNext(now);
     }
+    // v0.21.146 (me3-qa 003775, BioP_End002: "The host can't save for you yet ..." went after 2 min while the client waited on at the
+    // main menu, where status lines don't show, so nothing said it was still in the session): one box stays for the whole wait
+    static const char kMenuWait[] = "menu wait";
+    const bool menuWait = NetManager::Get().IsClient() && NetManager::Get().IsHandshaken() && !eb.InGame() &&
+                          SaveSync::Get().AwaitingHostSave() && SaveSync::Get().HostWhere() == HostMenuWhere::CantSaveHere;
+    if (m_noticeShowing && m_notice.source == kMenuWait) {
+        if (!menuWait || !m_noticeQueue.empty()) ShowNext(now);
+        return;
+    }
+    if (menuWait && !m_noticeShowing && m_noticeQueue.empty())
+        Notify("You're in the session. The host's game can't save here yet; you join as soon as it can.", true, 6000.0, kMenuWait);
     if (!m_noticeShowing) { ShowNext(now); return; }
     const double shown = now - m_noticeShownMs;
     if (m_notice.wait) {

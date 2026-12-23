@@ -346,6 +346,9 @@ void PowerPets::ClientTick(double now) {
     APawn* me = SquadManager::Get().PossessedPawn();
     for (APawn* p : pawns) {
         if (!me || m_frozen.count(p) || !IsPet(p) || Field<APawn*>(p, Actor_Instigator) != me) continue;
+        // v0.21.136 (me3-qa 003577): our copy of the host's pet of our cast has our squadmate as Instigator too (SpawnCopy);
+        // it is the host's, not ours: not stopped, not counted as ours, not removed by the 8 s no-host-pet rule
+        if (std::any_of(m_copies.begin(), m_copies.end(), [p](const std::pair<const uint32_t, APawn*>& c) { return c.second == p; })) continue;
         m_frozen.insert(p);
         m_frozenAtMs[p] = now;
         const bool ai = eb.SetAIEnabled(p, false);
@@ -370,7 +373,10 @@ void PowerPets::ClientTick(double now) {
         }
         if (m_ownGaveUp.count(p)) continue;
         auto at = m_frozenAtMs.find(p);
-        if (at == m_frozenAtMs.end() || now - at->second < kOwnNoHostPetMs || cs.HostHas(cs.NetIdOf(p))) continue;
+        // v0.21.137 (me3-qa 003585): a pet that got the host's id before we stopped it never reached m_ownMatched, so its
+        // removal said "got no host pet" although `pets` showed the host had it; any time the host has it counts
+        if (cs.HostHas(cs.NetIdOf(p))) { m_ownMatched.insert(cs.NetIdOf(p)); continue; }
+        if (at == m_frozenAtMs.end() || now - at->second < kOwnNoHostPetMs) continue;
         m_ownGaveUp.insert(p);
         const bool listed = std::find(pawns.begin(), pawns.end(), p) != pawns.end();
         const bool pet = IsPet(p);

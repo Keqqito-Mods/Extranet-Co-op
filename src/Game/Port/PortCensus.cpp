@@ -17,6 +17,7 @@
 #include "PortCombat.hpp"
 #include "PortGame.hpp"
 #include "PortSquad.hpp"
+#include "StateNet.hpp"
 
 namespace ME3Coop {
 
@@ -55,9 +56,11 @@ void PortCensus::OnSessionEnded() {
     m_standInFailed.clear();
     m_spawnersStarted.clear();
     m_sourceLevelsLogged.clear();
+    m_censusShown.clear();
     m_lastCensus.clear();
     m_orphanAsks.clear();
     m_roomAskLogged.clear();
+    m_storedSquadLogged.clear();
 }
 
 bool PortCensus::IsCombatPawn(APawn* p) const {
@@ -78,13 +81,15 @@ void PortCensus::Tick() {
     m_spawnersStarted.clear();
         m_standInsThisMap = m_logs = 0;
         m_sourceLevelsLogged.clear();
+        m_censusShown.clear();
         m_lastCensus.clear();
         m_orphanAsks.clear();
         m_roomAskLogged.clear();
+        m_storedSquadLogged.clear();
         m_nextCensusMs = 0;
     }
     NetManager& net = NetManager::Get();
-    if (!net.IsActive() || !eb.InGame() || !eb.InMission() || !eb.WorldSettled()) return;
+    if (!net.IsActive() || !eb.InGame() || !(eb.InMission() || PortGame::SoloCombatMap()) || !eb.WorldSettled()) return;   // v0.21.141
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) HostTick(now); else ClientTick(now);
 }
@@ -185,9 +190,23 @@ void PortCensus::ClientTick(double now) {
     if (now >= m_nextAskMs) {
         m_nextAskMs = now + kAskEveryMs;
         StandInUpkeep();
+        if (!m_censusShown.empty()) ReleaseShownLevels();   // v0.21.179
         EnemyInfoRequestPacket q{};
+        // v0.21.148 (me2-qa 003309, ME2 N7DriveBy): while the squad is stored (a vehicle section: PortGame::SoloCombatMap without a
+        // mission squad), a host pawn that isn't a fighter is a squadmate the host's claim swap let go; its BioH level stays closed
+        const bool squadStored = !EngineBridge::Get().InMission() && PortGame::SoloCombatMap();
         for (const auto& u : pc.UnmatchedHostEnemies(GameInfo::kGameId == 1 ? kAskAfterMsLE1 : kAskAfterMs)) {
-            if (m_info.count(u.id)) { ShowSourceLevel(u.id, now); TryStandIn(u.id); continue; }
+            if (auto it = m_info.find(u.id); it != m_info.end()) {
+                const bool fighter = (it->second.flags & EnemyInfoFlags::Combat) != 0;
+                if (fighter || !squadStored) ShowSourceLevel(u.id, now);
+                else if (m_logs < kMaxLogsPerMap && m_storedSquadLogged.insert(u.id).second) {
+                    ++m_logs;
+                    Log("PortCensus: the host's " + SafeString(it->second.cls) + " (" + std::to_string(u.id) +
+                        ") is a squadmate, not a fighter, and our squad is stored here: its level stays closed");
+                }
+                TryStandIn(u.id);
+                continue;
+            }
             if (m_asked.count(u.id) || q.count >= kMaxEnemyInfoIds) continue;
             m_asked.insert(u.id);
             q.ids[q.count++] = u.id;
@@ -211,11 +230,13 @@ void PortCensus::ClientTick(double now) {
     if (now >= m_nextCensusMs) {
         m_nextCensusMs = now + kCensusEveryMs;
         const PortCombat::Stats st = pc.GetStats();
-        std::map<std::string, int> missing;
-        int unknown = 0, total = 0;
+        std::map<std::string, int> missing, others;
+        int unknown = 0, total = 0, otherTotal = 0;
         for (const auto& u : pc.UnmatchedHostEnemies(0.0)) {
-            ++total;
             auto it = m_info.find(u.id);
+            // v0.21.148 (me2-qa 003309): a host pawn its answer doesn't call a fighter (an unclaimed squadmate; ME1: a pawn with no controller) is listed apart
+            if (it != m_info.end() && !(it->second.flags & EnemyInfoFlags::Combat)) { ++otherTotal; ++others[SafeString(it->second.cls)]; continue; }
+            ++total;
             if (it == m_info.end()) ++unknown; else ++missing[SafeString(it->second.cls)];
         }
         std::string line = "PortCensus: host enemies matched here " + std::to_string(st.tracked) + ", missing here " + std::to_string(total);
@@ -223,6 +244,11 @@ void PortCensus::ClientTick(double now) {
         for (auto& [c, n] : missing) list += (list.empty() ? "" : ", ") + c + " x" + std::to_string(n);
         if (unknown) list += (list.empty() ? "" : ", ") + std::to_string(unknown) + " not asked yet";
         if (!list.empty()) line += " (" + list + ")";
+        if (otherTotal) {
+            std::string ol;
+            for (auto& [c, n] : others) ol += (ol.empty() ? "" : ", ") + c + " x" + std::to_string(n);
+            line += ", non-fighters not here " + std::to_string(otherTotal) + " (" + ol + ")";
+        }
         line += ", only ours (hidden) " + std::to_string(st.orphaned) + ", stand-ins " + std::to_string(m_standIns.size());
         if (line != m_lastCensus) { m_lastCensus = line; Log(line); }
     }
@@ -370,7 +396,38 @@ void PortCensus::ShowSourceLevel(uint32_t id, double now) {
                 "(dead, or not in the pawn list)");
         return;
     }
-    PortSquad::Get().ShowLevel(pkg, "the host has its enemy " + std::to_string(id) + " (" + SafeString(it->second.cls) + ")", now);
+    if (PortSquad::Get().ShowLevel(pkg, "the host has its enemy " + std::to_string(id) + " (" + SafeString(it->second.cls) + ")", now))
+        m_censusShown[pkg] = 0;
+}
+
+// v0.21.179 (me2-qa 003450): a level shown above follows the host's own unload of it. Each ask period: the host's streaming state
+// for it (StateNet "stream.<pkg>", ME2 only so far); once it is out on the host (not loaded) for two checks in a row, the same here.
+// No host value: left alone (and kept in the list).
+void PortCensus::ReleaseShownLevels() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    UObject* pc = eb.PC();
+    if (!wi || !pc) return;
+    for (auto it = m_censusShown.begin(); it != m_censusShown.end();) {
+        std::string lower = it->first;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        int32_t host[3] = {};
+        if (!StateNet::PeerValue(kSlotHost, "stream." + lower, StateNet::Field::Custom, host) || (host[0] & 1)) { it->second = 0; ++it; continue; }
+        if (++it->second < 2) { ++it; continue; }
+        auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+        UObject* ls = nullptr;
+        for (int i = 0; levels.Data && i < levels.Count && i < 1024 && !ls; ++i)
+            if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), it->first.c_str()) == 0)
+                ls = levels.Data[i];
+        bool called = false;
+        if (ls) {
+            Parms::UpdateLevelStreaming u{ Field<FNameRaw>(ls, LevelStreaming_PackageName), 0u, 0u, 0u };
+            called = eb.Call(pc, "ClientUpdateLevelStreamingStatus", "PlayerController", &u);
+        }
+        Log("PortCensus: " + it->first + " was shown here for the host's enemies; the host has it out now: the same here " +
+            (!ls ? std::string("(no such streaming level)") : called ? std::string("(OK)") : std::string("FAILED")));
+        it = m_censusShown.erase(it);
+    }
 }
 
 APawn* PortCensus::SpawnCopy(UObject* archetype, UObject* actorType, const FVector& origin, int32_t yaw, std::string* how) {

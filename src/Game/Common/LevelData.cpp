@@ -186,6 +186,12 @@ const Gate* GateTargeting(const std::string& opPath) {
     return it == s.gateByTarget.end() ? nullptr : &s.gates[it->second];
 }
 
+std::vector<const Gate*> GatesOnBool(uint32_t plotBool) {
+    std::vector<const Gate*> out;
+    for (const Gate& g : S().gates) if (g.plotBool == plotBool) out.push_back(&g);
+    return out;
+}
+
 std::vector<const Group*> GroupsOf(const std::string& matineePath) {
     const Store& s = S();
     std::vector<const Group*> out;

@@ -74,7 +74,7 @@ public:
     std::wstring LastAnnouncedPath() const { return m_lastAnnouncedPath; }
     double LastAnnouncedMs() const { return m_lastAnnounceMs; }
 
-    void ProbeManualSave(int32_t index); // v0.21.64: a new Save_<index> in the current career, never over a file
+    void ProbeManualSave(int32_t index, bool force = false); // v0.21.64: a new Save_<index> in the current career, never over a file
     static std::wstring SaveRoot();      // ...\Documents\BioWare\Mass Effect Legendary Edition\Save\ME3
     // v0.6.0 (item 14): the folder a downloaded host save lives in here: "Coop_<career>" when the
     // setting "Keep co-op saves apart" is on, else the host's own career folder name.

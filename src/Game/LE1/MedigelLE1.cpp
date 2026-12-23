@@ -226,6 +226,7 @@ void HostTick(double now) {
 
 double s_riseMs = 0;      // client: when our own count last rose (a pickup here), 0 = not waiting
 int s_riseHost = -1;      // the host's count at that moment
+double s_wroteMs = 0;     // client: when we last wrote the host's count into ours (v0.21.242)
 
 void ClientTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
@@ -238,14 +239,23 @@ void ClientTick(double now) {
     UObject* inv = host >= 0 ? PartyInventory() : nullptr;
     if (!inv) return;
     const float have = Field<float>(inv, Inventory_Medigel);
-    // a use our own game ran after all (we play Shepard's copy ourselves, with no squadmate claimed): the host does it for real
-    if (s_seen >= 0 && have < s_seen - 0.5f) RequestHeal("our own game used one");
+    // a use our own game ran after all (we play Shepard's copy ourselves, with no squadmate claimed): the host does it for real.
+    // v0.21.242 (me1-qa 003024): a use takes exactly 1. Right after we write the host's count our game may cap it at its own
+    // maximum (BioInventory.m_fMaxMedigel 5, SFXGame; the host's talents raise its own): at a join on the main menu 7 -> 5. That
+    // drop, or any drop within 2 s of our write, is the cap, not a use: no request.
+    if (s_seen >= 0 && have < s_seen - 0.5f) {
+        const bool one = have > s_seen - 1.5f;
+        if (one && now - s_wroteMs > 2000.0) RequestHeal("our own game used one");
+        else if (s_syncLogs++ < 30) Log("MedigelLE1: our game lowered our medi-gel " + std::to_string(Whole(s_seen)) + " -> " + std::to_string(Whole(have)) +
+                 (one ? " just after we set it" : "") + ": its own maximum, not a use; nothing sent");
+    }
     // a pickup raises our own count before the host's number comes: up to 2 s for that, so the display doesn't jump down and up
     if (s_seen >= 0 && have > s_seen + 0.5f) { s_riseMs = now; s_riseHost = host; }
     if (s_riseMs > 0 && (host != s_riseHost || now - s_riseMs > 2000.0)) s_riseMs = 0;
     if (s_riseMs == 0 && Whole(have) != host) {
         if (s_syncLogs++ < 30) Log("MedigelLE1: our medi-gel " + std::to_string(Whole(have)) + " -> the host's " + std::to_string(host));
         Field<float>(inv, Inventory_Medigel) = static_cast<float>(host);
+        s_wroteMs = now;
     }
     s_seen = Field<float>(inv, Inventory_Medigel);
     HudTick(now, Whole(s_seen), Field<int32_t>(inv, Inventory_Grenades));

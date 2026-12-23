@@ -42,6 +42,7 @@ public:
 
 private:
     friend class SquadMenu;                        // v0.18.5: the squad menu reads the groups, ownership and records
+    friend class SquadUpgrade;                     // v0.21.131: power ranks in the record at the launch
     SquadLoadout() = default;
     UObject* LoadoutDefault();
     uint8_t* EngineRecord(const std::string& tag, int* index = nullptr);

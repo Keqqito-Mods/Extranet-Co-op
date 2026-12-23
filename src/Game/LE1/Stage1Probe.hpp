@@ -44,6 +44,8 @@ private:
     void Powers(const std::string& tag);
     void Cast(const std::string& args);
     void TalentPoints(const std::string& args);   // v0.20.0
+    void GrantXP(const std::string& args);   // v0.21.268
+    void Gui(const std::string& args);       // v0.21.268
     void Plot(int id);
     void PlotScan();
     void Keybinds(const std::string& filter);

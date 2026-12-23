@@ -21,10 +21,13 @@ void HostProbe(const std::string& args);   // Stage1Probe `hammer hurt|kill <pla
 void KillOwnForTest();               // Stage1Probe `hammer killown`: destroys ours (the respawn test)
 void ListNodes();                   // v0.21.5: Stage1Probe `hammer nodes`
 void GotoForTest(const std::string& args);   // v0.21.5: Stage1Probe `hammer goto <actor|x y z> [height]`
+void ChaseForTest(double seconds);   // v0.21.202: Stage1Probe `hammer chase [s]`: the Shadow Broker car chase's target on this copy, once a second
 void MineForTest(double seconds);    // v0.21.3: Stage1Probe `hammer mine <s>`: our PC's bMine held (the relay has no right mouse button)
 void SplitProbe(const std::string& args);    // v0.21.108: Stage1Probe `hammer split on|off|show` (host): A4 split fire
 void TargetProbe(const std::string& args);   // v0.21.102: Stage1Probe `hammer target <player> [add]` (host): can the enemies target that player's Hammerhead copy?
 bool RefillHostVehicle(double now);   // v0.21.100: Stage1Probe `invulnerable on` (host): the host's own Hammerhead held at full health
+APawn* OwnDriven();                  // v0.21.203: our own vehicle while we drive it (else nullptr)
+bool MoveBeside(APawn* vehicle, APawn* other, float side);   // v0.21.203: a vehicle put beside another, its rigid body too, at rest
 APawn* HostCopy();                   // v0.19.165: our copy of the host's Hammerhead while the section runs (else nullptr)
 void PlaceBeside(APawn* pawn, APawn* vehicle, float side);   // v0.19.165: on foot, beside a vehicle
 }

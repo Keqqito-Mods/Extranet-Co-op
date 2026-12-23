@@ -71,6 +71,7 @@ private:
     double m_mapOnMs = 0;
     double m_travelMs = 0;                // v0.21.53: our last confirmed travel (0 = none pending)
     bool m_travelHeld = false;
+    GalaxyStatePacket m_pilotState{};     // v0.21.126 (the 15 Dec session, ME1 #3 / ME2 #1): host: the client pilot's last map state
     GalaxyStatePacket m_lastState{};      // v0.21.53: repeated as the beat while a travel scene holds our map off
     std::string m_sentKey;
     double m_sentMs = 0;

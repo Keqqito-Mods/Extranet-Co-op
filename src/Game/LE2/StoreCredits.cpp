@@ -449,12 +449,13 @@ void AnswerTick() {
     };
     int boxes = 0, running = 0;
     UObject* box = nullptr; UObject* op = nullptr; UObject* loneOp = nullptr;
+    UObject* orphan = nullptr;   // v0.21.172 (me2-qa 003423): a box whose op is gone or no longer running
     std::vector<UObject*> named;   // ops some box answers to
     for (int i = 0; objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
         if (!o) continue;
         void* c = Field<void*>(o, Object_Class);
-        if (boxCls && c == boxCls) {
+        if (boxCls && eb.IsA(o, boxCls) && strncmp(eb.Name(o), "Default__", 9) != 0) {   // v0.21.173: never the class default (003431); v0.21.177: subclasses too (BioSFHandler_PCMessageBox, 003445)
             ++boxes;
             UObject* in = nullptr; UObject* up = nullptr; FNameRaw fn{};
             memcpy(&in, reinterpret_cast<const uint8_t*>(o) + MessageBox_InputDelegateObject, sizeof(in));
@@ -468,7 +469,8 @@ void AnswerTick() {
             if (inLive && msgCls && Field<void*>(in, Object_Class) == msgCls) {
                 named.push_back(in);
                 if (!box && unanswered(in)) { box = o; op = in; }
-            }
+                else if (!orphan && !(Field<uint32_t>(in, SeqOp_Flags) & 0x1u)) orphan = o;
+            } else if (!orphan && !inLive) orphan = o;
         } else if (msgCls && c == msgCls && (Field<uint32_t>(o, SeqOp_Flags) & 0x1u)) {
             ++running;
             if (firstSight(o))
@@ -495,6 +497,25 @@ void AnswerTick() {
         s_answerVerb.clear();
         return;
     }
+    if (orphan) {   // v0.21.172: nothing waits on it: hidden, so the screens under it can be reached
+        Parms::HideMessageBox h{ 1u, 0u };
+        const bool hid = eb.Call(orphan, "HideMessageBox", "BioSFHandler_MessageBox", &h);
+        Log("StoreCredits: probe: " + s_answerVerb + ": box " + eb.NameWithNumber(orphan) + " has no running op behind it: " + (hid ? "hidden" : "the hide FAILED"));
+        s_answerVerb.clear();
+        return;
+    }
+    if (now >= s_answerUntilMs && !boxes && !running) {
+        // v0.21.173 (me2-qa 003431, EndGm2's 'MIN' box): drawn with no handler object and no running op: the GUI manager's own
+        // BioSFManager.HideAllMessages (ME2 dump Engine.txt #8335, native) takes it down
+        UObject* pc = eb.PC();
+        Parms::ObjectReturn r{};
+        UObject* gui = (pc && eb.IsLiveObject(pc) && eb.Call(pc, "GetScaleFormManager", "PlayerController", &r)) ? static_cast<UObject*>(r.ReturnValue) : nullptr;
+        const bool ok = gui && eb.IsLiveObject(gui) && eb.Call(gui, "HideAllMessages", "BioSFManager", nullptr);
+        Log("StoreCredits: probe: " + s_answerVerb + ": no box object and no running message op: the GUI manager's HideAllMessages " +
+            (ok ? "called" : gui ? "FAILED" : "not called (no GUI manager)"));
+        s_answerVerb.clear();
+        return;
+    }
     if (now >= s_answerUntilMs) {
         Log("StoreCredits: probe: " + s_answerVerb + ": no Yes/No box came (" + std::to_string(boxes) + " box(es), " + std::to_string(running) +
             " running message op(s) at the end): nothing answered");
@@ -516,7 +537,9 @@ void Probe(const std::string& arg) {
     int n = 0;
     for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || Field<void*>(o, Object_Class) != cls) continue;
+        // v0.21.192 (me2-qa asked how to leave Mission Complete): subclasses too (BioSeqAct_ShowMissionCompletion; its A on item 0
+        // and its B both go to the exit's black screen, PtyMtL_510CDResolution Sequence_167)
+        if (!o || !eb.IsA(o, cls)) continue;
         UObject* h = Field<UObject*>(o, ShowChoiceGUI_Handler);
         if (!h) continue;
         ++n;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -309,9 +310,12 @@ void PortProbe::RunTest(const std::string& arg) {
                     const std::string nm = Lower(eb.NameWithNumber(o));
                     if (nm.rfind("default__", 0) == 0) continue;
                     if (nm == want || Lower(eb.FNameToString(eb.TagOf(static_cast<AActor*>(o)))) == want) { target = static_cast<AActor*>(o); break; }
-                    if (!partial && want.size() > 3) {
+                    if (want.size() > 3) {
+                        // v0.21.184 (me2-qa 003493: '...PersistentLevel.SFXPointOfInterest_1' also matched _10.._19 first): an exact full
+                        // path wins at once; a path that only contains the text is the fallback
                         const std::string path = Lower(eb.FullPath(o));
-                        if (path == want || path.find(want) != std::string::npos) partial = static_cast<AActor*>(o);
+                        if (path == want) { target = static_cast<AActor*>(o); break; }
+                        if (!partial && path.find(want) != std::string::npos) partial = static_cast<AActor*>(o);
                     }
                 }
             }
@@ -338,6 +342,55 @@ void PortProbe::RunTest(const std::string& arg) {
         t.ActivateIndex = -1;
         const bool called = eb.Call(target, "TriggerEventClass", "Actor", &t);
         std::string how = "TriggerEventClass(SeqEvent_Used) " + (called ? "returned " + std::to_string(t.ReturnValue) : std::string("NOT found"));
+        // v0.21.190 (me2-qa 003596: POI_Shuttle returned 0 at 138 units after SetTargetable): when the use fires nothing, each
+        // Used event of the target says why (enabled, its sequence, counts, re-trigger, distance), and the use modules their
+        // state (ME2). 'cooptest use <x> force' then fires each through CheckActivate itself (switched on for that call).
+        if (called && t.ReturnValue == 0) {
+            const auto& evs = Field<TArray<UObject*>>(target, Sdk::Actor_GeneratedEvents);
+            const FVector d = eb.Location(target) - eb.Location(eb.PlayerPawn());
+            const float dist = std::sqrt(d.X * d.X + d.Y * d.Y + d.Z * d.Z);
+            int nUsed = 0, nForced = 0;
+            for (int32_t i = 0; i < evs.Count && i < 64; ++i) {
+                UObject* ev = evs.Data[i];
+                if (!ev || !eb.IsLiveObject(ev) || !eb.IsA(ev, "SeqEvent_Used")) continue;
+                ++nUsed;
+                UObject* seq = Field<UObject*>(ev, Sdk::SeqObj_ParentSequence);
+                const bool seqOn = seq && eb.IsLiveObject(seq) && (Field<uint32_t>(seq, Sdk::Sequence_Flags) & Sdk::Sequence_bEnabled);
+                uint32_t& flags = Field<uint32_t>(ev, Sdk::SeqEvent_Flags);
+                const bool on = (flags & Sdk::SeqEvent_bEnabled) != 0;
+                char line[400];
+                snprintf(line, sizeof(line), "PortProbe: cooptest use: %s: enabled %d, sequence %s %s, fired %d of %d (0 = no limit), "
+                         "re-trigger %.2f s (last at %.2f), who %u, distance %.0f (InteractDistance %.0f), aim %d",
+                         eb.FullPath(ev).c_str(), on ? 1 : 0, seq ? eb.NameWithNumber(seq).c_str() : "-", seqOn ? "on" : "OFF",
+                         Field<int32_t>(ev, Sdk::SeqEvent_TriggerCount), Field<int32_t>(ev, Sdk::SeqEvent_MaxTriggerCount),
+                         Field<float>(ev, Sdk::SeqEvent_ReTriggerDelay), Field<float>(ev, Sdk::SeqEvent_ActivationTime),
+                         static_cast<unsigned>(Field<uint8_t>(ev, Sdk::SeqEvent_WhoTriggers)), dist,
+                         Field<float>(ev, Sdk::SeqEventUsed_InteractDistance),
+                         (Field<uint32_t>(ev, Sdk::SeqEventUsed_Flags) & Sdk::SeqEventUsed_bAimToInteract) ? 1 : 0);
+                Log(line);
+                if (result == "force") {
+                    if (!on) flags |= Sdk::SeqEvent_bEnabled;
+                    const bool f = PortGame::ActivateEvent(ev, target, eb.PlayerPawn(), nullptr, 0);
+                    if (!on) flags &= ~Sdk::SeqEvent_bEnabled;
+                    if (f) ++nForced;
+                    Log(std::string("PortProbe: cooptest use force: CheckActivate ") + (f ? "fired " : "refused ") + eb.NameWithNumber(ev));
+                }
+            }
+            how += ", " + std::to_string(nUsed) + " Used event(s) on it";
+            if (result == "force") how += ", " + std::to_string(nForced) + " forced";
+#if ME_GAME == 2
+            const auto& mods = Field<TArray<UObject*>>(target, Sdk::Actor_Modules);
+            for (int32_t i = 0; i < mods.Count && i < 16; ++i) {
+                UObject* m = mods.Data[i];
+                if (!m || !eb.IsLiveObject(m) || !eb.IsA(m, "SFXSimpleUseModule")) continue;
+                char line[200];
+                snprintf(line, sizeof(line), "PortProbe: cooptest use: %s targetable %d, use range %.0f",
+                         eb.NameWithNumber(m).c_str(), (Field<uint32_t>(m, Sdk::SelectionModule_Flags) & Sdk::SelectionModule_bTargetable) ? 1 : 0,
+                         Field<float>(m, Sdk::SimpleUse_UseRange));
+                Log(line);
+            }
+#endif
+        }
         // An NPC: the game's Use then asks its AI to start what talking to it starts (BioAiController.PlayerActivate fires
         // the pawn's BioSeqEvt_OnPlayerActivate events).
         AController* ai = eb.IsA(target, "Pawn") ? eb.ControllerOf(static_cast<APawn*>(target)) : nullptr;
@@ -416,6 +469,32 @@ void PortProbe::RunTest(const std::string& arg) {
         const bool called = eb.Call(eb.PC(), "ClientUpdateLevelStreamingStatus", "PlayerController", &u);
         Log("PortProbe: cooptest stream " + pkg + (hide ? " hidden (loaded)" : on ? " in" : " out") + ": " + (called ? "called" : "NOT found") + " (state now " +
             std::to_string(eb.StreamingLevelState(pkg)) + ")");
+        return;
+    }
+#if ME_GAME == 1
+    // v0.21.312 (me1-qa 003715: two timing faults of 003707 that a plain run rarely meets). "settle [ms]": the host waits this long (60)
+    // before it sends a fired level event; set just before the Mako exit, 900 puts the send after the camp has become a hub.
+    // "holdlate [ms]": a client's story talks found from now on (a new level's) are held this much later than usual (0), so the level
+    // starts one by itself first.
+    if (what == "settle" || what == "holdlate") {
+        const bool settle = what == "settle";
+        const double normal = settle ? 60.0 : 0.0;
+        double ms = normal;
+        if (!(in >> ms)) ms = normal;   // v0.21.313: from the rest of the line (arg still holds the command's own name, 003724)
+        ms = std::min(10000.0, std::max(normal, ms));
+        if (settle) PortKismet::Get().ProbeSettle(ms); else PortScenes::Get().ProbeHoldLate(ms);
+        Log("PortProbe: cooptest " + what + ": " + std::to_string(static_cast<int>(ms)) + " ms" + (settle ? " (60 = normal)" : " (0 = normal)"));
+        return;
+    }
+#endif
+    if (what == "hidepawn") {   // ME2 v0.21.129 (me2-qa, the 15 Dec YMIR mech): our nearest hostile hidden on this copy only (Actor.SetHidden),
+        // as a late spawn missed the host's UnHide; PortCombat's ME2 show path should show it 3 s later while the host's is shown
+        APawn* target = NearestHostile();
+        if (!target) { Log("PortProbe: cooptest hidepawn: no hostile within 5000 units"); return; }
+        Sdk::Parms::SetHidden hdn{ 1u };
+        const bool called = eb.Call(target, "SetHidden", "Actor", &hdn);
+        Log(std::string("PortProbe: cooptest hidepawn ") + eb.Name(target) + ": SetHidden(true) " + (called ? "called" : "NOT found") + "; bHidden now " +
+            ((Field<uint32_t>(target, Sdk::Actor_HiddenFlags) & Sdk::Actor_bHidden) ? "1" : "0"));
         return;
     }
     if (what == "enemyfire") {   // sim client: the host's nearest hostile fired N shots at us

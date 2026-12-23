@@ -17,6 +17,12 @@
 namespace ME3Coop {
 
 // Feature switches, editable from the overlay. Plain atomics: safe from any thread.
+// The mod's ping key as shipped. ME1 v0.21.322 (the user, 22 Dec): B there, since G is ME1's own grenade key (free in all of ME1's default binds).
+#if ME_GAME == 1
+constexpr uint32_t kDefaultPingKey = 'B';
+#else
+constexpr uint32_t kDefaultPingKey = 'G';
+#endif
 struct CoopSettings {
     std::atomic<bool> enemyAuthority{true};      // client: puppet enemies from host snapshots
     std::atomic<bool> hideOrphanEnemies{true};   // client: hide enemies the host does not have
@@ -50,7 +56,7 @@ struct CoopSettings {
     std::atomic<uint32_t> keyOverlay2{0x2D};                 // Insert
     std::atomic<uint32_t> keyUse{1u << 16};                  // v0.11.1: kKeyFollowGame ("Game": the game's own action key): loot pickups
     std::atomic<uint32_t> gameActionKey{0x20};               // v0.11.1: the key the game binds to PC_Action (LootSync reads it; default Space)
-    std::atomic<uint32_t> keyPing{'G'};
+    std::atomic<uint32_t> keyPing{kDefaultPingKey};
     std::atomic<uint32_t> keyChat{0x0D};                     // Enter
     std::atomic<uint32_t> keyHubAccept{0x76};                // v0.18.2 (P6): F7, host: accept a co-op player's hub use (the game binds no F7)
     std::atomic<uint32_t> keyHubDecline{0x77};               // F8: decline it

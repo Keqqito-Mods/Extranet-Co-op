@@ -208,5 +208,8 @@ const PortGame::ShotSupport kShotSupport{ &Count, &Aim, &Play, &Stop };
 const bool s_registered = (PortGame::RegisterShotSupport(&kShotSupport), true);
 
 } // namespace
+
+// v0.21.261 (StateNetLE1 firing.player<n>): a copy whose replayed fire plays here now (on from its first shot, off 1.5 s after its last)
+bool IsFiring(const APawn* pawn) { return pawn && s_firing.count(const_cast<APawn*>(pawn)) != 0; }
 } // namespace ShotFxLE1
 } // namespace ME3Coop

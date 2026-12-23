@@ -131,7 +131,31 @@ bool PortCombat::DueLog(uint32_t id) {
 // R1.4 (ME3 item 19): object paths follow spawn order on each machine; a factory-spawned pawn is named by its factory,
 // class and how many of that class it spawned before (the factory op is the same object on every machine). A pawn's
 // path id is cached only once it is a second old, so a factory key found meanwhile wins.
+// v0.21.160 (me2-qa 003355, N7Spdr2: the host's BioPawn_9 took BioPawn_4's key RespawnFactory_1|BioPawn#2 and its id 1888320143 after
+// BioPawn_4 died; the factory's search skipped it as keyed and logged a miss): a pawn spawned at a dead pawn's freed address inherited
+// every map keyed by the address (CLAUDE.md: never identify an engine object by its address alone). A pawn whose object name differs
+// from the one we first saw there is a new pawn: its address's entries go
+void PortCombat::ForgetIfReused(APawn* pawn) {
+    const FNameRaw nm = Field<FNameRaw>(pawn, Object_Name);
+    const uint64_t k = (static_cast<uint64_t>(static_cast<uint32_t>(nm.Number)) << 32) | nm.Index;
+    auto [it, fresh] = m_pawnName.try_emplace(pawn, k);
+    if (fresh || it->second == k) return;
+    it->second = k;
+    auto fk = m_factoryKey.find(pawn);
+    if (fk != m_factoryKey.end() && m_reuseLogs < 20) {
+        ++m_reuseLogs;
+        Log("PortCombat: " + EngineBridge::Get().NameWithNumber(pawn) + " is a new pawn where a dead one was (its key " + fk->second + " was the old pawn's): forgotten");
+    }
+    m_idCache.erase(pawn);
+    m_factoryKey.erase(pawn);
+    m_firstSeenMs.erase(pawn);
+    m_firstSeenAt.erase(pawn);
+    m_allPawnIds.erase(pawn);
+    m_rebindKeyLogged.erase(pawn);
+}
+
 uint32_t PortCombat::NetIdOf(APawn* pawn) {
+    ForgetIfReused(pawn);
     auto it = m_idCache.find(pawn);
     if (it != m_idCache.end()) return it->second;
     EngineBridge& eb = EngineBridge::Get();
@@ -141,7 +165,7 @@ uint32_t PortCombat::NetIdOf(APawn* pawn) {
     if (id == 0) id = 1;
     const double now = EngineBridge::NowMs();
     double& first = m_firstSeenMs[pawn];
-    if (first == 0) first = now;
+    if (first == 0) { first = now; m_firstSeenAt[pawn] = eb.Location(pawn); }
     if (fromFactory || now - first >= 1000.0) m_idCache.emplace(pawn, id);
     return id;
 }
@@ -151,9 +175,21 @@ void PortCombat::FactoryTick() {
     UClass* objVar = eb.FindClass("SeqVar_Object");
     if (!objVar) return;
     const double now = EngineBridge::NowMs();
+    const double lastLookMs = m_factoryLookMs;   // v0.21.152: a pawn this activation spawned joined after that look
+    m_factoryLookMs = now;
     for (UObject* f : PortScenes::Get().FactoryOps()) {
         const int32_t count = Field<int32_t>(f, ActorFactory_SpawnedCount);
         int32_t& seen = m_factoryCount[f];
+        // v0.21.151 (me2-qa 003318, N7Spdr1: the host ran RespawnFactory_0 and _5 again 0.4 s after their first runs; a new run starts
+        // SpawnedCount from 0, so it went 1 -> 0 -> 1 between two looks, no change was seen, and the second pawns kept a path id the
+        // client's own copies don't have): a new activation whose count is not above the last one restarted the count
+        const int32_t act = Field<int32_t>(f, SeqOp_ActivateCount);
+        auto [ait, firstLook] = m_factoryActivations.try_emplace(f, act);
+        bool restarted = false;
+        if (!firstLook && ait->second != act) {
+            ait->second = act;
+            if (count <= seen) { restarted = count > 0; seen = 0; }   // count 0: seen before its spawn; the rise is then seen as usual
+        }
         if (count != seen) {
             const int newOnes = count > seen ? count - seen : 0;
             seen = count;
@@ -169,8 +205,13 @@ void PortCombat::FactoryTick() {
                     UObject* a = Field<UObject*>(var, SeqVarObject_ObjValue);
                     if (!a || eb.IsPendingKill(a) || !eb.IsA(a, "BioPawn")) continue;
                     APawn* p = static_cast<APawn*>(a);
-                    if (m_factoryKey.count(p) || m_idCache.count(p)) continue;
+                    ForgetIfReused(p);   // v0.21.160
+                    // v0.21.152 (me1-code's review of v0.21.151): after a restart, a Spawned pawn that already has a key is the last run's,
+                    // so this activation made nothing new (a non-spawn input, or a re-fire): accounted for, no search opened
+                    if (m_factoryKey.count(p)) { if (restarted) ++keyedNow; continue; }
+                    if (m_idCache.count(p)) continue;
                     const std::string base = eb.FullPath(f, 12) + "|" + eb.Name(eb.ClassOf(p));
+                    m_factoryLastBase[f] = base;
                     m_factoryKey[p] = base + "#" + std::to_string(m_factoryOrdinal[base]++);
                     ++keyedNow;
                 }
@@ -179,6 +220,12 @@ void PortCombat::FactoryTick() {
                 FactoryPending& pd = m_factoryPending[f];
                 pd.n += newOnes - keyedNow;
                 pd.untilMs = now + 3000.0;
+                // v0.21.152: a restart seen only by the activation (no Spawned variable to confirm it) takes only a pawn first seen in the
+                // last second, so a younger pawn of another spawner can't take this factory's key (and shift its numbering per machine)
+                pd.maxAgeMs = restarted ? 1000.0 : 3000.0;
+                // v0.21.152 (me1-code: ME1's waves fire two factories in one encounter): and no pawn first seen before the look that came
+                // before this activation was noticed
+                pd.notBeforeMs = restarted ? lastLookMs : 0.0;
             }
         }
         // v0.19.22 (docs/LE2/WORKLIST_2026-10-31 item 2): ME2's BioSeqAct_RespawnFactory (SFXSeqAct_AIFactory, a
@@ -190,30 +237,45 @@ void PortCombat::FactoryTick() {
         auto pit = m_factoryPending.find(f);
         if (pit == m_factoryPending.end()) continue;
         FactoryPending& pd = pit->second;
+        auto& points = Field<TArray<AActor*>>(f, ActorFactory_SpawnPoints);
         if (now > pd.untilMs) {
-            Log("PortCombat: " + eb.FullPath(f, 12) + " spawned " + std::to_string(pd.n) + " pawn(s) we couldn't find near its spawn points (sent by path)");
+            // v0.21.159 (me2-qa 003344, N7Spdr2: RespawnFactory_15's and _1's first pawns were missed here and their next pawn took #0,
+            // while the client keyed its copies by run, #0/#1: every later _1 key was two apart): a missed pawn still uses its number
+            const auto lb = m_factoryLastBase.find(f);
+            const std::string base = lb != m_factoryLastBase.end() ? lb->second : eb.FullPath(f, 12) + "|BioPawn";
+            const int from = m_factoryOrdinal[base];
+            m_factoryOrdinal[base] += pd.n;
+            Log("PortCombat: " + eb.FullPath(f, 12) + " spawned " + std::to_string(pd.n) + " pawn(s) we couldn't find near its spawn points (sent by path; " +
+                std::to_string(points.Count) + " spawn point(s); numbers #" + std::to_string(from) + (pd.n > 1 ? "-#" + std::to_string(from + pd.n - 1) : "") +
+                " of " + base + " skipped so the next ones match the client's)");
             m_factoryPending.erase(pit);
             continue;
         }
-        auto& points = Field<TArray<AActor*>>(f, ActorFactory_SpawnPoints);
         while (pd.n > 0 && points.Data && points.Count > 0) {
             APawn* best = nullptr;
             float bestD = kSpawnPointReach;
             for (APawn* p : eb.CollectPawns()) {
-                if (!IsAuthorityPawn(p) || m_factoryKey.count(p)) continue;
+                if (!IsAuthorityPawn(p)) continue;
+                ForgetIfReused(p);
+                if (m_factoryKey.count(p)) continue;
                 auto fs = m_firstSeenMs.find(p);
-                if (fs != m_firstSeenMs.end() && fs->second > 0 && now - fs->second > 3000.0) continue;
+                if (fs != m_firstSeenMs.end() && fs->second > 0 && (now - fs->second > pd.maxAgeMs || fs->second < pd.notBeforeMs)) continue;
                 const FVector at = eb.Location(p);
+                // v0.21.159 (003344: the pawns joined our list 1-2 s after the spawn, running at 250-400 u/s): where it was first seen too
+                const auto fa = m_firstSeenAt.find(p);
                 for (int i = 0; i < std::min(points.Count, 64); ++i) {
                     AActor* sp = points.Data[i];
                     if (!sp || !eb.IsLiveObject(sp)) continue;
-                    const float d = (eb.Location(sp) - at).Size();
+                    const FVector spAt = eb.Location(sp);
+                    float d = (spAt - at).Size();
+                    if (fa != m_firstSeenAt.end()) d = std::min(d, (spAt - fa->second).Size());
                     if (d < bestD) { bestD = d; best = p; }
                 }
             }
             if (!best) break;   // not in the pawn list yet: next tick
             const std::string base = eb.FullPath(f, 12) + "|" + eb.Name(eb.ClassOf(best));
             const std::string key = base + "#" + std::to_string(m_factoryOrdinal[base]++);
+            m_factoryLastBase[f] = base;
             m_factoryKey[best] = key;
             m_idCache.erase(best);   // a path id taken meanwhile gives way to the factory's
             --pd.n;
@@ -333,6 +395,8 @@ void PortCombat::OnSessionEnded() {
     EngineBridge& eb = EngineBridge::Get();
     if (m_epoch == eb.WorldEpoch()) Unpuppet(BuildLocalIndex());
     m_remote.clear();
+    m_lastWordAlive.clear();
+    m_aliveOrphanLogged.clear();
     m_orphanSince.clear();
     m_aiRestores.clear();
     m_pendingCasts.clear();
@@ -352,13 +416,21 @@ void PortCombat::Tick() {
         m_wakeTries.clear();
 #endif
         m_factoryKey.clear();
+        m_rebindKeyLogged.clear();
         m_factoryOrdinal.clear();
         m_factoryCount.clear();
+        m_factoryActivations.clear();
         m_firstSeenMs.clear();
+        m_firstSeenAt.clear();
+        m_pawnName.clear();
+        m_factoryLastBase.clear();
         m_remote.clear();
+        m_lastWordAlive.clear();
+        m_aliveOrphanLogged.clear();
         m_puppets.clear();
         m_hidden.clear();
         m_preHidden.clear();
+        m_hiddenHereMs.clear();
         m_orphanSince.clear();
         m_everMatched.clear();
         m_keptLogged.clear();
@@ -384,7 +456,7 @@ void PortCombat::Tick() {
     NetManager& net = NetManager::Get();
     if (!net.IsActive() || !eb.InGame()) return;
     const double now = EngineBridge::NowMs();
-    if (eb.InMission()) FactoryTick();   // before any id is asked for this frame
+    if (eb.InMission() || PortGame::SoloCombatMap()) FactoryTick();   // before any id is asked for this frame; v0.21.141: Arrival too
     if (net.IsHost()) HostTick(now); else ClientTick(now);
 }
 
@@ -400,8 +472,9 @@ void PortCombat::HostTick(double now) {
     }
     if (!m_pendingCasts.empty()) PendingCastTick(now);   // v0.21.15 (ME1 D4; only ME1 adds any)
     if (NetManager::Get().ConnectedClientCount() == 0) return;
-    if (eb.InMission()) KeepFightLevelsShown(now);   // v0.19.22 (WORKLIST_2026-10-31 item 1)
-    if (eb.InMission() && now - m_lastSnapshotMs >= kSnapshotIntervalMs) {
+    const bool fight = eb.InMission() || PortGame::SoloCombatMap();   // v0.21.141 (PortGame::SoloCombatMap)
+    if (fight) KeepFightLevelsShown(now);   // v0.19.22 (WORKLIST_2026-10-31 item 1)
+    if (fight && now - m_lastSnapshotMs >= kSnapshotIntervalMs) {
         m_lastSnapshotMs = now;
         SendSnapshot(now);
     }
@@ -770,6 +843,7 @@ void PortCombat::HandleSnapshot(const uint8_t* data, size_t size) {
         r.ragdoll = (e.flags & EnemyFlags::Ragdoll) != 0;
         r.hidden = (e.flags & EnemyFlags::Hidden) != 0;   // v0.21.7 (ME1 D10)
         r.lastSeenMs = now;
+        m_lastWordAlive[e.netID] = !r.dead && e.health > 0;   // v0.21.284
     }
 }
 
@@ -936,6 +1010,48 @@ bool PortCombat::KeepRoomOfClientEnemy(uint8_t slot, uint32_t id, double now, st
     return true;
 }
 
+// v0.21.244 (ME1, 15 Dec people session note 4, "enemies killed from the Mako (Geth, turrets) did not appear dead" on the clients:
+// Therum's Armatures and turret BioPawn_14 took the client's lethal hit with no drop, "damage 30380.0 by nobody: health 8.5 -> 8.5",
+// and KillOrphan retried it every 5 s, showing the copy each time): a copy the host's game says is dead gets the lethal hit; in ME1,
+// one the hit leaves alive gets BioPawn.Died as PortCombat::Kill does on the host (first as it is, then at health 0; put back if
+// it still lives). ME2 keeps the hit alone.
+static bool KillCopy(APawn* pawn, float amount, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    eb.ApplyDamage(pawn, amount, nullptr);
+    if (eb.IsDownOrDead(pawn)) { how = "dead now"; return true; }
+    std::string gate;
+#if ME_GAME == 2
+    // v0.21.154 (me2-qa 003325, N7Spdr3: 8 copies the host's squad killed took the lethal hit here with 'health 30.3 -> 30.3', each
+    // after the host's hit reaction played on it (Knockback, OnFire); the host ended with 0 fighters, the client with 4 alive for
+    // 400+ s): a copy whose damage gate is shut (AActor.bCanBeDamaged off: BioCustomAction.bIgnoreDamage, SFXGameEffect_DamageImmunity,
+    // SFXSeqAct_PreventDamage, SFXGame.txt) gets the hit again with it open, then BioPawn.Died as ME1's (v0.21.244)
+    uint32_t& af = Field<uint32_t>(pawn, Actor_Flags27C);
+    if (!(af & Actor_bCanBeDamaged)) {
+        af |= Actor_bCanBeDamaged;
+        eb.ApplyDamage(pawn, amount, nullptr);
+        if (eb.IsDownOrDead(pawn)) { how = "its damage gate was shut (bCanBeDamaged off): opened, dead now"; return true; }
+        af &= ~Actor_bCanBeDamaged;
+        gate = "its damage gate was shut and the hit did nothing with it open; ";
+    } else gate = "the hit did nothing with its damage gate open; ";
+#endif
+    if (GameInfo::kGameId != 1 && GameInfo::kGameId != 2) { how = "still alive after the damage"; return false; }
+    Parms::Died d{};
+    d.DamageType = eb.FindClass("BioDamageType");
+    const FVector l = eb.Location(pawn);
+    d.HitLocation = { l.X, l.Y, l.Z };
+    bool called = eb.Call(pawn, "Died", "BioPawn", &d);
+    if (eb.IsDownOrDead(pawn)) { how = gate + "the hit did nothing; dead by BioPawn.Died"; return true; }
+    const float h0 = eb.GetHealth(pawn), s0 = eb.GetShields(pawn);
+    eb.SetShields(pawn, 0.0f);
+    eb.SetHealth(pawn, 0.0f);
+    called = eb.Call(pawn, "Died", "BioPawn", &d) || called;
+    if (eb.IsDownOrDead(pawn)) { how = gate + "the hit did nothing; dead by BioPawn.Died at health 0"; return true; }
+    if (h0 >= 0) eb.SetHealth(pawn, h0);
+    if (s0 >= 0) eb.SetShields(pawn, s0);
+    how = gate + std::string("still alive after the damage and BioPawn.Died (") + (called ? "called" : "NOT found") + "; health and shields put back)";
+    return false;
+}
+
 bool PortCombat::KillOrphan(uint32_t id) {
     EngineBridge& eb = EngineBridge::Get();
     // v0.21.132 (me1-qa 001802: two drones the host killed during our load were never sent in this world, so the 'once matched'
@@ -946,16 +1062,25 @@ bool PortCombat::KillOrphan(uint32_t id) {
     if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn)) return false;
     // never a squad pawn (001802: the client asked about its own Kaidan too; a downed squadmate reads dead on the host)
     if (PortGame::IsPartyPawn(pawn) || pawn == eb.PlayerPawn() || PortSquad::Get().Identify(pawn) != 0) return false;
+    // v0.21.284 (me1-qa 003425, 003437: Ilos landing geth, inactive at full health, were killed here after the host's streaming took their
+    // room out, which destroys the host's copies with no death): a copy whose host entry was last seen alive went with its room on the
+    // host, not by a death, so it stays hidden; the 001802 case (killed during our load, never sent alive in this world) still dies here
+    if (auto la = m_lastWordAlive.find(id); la != m_lastWordAlive.end() && la->second) {
+        if (m_aliveOrphanLogged.insert(id).second && m_aliveOrphanLogged.size() <= 20)
+            Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is gone on the host, but the host's last word on it "
+                "was alive (its room went out there, no death): ours stays hidden, not killed");
+        return false;
+    }
     if (m_hidden.erase(pawn)) Hide(pawn, false);
     m_preHidden.erase(pawn);
     eb.SetMin1Health(pawn, false);
     const float hm = std::max(eb.GetMaxHealth(pawn), 100.0f);
-    eb.ApplyDamage(pawn, hm * 10.0f + 10000.0f, nullptr);
+    std::string how;
+    KillCopy(pawn, hm * 10.0f + 10000.0f, how);
     RemoteEnemy& r = m_remote[id];
     r.dead = true;
     r.killedLocally = true;
-    Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is dead on the host but missed its death here: shown and killed (" +
-        (eb.IsDownOrDead(pawn) ? "dead now" : "still alive after the damage") + ")");
+    Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is dead on the host but missed its death here: shown and killed (" + how + ")");
     return true;
 }
 
@@ -1107,6 +1232,18 @@ void PortCombat::RebindOrphans(std::unordered_map<uint32_t, APawn*>& local, doub
         const bool hostHasIt = rit != m_remote.end() && now - rit->second.lastSeenMs < 1500.0;
         auto oit = m_orphanSince.find(lid);
         if (hostHasIt || eb.IsDead(pawn) || oit == m_orphanSince.end() || now - oit->second < kRebindAfterMs) { ++lit; continue; }
+#if ME_GAME == 2
+        // v0.21.157 (me2-qa 003334, N7Spdr3: our BioPawn_5, Outdoor_Combat RespawnFactory_3|BioPawn#1, waited 2 s for the host's and was
+        // matched by position (451 units) to the host's Cinematics.SeqAct_ActorFactory_0|BioPawn#0, whose own copy here (BioPawn_8) took
+        // that id too; the host's death of #1 never reached ours: 'health host=0 client=101' for 440 s): a pawn keyed by its spawner's
+        // run (the same key on both machines, v0.21.151) is never another pawn; it waits for the host's of that key
+        if (m_factoryKey.count(pawn)) {
+            if (m_rebindKeyLogged.insert(pawn).second)
+                Log("PortCombat: not matching " + eb.NameWithNumber(pawn) + " by position: it is " + m_factoryKey[pawn] + ", the same key on the host's");
+            ++lit;
+            continue;
+        }
+#endif
         const FVector at = eb.Location(pawn);
         size_t pick = hostOnly.size();
         float best = kRebindDistance;
@@ -1142,7 +1279,7 @@ void PortCombat::ClientTick(double now) {
         if (APawn* me = PortSquad::Get().PossessedPawn())
             for (const auto& pw : PortGame::PowersOf(me)) if (!pw.passive && pw.rank >= 1.0f) m_myPowers.push_back(pw.label);
     }
-    const bool active = settings.enemyAuthority.load() && eb.InMission() && eb.WorldSettled() &&
+    const bool active = settings.enemyAuthority.load() && (eb.InMission() || PortGame::SoloCombatMap()) && eb.WorldSettled() &&
                         PortWorld::Get().SameMapAsHost() && m_firstSnapshotMs > 0 && now - m_firstSnapshotMs > 500.0;
     auto local = BuildLocalIndex();
     m_clientActive = active;
@@ -1198,6 +1335,21 @@ void PortCombat::ClientTick(double now) {
             if (pre) Log("PortCombat: showed " + eb.NameWithNumber(pawn) + " (hidden by the game here, shown on the host)");
         }
         RemoteEnemy& r = rit->second;
+#if ME_GAME == 2
+        // v0.21.126 (the 15 Dec people session, ME2 #6: Purgatory's YMIR mech invisible on both clients to its death, 'DIVERGE pawn#531fbd51
+        // hidden host=0 client=1'): the host's Arm_Falling_Event SeqAct_ToggleHidden_2 UnHide ran here 1.5 s before our SFXSeqAct_AIFactory_3
+        // made the mech, so it showed nothing. A matched enemy the game keeps hidden here while the host's is shown is shown after 3 s.
+        if (!m_hidden.count(pawn) && !r.hidden && !r.dead && (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden) &&
+            PortSquad::Get().Identify(pawn) == 0) {
+            double& since = m_hiddenHereMs[pawn];
+            if (since == 0) since = now;
+            else if (now - since > 3000.0) {
+                Hide(pawn, false);
+                m_hiddenHereMs.erase(pawn);
+                Log("PortCombat: showed " + eb.NameWithNumber(pawn) + " (" + eb.Name(eb.ClassOf(pawn)) + "): hidden here for 3 s, shown on the host");
+            }
+        } else m_hiddenHereMs.erase(pawn);
+#endif
         ++matched;
         still.insert(pawn);
         if (m_puppets.insert(pawn).second) {
@@ -1221,7 +1373,11 @@ void PortCombat::ClientTick(double now) {
             if (!r.killedLocally && !eb.IsDownOrDead(pawn)) {
                 eb.SetMin1Health(pawn, false);
                 const float hm = std::max(r.healthMax, 100.0f), sm = std::max(r.shieldsMax, 0.0f);
-                eb.ApplyDamage(pawn, (hm + sm) * 10.0f + 10000.0f, nullptr);
+                std::string how;
+                const bool died = KillCopy(pawn, (hm + sm) * 10.0f + 10000.0f, how);   // v0.21.244 (note 4)
+                static int s_deadLogs = 0;
+                if ((!died || how != "dead now") && s_deadLogs++ < 30)
+                    Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") died on the host: " + how);
             }
             r.killedLocally = true;
             continue;   // corpses ragdoll here

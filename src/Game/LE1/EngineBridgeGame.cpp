@@ -22,6 +22,7 @@
 #include "Network/NetManager.hpp"
 #include "PortGame.hpp"
 #include "PortHooks.hpp"
+#include "PortHud.hpp"
 #include "PortSquad.hpp"
 #include "StoreLE1.hpp"
 #include "CoverLE1.hpp"
@@ -98,12 +99,151 @@ std::atomic<uint32_t> s_clearPathName{ 0xFFFFFFFFu };     // v0.21.6: BioSquadPl
 std::atomic<uint32_t> s_touchName{ 0xFFFFFFFFu };         // v0.21.11: Actor.Touch / UnTouch (the trigger-stream storm)
 std::atomic<uint32_t> s_untouchName{ 0xFFFFFFFFu };
 std::atomic<void*> s_triggerStreamClass{ nullptr };       // BioTriggerStream
+// v0.21.233 (KNOWN_ISSUES "after the Eden Prime scene with Ashley, a co-op player's fire clicks fired the host's Shepard", the 23 Nov
+// session F2): BioPawn.Tick (SFXGame.txt #5782, no pawn class overrides it, fire handling is all it does) starts BioActiveShoot on any
+// pawn whose Controller is a local PlayerController while Controller.bFire is 1. Possess never clears the old pawn's Controller field
+// (§5z85), so the client's copy of the host's Shepard (and whichever pawn a scene's borrow possessed and gave back) still names our PC
+// and fired on our clicks whenever its gun was out (ME3 had the same, v0.18.47). Every tick, the BioPawns other than our PC's own pawn
+// whose Controller is our PC are listed; around each one's Tick our PC's bFire reads 0, so it never starts on our input and stops a shot
+// already running. Replayed shots of the host (PortFx) don't go through bFire. Game thread only.
+std::atomic<uint32_t> s_pawnTickName{ 0xFFFFFFFFu };
+// v0.21.240 (me1-qa 002932: our PC came to drive the host's Shepard copy after a scene's give-back with no line of ours): every
+// Controller.Possess on our PlayerController is logged with its script callers (innermost first), capped
+std::atomic<uint32_t> s_possessName{ 0xFFFFFFFFu };
+int s_possessLogs = 0;
+constexpr int kFireMuteMax = 4;
+UObject* s_fireMute[kFireMuteMax] = {};
+int s_fireMuteCount = 0;
+UObject* s_fireMutePc = nullptr;
+int s_fireMuteHeld[kFireMuteMax] = {};   // ticks with our fire held kept from that pawn (logged when it leaves the list)
+int s_fireMuteLogs = 0;
+
+void FireMuteRefresh() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UObject* mine = pc ? Field<UObject*>(pc, Controller_Pawn) : nullptr;
+    UObject* next[kFireMuteMax] = {};
+    int n = 0;
+    if (pc && s_pawnTickName.load(std::memory_order_relaxed) != 0xFFFFFFFFu) {
+        for (APawn* p : eb.CollectPawns()) {
+            if (n >= kFireMuteMax) break;
+            if (!p || p == mine || Field<UObject*>(p, Pawn_Controller) != pc || !eb.IsA(p, "BioPawn")) continue;
+            next[n++] = p;
+        }
+    }
+    int held[kFireMuteMax] = {};
+    for (int i = 0; i < s_fireMuteCount; ++i) {   // left the list: say how many held-fire ticks it was kept from
+        bool still = false;
+        for (int j = 0; j < n; ++j) if (next[j] == s_fireMute[i]) { still = true; held[j] = s_fireMuteHeld[i]; }
+        if (!still && s_fireMuteLogs < 40 && ++s_fireMuteLogs)
+            Log("EngineBridge: fire guard ended for a pawn (" + std::to_string(s_fireMuteHeld[i]) + " tick(s) of our held fire kept from it)");
+    }
+    for (int j = 0; j < n; ++j) {
+        bool was = false;
+        for (int i = 0; i < s_fireMuteCount; ++i) if (s_fireMute[i] == next[j]) was = true;
+        if (!was && s_fireMuteLogs < 40 && ++s_fireMuteLogs)
+            Log("EngineBridge: " + eb.NameWithNumber(next[j]) + " still names our PlayerController (we play " +
+                (mine ? eb.NameWithNumber(mine) : std::string("nobody")) + "): its BioPawn.Tick sees our fire let go, so it won't fire on our clicks");
+    }
+    for (int j = 0; j < kFireMuteMax; ++j) { s_fireMute[j] = next[j]; s_fireMuteHeld[j] = j < n ? held[j] : 0; }
+    s_fireMuteCount = n;
+    s_fireMutePc = pc;
+}
+
+int FireMuteIndex(const UObject* object) {
+    for (int i = 0; i < s_fireMuteCount; ++i) if (s_fireMute[i] == object) return i;
+    return -1;
+}
 // v0.21.165 (me1-qa, automation: recipes waited a fixed 2 x 20 s after the PRESS ANY KEY Return, since nothing logged between it and
 // coopload/join): the events that follow it, both called by the engine (so they pass ProcessEvent): BioPlayerController.NotifyProfileLoaded
 // (SFXGame.txt #28509) and BioSFHandler_MainMenu.SetupMainMenu (#21674; it asks BioWorldInfo.SaveGamesExist, so the profile and save
 // list are in). One line each, at most 10 per launch; recipes wait for 'Profile: main menu up'.
 std::atomic<uint32_t> s_profileLoadedName{ 0xFFFFFFFFu };
 std::atomic<uint32_t> s_setupMainMenuName{ 0xFFFFFFFFu };
+// v0.21.251 (me1-qa 003090/003095/003097: a client with no claim in the host's Mako got CRITICAL MISSION FAILURE at Therum's
+// Armatures, though .249/.250 kept the Mako copy and its occupant alive): the game over is BioPlayerSquad.OnDeath (a squad member
+// dying, SFXGame.txt #16740) -> BioWorldInfo.OnPlayerSquadDeath -> EndGame (#25403: game mode 7, bTriggeredGameOver, a timer for
+// BioSPGame.SpawnGameOverGUI #23960), all script calls; the timer's call passes ProcessEvent. A client's own game never ends the
+// game: the host decides (PortRevive's death line, the host's reload, which every client follows). So on a client the failure screen
+// is skipped, EndGame's GUI mode taken off again and bTriggeredGameOver cleared; the line names every squad member and our pawn,
+// dead or not, so the death behind it can be found.
+std::atomic<uint32_t> s_spawnGameOverName{ 0xFFFFFFFFu };
+// v0.21.257 (me1-qa 003101: the client's skipped failure screen named our copy of the host's Mako at hp -1, its HUD icon red after;
+// bCanBeDamaged off doesn't stop it: BioSiegePulseScript.OnImpact, SFXGameContent_Powers.txt #1189, calls EffectTakeDamage directly,
+// and the replayed pulse's projectile impact matched no fake cast, so PortCastFx let it through): on a client a power script's
+// OnImpact on our copy of the host's vehicle is skipped (returns FALSE): the host decides that vehicle's health.
+// v0.21.260 (me1-qa 003145: .259's catch named nobody dead; EndGame came 0.2 s before the host's pulse, as our Mako copy jumped with
+// the host's teleport): BIOA_LAV00's Main_Sequence.LevelBoundary.* sequences are SeqEvent_Touch -> BioSeqAct_EndGame (dump BIOA_LAV00
+// #50-#55, #1323): our copy crossing a boundary volume here ended our game. A client never runs a Kismet EndGame: the host's own
+// boundary decides, and its game over reaches us as its reload. The op's path is logged.
+void ClientEndGameOpSkipped(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    static int s_logs = 0;
+    if (s_logs >= 20 || !++s_logs) return;
+    std::string chain;
+    UObject* o = Field<UObject*>(op, Object_Outer);
+    for (int i = 0; o && i < 5; ++i, o = Field<UObject*>(o, Object_Outer)) chain = eb.NameWithNumber(o) + (chain.empty() ? "" : "." + chain);
+    APawn* me = eb.PlayerPawn();
+    const FVector at = me ? eb.Location(me) : FVector(0, 0, 0);
+    char pos[64];
+    snprintf(pos, sizeof pos, " at (%.0f, %.0f, %.0f)", at.X, at.Y, at.Z);
+    Log("EngineBridge: our Kismet asked for the game's end (" + chain + "." + eb.NameWithNumber(op) + "): skipped on a client, the host decides "
+        "the game over; our pawn " + (me ? eb.NameWithNumber(me) : std::string("none")) + pos);
+}
+bool ClientVehicleImpact(UObject* script, void* parms) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!parms || !eb.IsA(script, "BioPowerScript")) return false;
+    auto* p = static_cast<Parms::OnImpact*>(parms);
+    APawn* v = static_cast<APawn*>(p->oImpacted);
+    if (!v || !eb.IsLiveObject(v) || !eb.IsA(v, "BioVehicleBase") || PortGame::IsOwnVehicle(v)) return false;
+    p->ReturnValue = 0;
+    static int s_logs = 0;
+    if (s_logs < 10 && ++s_logs) {
+        UObject* c = static_cast<UObject*>(p->oCaster);
+        Log("EngineBridge: " + eb.NameWithNumber(script) + " (" + eb.Name(eb.ClassOf(script)) + ") hit our copy of the host's vehicle " + eb.NameWithNumber(v) +
+            " (caster " + (c && eb.IsLiveObject(c) ? eb.NameWithNumber(c) : std::string("none")) + ", hp " + std::to_string(static_cast<int>(eb.GetHealth(v))) +
+            "): skipped on a client, the host decides its damage");
+    }
+    return true;
+}
+// v0.21.271 (me1-qa 003283: the host's Mako destroyed, CRITICAL MISSION FAILURE on the host; the client stayed 39 s in its Mako with the
+// "You're watching" banner, told nothing, until the host loaded): when the host's own failure screen comes (BioSPGame.SpawnGameOverGUI,
+// the same for a Mako death and a death on foot), the host says so in the co-op chat (ChatMessage, no wire change). Once per 20 s.
+void HostGameOverSpawned() {
+    static double s_lastMs = -1e9;
+    const double now = EngineBridge::NowMs();
+    if (now - s_lastMs < 20000.0) return;
+    s_lastMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    const bool vehicle = me && eb.IsLiveObject(me) && eb.IsA(me, "BioVehicleBase");   // the host drives (it possesses the Mako)
+    Log(std::string("EngineBridge: the host's game over (failure screen") + (vehicle ? ", in the Mako" : "") + "): co-op players told in the chat");
+    PortHud::Get().SendChat(vehicle ? "Mission failed: the Mako was destroyed. Wait while the host loads a save."
+                                    : "Mission failed. Wait while the host loads a save.");
+}
+void ClientGameOverSkipped(UObject* game) {
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    std::string who;
+    for (APawn* m : PortGame::SquadMembers())
+        who += (who.empty() ? "" : ", ") + eb.NameWithNumber(m) + (eb.IsDead(m) ? " DEAD" : "") + " hp " + std::to_string(static_cast<int>(eb.GetHealth(m)));
+    APawn* me = eb.PlayerPawn();
+    const int modeBefore = eb.CurrentGameMode();
+    UObject* wi = eb.WorldInfo();
+    if (wi && eb.IsA(wi, "BioWorldInfo")) Field<uint32_t>(wi, BioWorldInfo_FlagsC88) &= ~BioWorldInfo_bTriggeredGameOver;
+    UObject* pc = eb.PC();
+    UObject* mgr = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_GameModeManager) : nullptr;
+    bool off = false;
+    if (modeBefore == 7 && mgr && eb.IsLiveObject(mgr)) {   // 7 = GUI, the mode EndGame enables
+        Parms::EnableMode m{};
+        m.Mode = 7;
+        off = eb.Call(mgr, "DisableMode", "SFXGameModeManager", &m);
+    }
+    if (s_logs < 20 && ++s_logs)
+        Log("EngineBridge: our game asked for its failure screen (" + eb.NameWithNumber(game) + ".SpawnGameOverGUI): skipped on a client, the host decides "
+            "the game over; squad [" + who + "], our pawn " + (me ? eb.NameWithNumber(me) + (eb.IsDead(me) ? " DEAD" : "") : std::string("none")) +
+            ", game mode " + std::to_string(modeBefore) + (modeBefore == 7 ? (off ? " -> " + std::to_string(eb.CurrentGameMode()) + " (DisableMode(GUI))" : " (DisableMode FAILED)") : std::string()));
+}
 void NoteProfileEvent(UObject* object, bool mainMenu) {
     static int s_logs = 0;
     if (++s_logs > 10) return;
@@ -126,6 +266,7 @@ int s_streamTouchSkips = 0;
 // v0.21.215 (me1-qa n55, 002574: no off/on lit him with his touches skipped; in 002529, before the skip, it did): the probe
 // `shepcopy touchlet <trigger name>|all|none` lets that trigger's Touch/UnTouch by the mirror run (game thread only)
 std::string g_mirrorTouchLet;
+static bool FrozenByUs(APawn* pawn);   // v0.21.300: SetAIEnabled(false) made its controller BioAI_Inactive (below)
 namespace {
 bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void* parms) {
     if (!parms) return true;
@@ -149,6 +290,19 @@ bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void
                     " (its streaming skipped)" + (ok ? "" : " (DoStasis FAILED)"));
             ++s_stasisLogs;
         }
+        // v0.21.276 (me1-qa 003359/003350, Virmire: a client watching the host's Mako streamed nothing along the road, its world a void,
+        // and 003350's client crashed at the camp): with no squadmate of its own (none claimed, or handed back for the Mako) our
+        // PlayerController plays this copy, which rides in our copy of the host's Mako, so it is our view and IsPlayerPawn: its
+        // streaming touches run (BioTriggerStream.Touch/UnTouch -> DoTouch/DoUntouch, SFXGame.txt #24337/#24341). While we play a
+        // squadmate it still names our PC (CLAUDE.md), and the skip below stays: our streaming follows the squadmate then
+        if (streamCls && eb.IsA(trigger, static_cast<const UClass*>(streamCls)) && eb.PlayerPawn() == mirror) {
+            static int s_ownViewLogs = 0;
+            if (s_ownViewLogs < 40 || s_ownViewLogs % 200 == 0)
+                Log("EngineBridge: " + eb.NameWithNumber(trigger) + (fname.Index == s_touchName.load(std::memory_order_relaxed) ? "'s touch" : "'s untouch") +
+                    " by our copy of the host's Shepard runs: we play that copy (no squadmate of our own), so our streaming follows it (" + std::to_string(s_ownViewLogs + 1) + " so far)");
+            ++s_ownViewLogs;
+            return true;
+        }
         if (s_mirrorTouchSkips < 20 || s_mirrorTouchSkips % 200 == 0)
             Log("EngineBridge: " + eb.NameWithNumber(trigger) + "'s touch by our copy of the host's Shepard skipped (the host's Shepard touches the host's; " +
                 std::to_string(s_mirrorTouchSkips + 1) + " so far)");
@@ -162,6 +316,18 @@ bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void
     if (!other || !eb.IsLiveObject(other) || !eb.IsA(other, "BioPawn")) return true;
     UObject* c = Field<UObject*>(other, Pawn_Controller);
     if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "BioAI_Inactive")) return true;
+    // v0.21.300 (me1-qa 003590/003595/003609: Eden Prime's river ambush drones, npch_ambushdrone_1.._3, stood in MoveToObject for good on
+    // the host and never fought): the level's scene switches them on with BioAI_Inactive controllers of the game's own, and their touch
+    // of BioTriggerStream_45 in that moment was skipped here. For a pawn no player drives, that touch only runs DoStasis(Other, true):
+    // it takes the pawn out of stasis (SFXGame.txt #24337). Off a client, only our own frozen pawns and the squad's copies are skipped
+    if (!NetManager::Get().IsClient() && !FrozenByUs(static_cast<APawn*>(other)) && PortSquad::Get().Identify(static_cast<APawn*>(other)) == 0) {
+        static int s_gameInactiveLogs = 0;
+        if (s_gameInactiveLogs < 20 && ++s_gameInactiveLogs)
+            Log("EngineBridge: " + eb.NameWithNumber(trigger) + (fname.Index == s_touchName.load(std::memory_order_relaxed) ? "'s touch by " : "'s untouch by ") +
+                eb.NameWithNumber(other) + " " + eb.FNameToString(eb.TagOf(static_cast<APawn*>(other))) + " runs: the game's own " + eb.NameWithNumber(c) +
+                ", not frozen by us (it takes the pawn in or out of stasis)");
+        return true;
+    }
     if (s_streamTouchSkips < 20 || s_streamTouchSkips % 500 == 0)
         Log("EngineBridge: " + eb.NameWithNumber(trigger) + "'s touch by " + eb.NameWithNumber(other) + " (AI off, " + eb.NameWithNumber(c) +
             ") skipped: streaming triggers follow the players' own pawns (" + std::to_string(s_streamTouchSkips + 1) + " so far)");
@@ -591,6 +757,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             // whatever native path finishes it
             if (APawn* own = EngineBridge::Get().PlayerPawn()) { WheelStepTick(own); HolsterSwitchSafe(own); }   // v0.21.143: the wheel first
             if (APawn* shep = PortSquad::Get().LocalShepard(); shep && shep != EngineBridge::Get().PlayerPawn()) HolsterSwitchSafe(shep);
+            FireMuteRefresh();   // v0.21.233
             splitPc = MakoSplit::g_pc.load(std::memory_order_relaxed);   // the probe may have started or stopped it just now
         }
         // v0.20.107: the host's own rotation in for its input and its camera, the gunner's back out after
@@ -600,6 +767,14 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         ObserveForProbes(object, function);
         if (fname.Number == 0 && (fname.Index == s_setupMainMenuName.load(std::memory_order_relaxed) || fname.Index == s_profileLoadedName.load(std::memory_order_relaxed)))
             NoteProfileEvent(object, fname.Index == s_setupMainMenuName.load(std::memory_order_relaxed));   // v0.21.165
+        if (fname.Number == 0 && fname.Index == s_spawnGameOverName.load(std::memory_order_relaxed) && NetManager::Get().IsClient() &&
+            EngineBridge::Get().IsA(object, "BioSPGame")) { ClientGameOverSkipped(object); return; }   // v0.21.251
+        if (fname.Number == 0 && fname.Index == s_spawnGameOverName.load(std::memory_order_relaxed) && NetManager::Get().IsHost() &&
+            EngineBridge::Get().IsA(object, "BioSPGame")) HostGameOverSpawned();   // v0.21.271
+        if (fname.Number == 0 && fname.Index == PortHooks::g_onImpactName.load(std::memory_order_relaxed) && NetManager::Get().IsClient() &&
+            ClientVehicleImpact(object, parms)) return;   // v0.21.257
+        if (fname.Number == 0 && fname.Index == PortHooks::g_activatedName.load(std::memory_order_relaxed) && NetManager::Get().IsClient() &&
+            EngineBridge::Get().IsA(object, "BioSeqAct_EndGame")) { ClientEndGameOpSkipped(object); return; }   // v0.21.260
         // v0.20.57 (ME1 review O1): a client's store buy or sell waits for the host (StoreLE1)
         if (parms && fname.Number == 0 && fname.Index == PortHooks::g_handleEventName.load(std::memory_order_relaxed) &&
             StoreLE1::g_shopClass && Field<const void*>(object, Object_Class) == StoreLE1::g_shopClass &&
@@ -619,6 +794,9 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             CommandMenuLE1::g_hudClass && (Field<const void*>(object, Object_Class) == CommandMenuLE1::g_hudClass ||
                                            Field<const void*>(object, Object_Class) == CommandMenuLE1::g_pcHudClass) &&
             !CommandMenuLE1::AllowHudEvent(object, parms)) return;
+        // v0.21.236 (H1, diagnostic): the galaxy map panel's commands (Land, Zoom Out, Scan...) logged
+        if (parms && fname.Number == 0 && fname.Index == PortHooks::g_handleEventName.load(std::memory_order_relaxed) &&
+            Field<void*>(object, Object_Class) == GalaxyLE1::g_handlerClass.load(std::memory_order_relaxed)) GalaxyLE1::NoteHandleEvent(object, parms);
         if (!PortHooks::Allow(object, fname, parms)) return;   // v0.19.0: a client's own wheel pick (the host picks)
         // v0.20.120 (galaxy-map control R5): the galaxy map's travel/land confirm (logged; later a client's goes to the host)
         if (parms && fname.Number == 0 && fname.Index == GalaxyLE1::g_travelConfirmName.load(std::memory_order_relaxed) &&
@@ -649,6 +827,31 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             Field<uint8_t>(firePc, BioPC_FireCannon) = (bits & kMakoFireCannon) ? 1 : 0;
             if (MakoSplit::g_fireMode == 1 && bits) ++MakoSplit::g_fireTicks;
         }
+        if (parms && track && fname.Number == 0 && fname.Index == s_possessName.load(std::memory_order_relaxed) && object == EngineBridge::Get().PC() &&
+            s_possessLogs < 40) {
+            ++s_possessLogs;
+            EngineBridge& eb = EngineBridge::Get();
+            UObject* to = *static_cast<UObject* const*>(parms);
+            std::string callers;
+            for (int i = std::min(s_peDepth, kPeStack) - 1, k = 0; i >= 0 && k < 6; --i, ++k) {
+                const PeCall& c = s_peStack[i];
+                if (c.fn && c.obj) callers += std::string(k ? " < " : "") + eb.Name(eb.ClassOf(c.obj)) + "." + eb.Name(c.fn) + " on " + eb.NameWithNumber(c.obj);
+            }
+            Log("EngineBridge: our PlayerController.Possess(" + (to && eb.IsLiveObject(to) ? eb.NameWithNumber(to) : std::string("?")) + ") from " +
+                (callers.empty() ? std::string("native code (no script caller)") : callers) + "; we drive " +
+                (eb.PlayerPawn() ? eb.NameWithNumber(eb.PlayerPawn()) : std::string("nobody")) + " now");
+        }
+        // v0.21.233: a pawn that still names our PC sees our fire let go during its own BioPawn.Tick (FireMuteRefresh above)
+        if (!firePc && s_fireMuteCount && track && fname.Number == 0 && fname.Index == s_pawnTickName.load(std::memory_order_relaxed) &&
+            s_fireMutePc && s_fireMutePc == EngineBridge::Get().PC()) {
+            if (const int k = FireMuteIndex(object); k >= 0) {
+                firePc = s_fireMutePc;
+                ownGun = Field<uint8_t>(firePc, Controller_bFire);
+                ownCannon = Field<uint8_t>(firePc, BioPC_FireCannon);
+                if (ownGun) ++s_fireMuteHeld[k];
+                Field<uint8_t>(firePc, Controller_bFire) = 0;
+            }
+        }
         if (track) {
             if (s_peDepth < kPeStack) s_peStack[s_peDepth] = PeCall{ object, function };
             ++s_peDepth;
@@ -658,6 +861,11 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         if (track && s_peDepth > 0) --s_peDepth;
         // v0.21.6 (+0xc856f6, five client crashes 13 Nov): the squad walk after ClearPathHistory casts each member's Controller
         if (track && fname.Number == 0 && fname.Index == s_clearPathName.load(std::memory_order_relaxed)) ConvEndGuardArm(object);
+        // v0.21.244 (15 Dec people session note 1): a streaming trigger's touch that ran may have asked a player's body's room away;
+        // asked back before the engine's streaming update unloads it (PortSquad::KeepBodyLevelsNow)
+        if (track && fname.Number == 0 && (fname.Index == s_touchName.load(std::memory_order_relaxed) || fname.Index == s_untouchName.load(std::memory_order_relaxed)))
+            if (void* sc = s_triggerStreamClass.load(std::memory_order_relaxed); sc && EngineBridge::Get().IsA(object, static_cast<const UClass*>(sc)))
+                PortSquad::Get().KeepBodyLevelsNow("a streaming trigger's touch");
         if (firePc) { Field<uint8_t>(firePc, Controller_bFire) = ownGun; Field<uint8_t>(firePc, BioPC_FireCannon) = ownCannon; }
         if (UObject* vpc = MakoSplit::g_viewPc.load(std::memory_order_relaxed); vpc && object == vpc && parms && fname.Number == 0 &&
             fname.Index == MakoSplit::g_vpName.load(std::memory_order_relaxed) && GetCurrentThreadId() == s_peThread) {
@@ -715,9 +923,10 @@ void EngineBridge::RefreshGameHooks() {
     static double s_nextTryMs = 0;
     if (s_classesDone && PortHooks::g_handleEventName.load() != 0xFFFFFFFFu && PortHooks::g_selectResponseName.load() != 0xFFFFFFFFu &&
         PortHooks::g_activatedName.load() != 0xFFFFFFFFu && PortHooks::g_updateCameraName.load() != 0xFFFFFFFFu &&
-        PortHooks::g_sfUpdateName.load() != 0xFFFFFFFFu && s_fadeHolsterName.load() != 0xFFFFFFFFu && s_showMenuGuiName.load() != 0xFFFFFFFFu && s_showShopGuiName.load() != 0xFFFFFFFFu && s_beginAnimName.load() != 0xFFFFFFFFu && s_sellAllJunkName.load() != 0xFFFFFFFFu &&
+        PortHooks::g_sfUpdateName.load() != 0xFFFFFFFFu && s_fadeHolsterName.load() != 0xFFFFFFFFu && s_showMenuGuiName.load() != 0xFFFFFFFFu && s_showShopGuiName.load() != 0xFFFFFFFFu && s_beginAnimName.load() != 0xFFFFFFFFu && s_sellAllJunkName.load() != 0xFFFFFFFFu && s_pawnTickName.load() != 0xFFFFFFFFu && s_possessName.load() != 0xFFFFFFFFu &&
         GalaxyLE1::g_travelConfirmName.load() != 0xFFFFFFFFu && s_clearPathName.load() != 0xFFFFFFFFu && s_touchName.load() != 0xFFFFFFFFu &&
-        s_triggerStreamClass.load() != nullptr && s_setupMainMenuName.load() != 0xFFFFFFFFu && s_profileLoadedName.load() != 0xFFFFFFFFu) return;
+        s_triggerStreamClass.load() != nullptr && s_setupMainMenuName.load() != 0xFFFFFFFFu && s_profileLoadedName.load() != 0xFFFFFFFFu &&
+        s_spawnGameOverName.load() != 0xFFFFFFFFu) return;
     if (NowMs() < s_nextTryMs) return;   // a name not in the pools yet costs a whole walk: once every 2 s
     s_nextTryMs = NowMs() + 2000.0;
     if (PortHooks::g_selectResponseName.load() == 0xFFFFFFFFu) {
@@ -761,6 +970,10 @@ void EngineBridge::RefreshGameHooks() {
         FNameRaw n{};
         if (FindName("NotifyProfileLoaded", n)) s_profileLoadedName.store(n.Index);
     }
+    if (s_spawnGameOverName.load() == 0xFFFFFFFFu) {   // v0.21.251
+        FNameRaw n{};
+        if (FindName("SpawnGameOverGUI", n)) s_spawnGameOverName.store(n.Index);
+    }
     if (s_fadeHolsterName.load() == 0xFFFFFFFFu) {   // v0.20.87: the +0xbd82a5 guard
         FNameRaw n{};
         if (FindName("FadeOutHolsterAnim", n)) s_fadeHolsterName.store(n.Index);
@@ -772,6 +985,14 @@ void EngineBridge::RefreshGameHooks() {
     if (s_showShopGuiName.load() == 0xFFFFFFFFu) {   // v0.21.60
         FNameRaw n{};
         if (FindName("ShowShopGui", n)) s_showShopGuiName.store(n.Index);
+    }
+    if (s_pawnTickName.load() == 0xFFFFFFFFu) {   // v0.21.233: the fire guard
+        FNameRaw n{};
+        if (FindName("Tick", n)) s_pawnTickName.store(n.Index);
+    }
+    if (s_possessName.load() == 0xFFFFFFFFu) {   // v0.21.240
+        FNameRaw n{};
+        if (FindName("Possess", n)) s_possessName.store(n.Index);
     }
     if (s_beginAnimName.load() == 0xFFFFFFFFu) {   // v0.21.56
         FNameRaw n{};
@@ -1224,6 +1445,7 @@ void LE1BodyPhysicsSweep() {
 // the game made inactive stay so).
 static std::unordered_set<APawn*> s_frozen;
 static uint64_t s_frozenEpoch = 0;
+static bool FrozenByUs(APawn* pawn) { return s_frozenEpoch == EngineBridge::Get().WorldEpoch() && s_frozen.count(pawn) != 0; }
 
 bool EngineBridge::SetAIEnabled(APawn* pawn, bool enabled) {
     if (s_frozenEpoch != m_worldEpoch) { s_frozenEpoch = m_worldEpoch; s_frozen.clear(); }
@@ -1482,10 +1704,13 @@ bool EngineBridge::LoadSaveFile(const std::string& career, const std::string& fi
         s_tries = (key == s_lastKey && nowMs - s_lastMs < 180000.0) ? s_tries + 1 : 1;
         s_lastKey = key;
         s_lastMs = nowMs;
+        // v0.21.307 (me1-qa 003646: a new career's first join waited out PortSave's 30 s check: LoadMostRecentSaveRecord said success and
+        // the game dropped it; CoopTest17/18, where it said fail, went to loadgame after ScanSaveData below and loaded at once): loadgame
+        // with the rescan goes first now, LoadMostRecentSaveRecord on the 2nd try
         const bool alone = n >= 0 && !found && !career.empty() && others == 0;
-        if (alone && s_tries % 2 == 0)
-            Log("EngineBridge: (ME1) try " + std::to_string(s_tries) + " of " + key + ": the last try by LoadMostRecentSaveRecord was dropped, so this one by loadgame");
-        if (alone && s_tries % 2 == 1) {
+        if (alone && s_tries % 2 == 1)
+            Log("EngineBridge: (ME1) try " + std::to_string(s_tries) + " of " + key + ", its career's only save: by loadgame, after a rescan of the saves");
+        if (alone && s_tries % 2 == 0) {
             UObject* save = BioSaveGameObject(*this);
             std::vector<wchar_t> buf(career.begin(), career.end());
             buf.push_back(L'\0');
@@ -1513,7 +1738,14 @@ bool EngineBridge::LoadSaveFile(const std::string& career, const std::string& fi
             const bool asked = Call(engine, "GetSaveRecordByFilename", "SFXEngine", &q);
             const bool listed = asked && q.ReturnValue != 0;
             if (!listed) {
+                // v0.21.297 (me1-qa 003599: a client crashed in IsLiveObject reading GObjects' slot, Data unmapped, from the convwatch
+                // probe's OnPeWatch on an event inside this native; 002710 crashed inside it on a thread of the game's): most likely a
+                // worker of the scan grows GObjects meanwhile (the slot read hit a freed array), so the probes that read every call (convwatch, functrace) are off during it
+                const bool peWatch = EngineHook::g_peWatch.exchange(false), funcTrace = EngineHook::g_funcTrace.exchange(false);
                 const bool scanned = Call(engine, "ScanSaveData", "SFXEngine", nullptr);
+                EngineHook::g_peWatch.store(peWatch);
+                EngineHook::g_funcTrace.store(funcTrace);
+                if (peWatch || funcTrace) Log("EngineBridge: (ME1) the probes' every-call watch (convwatch/functrace) was off during ScanSaveData");
                 Log("EngineBridge: (ME1) " + fileName + " isn't in the engine's save list (GetSaveRecordByFilename " +
                     (asked ? std::string("no") : std::string("not called")) + "): asked the engine to scan its saves again (ScanSaveData " +
                     (scanned ? "called" : "NOT called") + ")");

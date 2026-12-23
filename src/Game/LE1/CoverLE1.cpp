@@ -28,6 +28,8 @@
 #include "Stage1Probe.hpp"
 
 #include <unordered_map>
+#include <atomic>
+#include <MinHook.h>
 
 namespace ME3Coop {
 extern int g_le1BodyMoveBits;   // EngineBridgeGame.cpp (probe bodymove)
@@ -95,6 +97,7 @@ void FollowBlends(APawn* copy);                // v0.21.108, below
 bool TreePosesCover(APawn* copy);              // below: v0.21.14, its tree has Shepard's BioAnimNodeCover2Type
 bool CopyPoseIn(APawn* copy);                  // below: v0.21.21, SyncPose has the copy in cover now
 bool s_poseSync = true;
+double s_aimLogAtMs = 0;                      // v0.21.287: when the probe aim logs the zoom state
 double s_aimUntilMs = 0;                      // v0.21.15: probe `cover aim <s>`                       // probe `cover sync on|off`
 struct CopyCrouch { bool want = false; double askedMs = 0; bool treePosed = false; double coverSeenMs = 0; double lastInCoverMs = 0;
                     double changedMs = 0; };   // v0.21.166: the last crouch/stand change (F5's check)
@@ -531,6 +534,76 @@ void HoldTwitch(APawn* copy) {
 // tick (probe `bodymove` bit 32768, on by default). Logged every 2 s per copy for the first 40 lines: what the node had at our write.
 struct CopyAim { uint64_t epoch = 0; UObject* mesh = nullptr; std::vector<UObject*> nodes; double findMs = 0, logMs = 0; };
 std::unordered_map<APawn*, CopyAim> s_aims;
+// v0.21.232 (K2, me1-qa 002795 + the image: SdkLayout RVA_BlendByAim*): a henchman tree's gun-aim node takes its pitch from the AI's
+// target or the pawn's own Rotation (always 0 on a copy), and its TickAnim weighs the Up/Down rows from m_fPitch right after that
+// update. The update is hooked (MinHook, once a live node's vtable[99] and the call in it are seen to match the image): right after the
+// game's own update, a node HoldAim marked this tick gets the sender's pitch back, so the game's own weights tilt the gun. Enabled
+// only while HoldAim marks nodes (2 s), disabled again otherwise; DllMain's MH_DisableHook(MH_ALL_HOOKS) takes it out on an unload.
+// The detour makes no engine call: it reads our marks and writes one float of the node it was called for.
+struct AimMark { std::atomic<UObject*> node{ nullptr }; std::atomic<float> pitch{ 0.0f }; std::atomic<uint64_t> at{ 0 }; };
+constexpr int kAimMarks = 16;
+constexpr uint64_t kAimMarkFreshMs = 250;
+AimMark s_aimMarks[kAimMarks];
+using AimUpdateFn = void (*)(UObject*, float);
+AimUpdateFn s_aimOrig = nullptr;
+void* s_aimTarget = nullptr;
+bool s_aimHookTried = false, s_aimHookOn = false;
+double s_aimMarkedMs = 0;
+std::atomic<int> s_aimCalls{ 0 }, s_aimSet{ 0 };
+void AimUpdateDetour(UObject* node, float dt) {
+    s_aimOrig(node, dt);
+    s_aimCalls.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t t = GetTickCount64();
+    for (AimMark& m : s_aimMarks) {
+        if (m.node.load(std::memory_order_relaxed) != node || t - m.at.load(std::memory_order_relaxed) > kAimMarkFreshMs) continue;
+        const float lim = Field<float>(node, BlendByAim_PitchLimitDegrees) * 0.0174532925f;
+        Field<float>(node, BlendByAim_Pitch) = std::clamp(m.pitch.load(std::memory_order_relaxed), -lim, lim);
+        s_aimSet.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+void SetAimHookOn(bool on) {
+    if (!s_aimTarget || on == s_aimHookOn) return;
+    const MH_STATUS st = on ? MH_EnableHook(s_aimTarget) : MH_DisableHook(s_aimTarget);
+    if (st == MH_OK) s_aimHookOn = on;
+    Log(std::string("CoverLE1: aim pitch hook ") + (on ? "enabled" : "disabled") + (st == MH_OK ? "" : " FAILED " + std::to_string(st)) +
+        " (" + std::to_string(s_aimCalls.load()) + " updates, " + std::to_string(s_aimSet.load()) + " with our pitch so far)");
+}
+void TryAimHook(UObject* node) {
+    s_aimHookTried = true;   // one try per game run
+    const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    void* const* vt = *reinterpret_cast<void* const* const*>(node);
+    const uint8_t* call = reinterpret_cast<const uint8_t*>(exe + RVA_BlendByAimUpdateCall);
+    const uint8_t* fn = reinterpret_cast<const uint8_t*>(exe + RVA_BlendByAimUpdateAim);
+    static const uint8_t kPrologue[] = { 0x48, 0x8B, 0xC4, 0x55, 0x56, 0x48, 0x8D, 0x68, 0xA1 };   // mov rax,rsp; push rbp; push rsi; lea rbp,[rax-0x5f]
+    std::string why;
+    if (IsBadReadPtr(vt + VTable_BlendByAimTickAnim, sizeof(void*)) || vt[VTable_BlendByAimTickAnim] != reinterpret_cast<void*>(exe + RVA_BlendByAimTickAnim)) why = "vtable[99] isn't the image's TickAnim";
+    else if (IsBadReadPtr(call, 5) || call[0] != 0xE8 || reinterpret_cast<uintptr_t>(call + 5) + static_cast<intptr_t>(*reinterpret_cast<const int32_t*>(call + 1)) != exe + RVA_BlendByAimUpdateAim) why = "TickAnim doesn't call the aim update there";
+    else if (IsBadReadPtr(fn, sizeof kPrologue) || memcmp(fn, kPrologue, sizeof kPrologue) != 0) why = "the aim update's first bytes differ";
+    if (!why.empty()) { Log("CoverLE1: aim pitch hook not placed: " + why + "; squadmate copies aim level as before"); return; }
+    const MH_STATUS st = MH_CreateHook(const_cast<uint8_t*>(fn), reinterpret_cast<void*>(&AimUpdateDetour), reinterpret_cast<void**>(&s_aimOrig));
+    if (st == MH_OK) s_aimTarget = const_cast<uint8_t*>(fn); else s_aimOrig = nullptr;
+    char line[160];
+    snprintf(line, sizeof line, "CoverLE1: aim pitch hook of BioAnimNodeBlendByAim's aim update (image +0x%llx): %s",
+             static_cast<unsigned long long>(RVA_BlendByAimUpdateAim), st == MH_OK ? "created" : ("FAILED " + std::to_string(st)).c_str());
+    Log(line);
+}
+void MarkAimPitch(UObject* node, float pitch) {
+    if (!s_aimHookTried) TryAimHook(node);
+    if (!s_aimTarget) return;
+    const uint64_t t = GetTickCount64();
+    AimMark* slot = nullptr;
+    for (AimMark& m : s_aimMarks) if (m.node.load(std::memory_order_relaxed) == node) { slot = &m; break; }
+    if (!slot) for (AimMark& m : s_aimMarks) if (t - m.at.load(std::memory_order_relaxed) > kAimMarkFreshMs) { slot = &m; break; }
+    if (!slot) return;
+    slot->node.store(node, std::memory_order_relaxed); slot->pitch.store(pitch, std::memory_order_relaxed); slot->at.store(t, std::memory_order_relaxed);
+    s_aimMarkedMs = EngineBridge::NowMs();
+    SetAimHookOn(true);
+}
+void AimHookTick(double now) {   // from Tick: off again 2 s after the last mark
+    if (s_aimHookOn && now - s_aimMarkedMs > 2000.0) SetAimHookOn(false);
+}
+
 void HoldAim(APawn* copy) {
     if (!(g_le1BodyMoveBits & 32768)) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -578,7 +651,7 @@ void HoldAim(APawn* copy) {
         // v0.21.137 (me1-qa 001814/001816/001820: the written pitch read 0 again by the next tick; the node's own update recomputes it
         // from an AI source a copy doesn't have): m_fTimeToUpdate, the node's update throttle, is pushed out each tick so our pitch
         // stays for the blend
-        if (henchTree) { Field<float>(n, BlendByAim_Pitch) = pitch; Field<float>(n, BlendByAim_TimeToUpdate) = 0.5f; }
+        if (henchTree) { Field<float>(n, BlendByAim_Pitch) = pitch; Field<float>(n, BlendByAim_TimeToUpdate) = 0.5f; MarkAimPitch(n, pitch); }
     }
 }
 
@@ -1347,6 +1420,7 @@ void Probe(const std::string& arg) {
         // BioPlayerInput.bWantsToZoom on our PlayerInput for <s> seconds (default 2), written every tick before the lean check reads it
         const float secs = who[0] ? static_cast<float>(std::atof(who)) : 2.0f;
         s_aimUntilMs = EngineBridge::NowMs() + 1000.0 * std::max(0.1f, std::min(secs, 30.0f));
+        s_aimLogAtMs = EngineBridge::NowMs() + 800.0;   // v0.21.287
         Log("CoverLE1: probe aim: bWantsToZoom held for " + std::to_string(secs) + " s");
         return;
     }
@@ -1672,12 +1746,40 @@ void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
     PoseTick(now);
+    AimHookTick(now);    // v0.21.232 (K2)
     if (s_aimUntilMs > 0) {   // v0.21.15: probe cover aim
         UObject* pc = eb.PC();
         UObject* input = pc ? Field<UObject*>(pc, PlayerController_PlayerInput) : nullptr;
         const bool on = now < s_aimUntilMs;
         if (input && eb.IsA(input, "BioPlayerInput")) Field<uint8_t>(input, BioPlayerInput_bWantsToZoom) = on ? 1 : 0;
         if (!on) { s_aimUntilMs = 0; Log("CoverLE1: probe aim done (bWantsToZoom 0)"); }
+        // v0.21.287 (ME1 people session 19 Dec, #4: no sniper scope on a right-click hold): 0.8 s in, what the game made of the hold.
+        // BioPlayerInput.PostProcessInput (SFXGame.txt #16482) calls PC.SetZoomed from bWantsToZoom unless bForceNoZoom (port arms,
+        // a weapon switch, a grenade, a power, cover CA_Default); BioWeaponRanged.SetZoomed hides the gun when the aim mode is scoped
+        // (#10686); SFXCameraMode_TightAim takes the weapon's GetZoomFOV (#25973)
+        if (on && s_aimLogAtMs > 0 && now >= s_aimLogAtMs && pc) {
+            s_aimLogAtMs = 0;
+            APawn* p = eb.PlayerPawn();
+            Parms::BoolReturn z{};
+            eb.Call(pc, "IsZoomed", "BioPlayerController", &z);
+            UObject* w = p && eb.IsLiveObject(p) ? Field<UObject*>(p, Pawn_Weapon) : nullptr;
+            std::string ws = "no weapon";
+            if (w && eb.IsLiveObject(w)) {
+                ws = eb.NameWithNumber(w) + " (" + eb.Name(eb.ClassOf(w)) + ")";
+                if (eb.IsA(w, "BioWeaponRanged")) {
+                    Parms::BoolReturn sc{};
+                    Parms::FloatReturn fov{};
+                    eb.Call(w, "IsScoped", "BioWeaponRanged", &sc);
+                    eb.Call(w, "GetZoomFOV", "BioWeaponRanged", &fov);
+                    char b[96];
+                    snprintf(b, sizeof(b), ", scoped %s, zoom FOV %.1f", sc.ReturnValue ? "yes" : "no", fov.ReturnValue);
+                    ws += b;
+                }
+            }
+            const bool portArms = p && eb.IsA(p, "BioPawn") && (Field<uint32_t>(p, BioPawn_CoverFlags) & BioPawn_bInPortArms);
+            Log("CoverLE1: probe aim 0.8 s in: " + (p ? eb.NameWithNumber(p) + " (" + eb.Name(eb.ClassOf(p)) + ")" : std::string("no pawn")) +
+                ", PC.IsZoomed " + (z.ReturnValue ? "yes" : "no") + ", weapon " + ws + ", port arms " + (portArms ? "yes" : "no"));
+        }
     }
     OwnerTick(now);      // v0.21.104 (D6/D7)
     PcCoverTick(now);    // v0.21.115 (D5)

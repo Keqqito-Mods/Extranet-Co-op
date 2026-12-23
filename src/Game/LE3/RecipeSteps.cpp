@@ -60,6 +60,50 @@ UObject* RecipeSteps::NearestHostEnemy() {   // as `face nearest` picks it (v0.1
     return target;
 }
 
+int RecipeSteps::SightHeight(const FVector& from, UObject* target, bool actors, std::string* blockedBy) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || !target) return -1;
+    static const float ups[] = { 0.0f, 40.0f, 70.0f };
+    for (int i = 0; i < 3; ++i) {
+        const FVector to = eb.Location(static_cast<AActor*>(target)) + FVector(0.0f, 0.0f, ups[i]);
+        Parms::ActorTrace tr{};
+        tr.TraceStart = { from.X, from.Y, from.Z };
+        tr.TraceEnd = { to.X, to.Y, to.Z };
+        tr.bTraceActors = actors ? 1u : 0u;
+        if (!eb.Call(pc, "Trace", "Actor", &tr)) return -1;
+        UObject* hit = static_cast<UObject*>(tr.ReturnValue);
+        if (!hit || hit == target || (FVector(tr.HitLocation.X, tr.HitLocation.Y, tr.HitLocation.Z) - to).Size() < 80.0f) return i;
+        if (blockedBy && i == 0) *blockedBy = eb.NameWithNumber(hit);
+    }
+    return -1;
+}
+
+UObject* RecipeSteps::ClearHostEnemy(int* tried) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = SquadManager::Get().PossessedPawn() ? SquadManager::Get().PossessedPawn() : eb.PlayerPawn();
+    FVector camLoc; FRotator camRot; float fov = 70.0f;
+    if (tried) *tried = 0;
+    if (!me || !eb.GetCameraPOV(camLoc, camRot, fov)) return nullptr;
+    std::vector<std::pair<float, APawn*>> list;
+    for (auto& [id, pawn] : CombatSync::Get().BuildLocalIndex()) {
+        if (!pawn || !eb.IsLiveObject(pawn) || eb.IsDownOrDead(pawn) || eb.IsA(pawn, "SFXPawn_PlayerParty")) continue;
+        list.push_back({ (eb.Location(pawn) - eb.Location(me)).Size(), pawn });
+    }
+    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    int n = 0;
+    for (auto& [d, pawn] : list) {
+        if (++n > 16) break;
+        const FVector to = eb.Location(pawn) - camLoc;
+        const float dist = to.Size();
+        if (dist < 1.0f) continue;
+        const float skip = std::min((eb.Location(me) - camLoc).Size() + 60.0f, dist * 0.5f);
+        if (SightHeight(camLoc + to * (skip / dist), pawn, true) >= 0) { if (tried) *tried = n; return pawn; }
+    }
+    if (tried) *tried = n > 16 ? 16 : n;
+    return nullptr;
+}
+
 // ---- waitstate ---------------------------------------------------------------------------------------------------------
 bool RecipeSteps::CheckConds(const std::string& conds, std::string& failed) {
     EngineBridge& eb = EngineBridge::Get();
@@ -391,6 +435,67 @@ void RecipeSteps::Shoot(UObject* target, const std::string& label, double ms) {
     m_shootLabel = label;
     m_shootStartMs = EngineBridge::NowMs();
     m_shootUntilMs = m_shootStartMs + (ms >= 100 && ms <= 30000 ? ms : 1500.0);
+    const bool pawnTarget = eb.IsA(target, "Pawn");
+    m_shootHealth0 = pawnTarget ? eb.GetHealth(static_cast<APawn*>(target)) : -1.0f;
+    m_shootShields0 = pawnTarget ? eb.GetShields(static_cast<APawn*>(target)) : -1.0f;
+    m_shootPresses = 1;
+    m_shootPressMs = m_shootStartMs;
+    m_shootHitLogged = false;
+    m_shootRayLogs = 0;
+    // v0.21.123 (003496: 7 rounds at a host enemy's copy, its health 646 -> 646, no damage report): the target's damage gate,
+    // and its LastHitBy cleared so SHOOT DONE can tell "no round reached it" from "hit, no damage"
+    if (pawnTarget && eb.IsA(target, "BioPawn")) {
+        APawn* t = static_cast<APawn*>(target);
+        UObject* ctrl = Field<UObject*>(t, Pawn_Controller);
+        if (ctrl && !(eb.IsLiveObject(ctrl) && eb.IsA(ctrl, "Controller"))) ctrl = nullptr;
+        UObject* vol = Field<UObject*>(t, Actor_PhysicsVolume);
+        if (vol && !(eb.IsLiveObject(vol) && eb.IsA(vol, "PhysicsVolume"))) vol = nullptr;
+        const uint32_t af = Field<uint32_t>(t, Actor_Flags260);
+        Log(std::string("RecipeSteps: shoot ") + label + ": target " + eb.NameWithNumber(t) + " " +
+            std::to_string(static_cast<int>((eb.Location(t) - eb.Location(eb.PlayerPawn())).Size())) + " units away; can be damaged " +
+            ((af & Actor_bCanBeDamaged) ? "yes" : "NO") + ", collide actors " + ((af & Actor_bCollideActors) ? "yes" : "NO") +
+            ", plot protected " + ((Field<uint32_t>(t, BioPawn_FlagsE1C) & BioPawn_bPlotProtected) ? "YES" : "no") +
+            ", god mode " + (ctrl && (Field<uint32_t>(ctrl, Controller_Flags47C) & Controller_bGodMode) ? "ON" : "off") +
+            ", neutral zone " + (vol && (Field<uint32_t>(vol, PhysicsVolume_Flags300) & PhysicsVolume_bNeutralZone) ? "YES" : "no"));
+        Field<UObject*>(t, Pawn_LastHitBy) = nullptr;
+    }
+    // v0.21.124 (003501: the host's own shoot put a bullet hole in the wall in front of it): what lies between the camera and
+    // the target's middle, from just past our own body (Actor.Trace on the PC, actors too)
+    // v0.21.125 (003503: a crate hid all but the trooper's head): the middle, then 40 and 70 units up (chest, head); the first
+    // height in sight is where we aim; none in sight: the middle, logged as blocked
+    m_shootAimZ = 0.0f;
+    for (float up : { 0.0f, 40.0f, 70.0f }) {
+        FVector camLoc; FRotator camRot; float fov = 70.0f;
+        APawn* self = eb.PlayerPawn();
+        if (eb.GetCameraPOV(camLoc, camRot, fov) && self) {
+            const FVector mid = eb.Location(static_cast<AActor*>(target)) + FVector(0.0f, 0.0f, up);
+            const FVector to = mid - camLoc;
+            const float dist = to.Size();
+            if (dist > 1.0f) {
+                const float skip = std::min((eb.Location(self) - camLoc).Size() + 60.0f, dist * 0.5f);
+                const FVector from = camLoc + to * (skip / dist);
+                Parms::ActorTrace tr{};
+                tr.TraceStart = { from.X, from.Y, from.Z };
+                tr.TraceEnd = { mid.X, mid.Y, mid.Z };
+                tr.bTraceActors = 1;
+                std::string what;
+                bool clear = false;
+                if (!eb.Call(pc, "Trace", "Actor", &tr)) what = "trace failed";
+                else if (!tr.ReturnValue) { what = "clear (nothing hit)"; clear = true; }
+                else {
+                    UObject* hit = static_cast<UObject*>(tr.ReturnValue);
+                    const float at = (FVector(tr.HitLocation.X, tr.HitLocation.Y, tr.HitLocation.Z) - camLoc).Size();
+                    clear = hit == target;
+                    what = clear ? "clear (the trace hits the target)"
+                                 : "BLOCKED by " + eb.NameWithNumber(hit) + " at " + std::to_string(static_cast<int>(at)) + " units";
+                }
+                Log("RecipeSteps: shoot " + label + ": line of sight from the camera to the target" +
+                    (up > 0.0f ? " +" + std::to_string(static_cast<int>(up)) : std::string()) + " (" + std::to_string(static_cast<int>(dist)) +
+                    " units): " + what);
+                if (clear) { m_shootAimZ = up; break; }
+            }
+        }
+    }
     TickShoot(m_shootStartMs);   // aim first
     Parms::PCFire f{0};
     const bool ok = eb.Call(pc, "StartFire", "PlayerController", &f);
@@ -408,17 +513,81 @@ void RecipeSteps::TickShoot(double now) {
     if (dead || now >= m_shootUntilMs || !me || !pc) {
         m_shooting = false;
         if (pc) { Parms::PCFire f{0}; eb.Call(pc, "StopFire", "PlayerController", &f); }
-        Log("SHOOT DONE " + m_shootLabel + " after " + Secs(now - m_shootStartMs) + " s (" + (dead ? (live ? "dead" : "gone") : "time") + ")");
+        // v0.21.122 (003490): how many presses, and the target's health and shields here before and after (a client's copy is
+        // snapped to the host's numbers each snapshot, so "after" may already be the host's)
+        std::string hp;
+        if (live && m_shootHealth0 >= 0 && eb.IsA(m_shootTarget, "Pawn")) {
+            APawn* t = static_cast<APawn*>(m_shootTarget);
+            char buf[120];
+            snprintf(buf, sizeof(buf), "; target here %.0f/%.0f -> %.0f/%.0f", m_shootHealth0, m_shootShields0, eb.GetHealth(t), eb.GetShields(t));
+            hp = buf;
+            UObject* by = Field<UObject*>(t, Pawn_LastHitBy);
+            hp += std::string("; hit by us: ") + (m_shootHitLogged ? "yes" : (by ? "no (by " + eb.NameWithNumber(by) + ")" : "no"));
+        }
+        Log("SHOOT DONE " + m_shootLabel + " after " + Secs(now - m_shootStartMs) + " s (" + (dead ? (live ? "dead" : "gone") : "time") + "; " +
+            std::to_string(m_shootPresses) + " fire presses" + hp + ")");
         return;
     }
+    if (!m_shootHitLogged && live && eb.IsA(m_shootTarget, "Pawn") && Field<UObject*>(m_shootTarget, Pawn_LastHitBy) == pc) {
+        m_shootHitLogged = true;
+        char buf[160];
+        snprintf(buf, sizeof(buf), "RecipeSteps: shoot %s: a round hit %s after %.2f s (health/shields here %.0f/%.0f)", m_shootLabel.c_str(),
+                 eb.NameWithNumber(m_shootTarget).c_str(), (now - m_shootStartMs) / 1000.0, eb.GetHealth(static_cast<APawn*>(m_shootTarget)),
+                 eb.GetShields(static_cast<APawn*>(m_shootTarget)));
+        Log(buf);
+    }
+    // v0.21.122 (003490: Garrus's rifle fired 1 round in 2.5 s): press again every 0.35 s, as a player taps a semi-automatic gun
+    if (now - m_shootPressMs >= 350.0) {
+        Parms::PCFire f{0};
+        eb.Call(pc, "StopFire", "PlayerController", &f);
+        Parms::PCFire g{0};
+        eb.Call(pc, "StartFire", "PlayerController", &g);
+        m_shootPressMs = now;
+        ++m_shootPresses;
+    }
     // aim: the view at the target's middle (a pawn) or its origin
-    const FVector at = eb.Location(me), to = eb.Location(static_cast<AActor*>(m_shootTarget));
+    // v0.21.126 (003507: the crosshair sat beside a Centurion 278 units away): rounds leave along the camera's ray, and the
+    // over-the-shoulder camera sits off to the side of the body, so the view now points from the camera's own location (last
+    // frame's; it converges within a few ticks); no camera: from the body as before
+    const FVector to = eb.Location(static_cast<AActor*>(m_shootTarget)) + FVector(0.0f, 0.0f, m_shootAimZ);
+    FVector camLoc; FRotator camRot; float fov = 70.0f;
+    const bool cam = eb.GetCameraPOV(camLoc, camRot, fov);
+    const FVector at = cam ? camLoc : eb.Location(me);
     const FVector d = to - at;
     const int32_t yaw = YawTo(at, to);
-    const float up = d.Z - 60.0f + (eb.IsA(m_shootTarget, "Pawn") ? 0.0f : 30.0f);
+    const float up = cam ? d.Z : d.Z - 60.0f + (eb.IsA(m_shootTarget, "Pawn") ? 0.0f : 30.0f);
     const int32_t pitch = static_cast<int32_t>(std::atan2(up, d.Size2D()) * (32768.0 / 3.141592653589793)) & 0xFFFF;
-    Field<FRotator>(me, Actor_Rotation) = FRotator(0, yaw, 0);
+    Field<FRotator>(me, Actor_Rotation) = FRotator(0, YawTo(eb.Location(me), to), 0);
     Field<FRotator>(pc, Actor_Rotation) = FRotator(pitch, yaw, 0);
+    // the camera's actual view ray at the 2nd and 5th press: what it hits first, and how far the target point is off it
+    if (cam && m_shootRayLogs < 2 && m_shootPresses == (m_shootRayLogs == 0 ? 2 : 5)) {
+        ++m_shootRayLogs;
+        const double k = 6.283185307179586 / 65536.0;
+        const double P = camRot.Pitch * k, Y = camRot.Yaw * k;
+        const FVector dir(static_cast<float>(std::cos(P) * std::cos(Y)), static_cast<float>(std::cos(P) * std::sin(Y)), static_cast<float>(std::sin(P)));
+        const float dist = d.Size();
+        const float along = d.X * dir.X + d.Y * dir.Y + d.Z * dir.Z;
+        const FVector closest = camLoc + dir * along;
+        const float miss = (to - closest).Size();
+        const float skip = std::min((eb.Location(me) - camLoc).Size() + 60.0f, dist * 0.5f);
+        const FVector from = camLoc + dir * skip, end = camLoc + dir * (dist + 300.0f);
+        Parms::ActorTrace tr{};
+        tr.TraceStart = { from.X, from.Y, from.Z };
+        tr.TraceEnd = { end.X, end.Y, end.Z };
+        tr.bTraceActors = 1;
+        std::string what;
+        if (!eb.Call(pc, "Trace", "Actor", &tr)) what = "trace failed";
+        else if (!tr.ReturnValue) what = "nothing";
+        else {
+            UObject* hit = static_cast<UObject*>(tr.ReturnValue);
+            what = (hit == m_shootTarget ? std::string("THE TARGET") : eb.NameWithNumber(hit)) + " at " +
+                   std::to_string(static_cast<int>((FVector(tr.HitLocation.X, tr.HitLocation.Y, tr.HitLocation.Z) - camLoc).Size())) + " units";
+        }
+        char buf[200];
+        snprintf(buf, sizeof(buf), "RecipeSteps: shoot %s: press %d: the view ray hits %s; the aim point is %.0f units off the ray (%.0f away)",
+                 m_shootLabel.c_str(), m_shootPresses, what.c_str(), miss, dist);
+        Log(buf);
+    }
 }
 
 // ---- expect ------------------------------------------------------------------------------------------------------------

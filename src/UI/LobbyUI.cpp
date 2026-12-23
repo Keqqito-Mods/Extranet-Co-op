@@ -368,7 +368,7 @@ void LobbyUI::RenderKeys() {
     if (ImGui::Checkbox("Use a controller (XInput)", &padOn)) { c.padEnabled.store(padOn); Config::Save(); }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Defaults: A revives Shepard when you are in reach (the game's action button), D-pad up pings.");
     if (ImGui::SmallButton("Reset all to defaults")) {
-        c.keyOverlay.store(0x7A); c.keyOverlay2.store(0x2D); c.keyUse.store(kKeyFollowGame); c.keyPing.store('G'); c.keyChat.store(0x0D);
+        c.keyOverlay.store(0x7A); c.keyOverlay2.store(0x2D); c.keyUse.store(kKeyFollowGame); c.keyPing.store(kDefaultPingKey); c.keyChat.store(0x0D);
         for (int i = 0; i < 4; ++i) c.keyPower[i].store(static_cast<uint32_t>('1' + i) | kKeyAlt);
         c.keyHubAccept.store(0x76); c.keyHubDecline.store(0x77);   // v0.18.2: F7 / F8
 #if ME_GAME == 3
@@ -1048,7 +1048,7 @@ void LobbyUI::RenderSettings(const GameSnapshot& s, bool diagnostics) {
         box("Player names over characters", &CoopSettings::showNameTags, "\"Name \xC2\xB7 Squadmate\" above each other player's character.");
         box("Player health rows (top right)", &CoopSettings::showHealthRows, "Shields and health of every player in the session.");
         box("Connection line (bottom right)", &CoopSettings::showNetStatsHud, "Each player's ping and packet loss while connected. The full table is under Connection.");
-        box("Text chat (Enter)", &CoopSettings::chatEnabled, "Enter opens a chat line during a session; Enter sends, Esc cancels. Ping: G marks what you aim at.");
+        box("Text chat (Enter)", &CoopSettings::chatEnabled, "Enter opens a chat line during a session; Enter sends, Esc cancels. The Ping key (see the key list) marks what you aim at.");
         box("Co-op hint on the main menu", &CoopSettings::menuHint, "A small \"Extranet Co-op\" box with the overlay key on the main menu while this window is hidden.");
 // v0.19.117: ME2 too (its power pictures; the user's decision 7 Nov); v0.21.139: ME1 too (its item icons, J5)
 #if 1

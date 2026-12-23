@@ -140,11 +140,13 @@ void PortTalk::Initialize() {
         memcpy(&m_state, d, sizeof(m_state));
         m_stateMs = EngineBridge::NowMs();   // the countdown runs on from here between resends (ME3 v0.15.1)
         // v0.19.68b (ME2; ME3 v0.18.8 R2): the host's path through its conversation (its state is sent on every change)
-        if (!m_state.active) { m_trailResRef = 0; m_hostTrail.clear(); }
+        if (!m_state.active) { m_trailResRef = 0; m_hostTrail.clear(); m_hostTalkSinceRes = 0; m_hostTalkSinceMs = 0; }
         else {
+            if (m_state.conversationResRef != m_hostTalkSinceRes) { m_hostTalkSinceRes = m_state.conversationResRef; m_hostTalkSinceMs = m_stateMs; }   // v0.21.289
             if (m_state.conversationResRef != m_trailResRef) { m_trailResRef = m_state.conversationResRef; m_hostTrail.clear(); }
             const int32_t e = m_state.currentEntry;
             if (e >= 0 && (m_hostTrail.empty() || m_hostTrail.back() != e)) {
+                m_seqAtHostEntry = m_seqSeen;   // v0.21.300
                 m_hostTrail.push_back(e);
                 if (m_hostTrail.size() > 128) m_hostTrail.erase(m_hostTrail.begin());
             }
@@ -159,8 +161,16 @@ void PortTalk::Initialize() {
         DialogueChoicePacket p; memcpy(&p, d, sizeof(p));
         // kind 0: the reply list position; 1: (ME2) a paragon/renegade interrupt; 2 (v0.19.10): position << 16 | reply node
         if (p.kind > 2) return;
+        if (p.kind != 1) m_seqSeen = p.seq;   // v0.21.300: picks and states come in order on one channel
         m_pending.push_back({ p, EngineBridge::NowMs(), false });
         while (m_pending.size() > 16) m_pending.pop_front();
+        // v0.21.287 (people session 19 Dec, #8): every host pick of the host's current talk is kept, so a copy of ours that waits at a
+        // wheel whose pick went by (dropped, or come before our wheel) can still be answered and catch up
+        if (p.kind != 1) {
+            if (m_historyResRef != p.conversationResRef) { m_history.clear(); m_historyResRef = p.conversationResRef; }
+            m_history.push_back(p);
+            if (m_history.size() > 96) m_history.erase(m_history.begin());
+        }
         const std::string what = p.kind == 1 ? "took the interrupt (type " + std::to_string(p.reply) + ")"
                                : p.kind == 2 ? "picked reply " + std::to_string(p.reply >> 16) + " (node " + std::to_string(p.reply & 0xFFFF) + ")"
                                              : "picked reply " + std::to_string(p.reply);
@@ -172,8 +182,15 @@ void PortTalk::Initialize() {
 void PortTalk::OnSessionEnded() {
     PortHooks::g_blockWheel.store(false);
     m_pending.clear();
+    m_history.clear(); m_historyResRef = 0; m_wheelWaitResRef = 0; m_wheelWaitEntry = -1; m_wheelWaitMs = 0;   // v0.21.287
+    m_seqSeen = m_seqAtHostEntry = -1;   // v0.21.300
+#if ME_GAME == 1
+    PrimeRestore("the session ended");   // v0.21.301
+#endif
+    m_hostPicks.clear(); m_hostPicksResRef = 0; m_lateConv = m_lateSeenConv = nullptr; m_lateSeenRes = 0; m_hostTalkSinceRes = 0; m_hostTalkSinceMs = 0;   // v0.21.289
     m_notHereResRef = 0;
     m_wheelDecidedOn = nullptr;
+    m_wheelHiddenOn = nullptr;   // v0.21.287
     m_wheelLoggedResRef = 0;
     m_lastConv = nullptr;
     m_lastEntry = m_lastSelected = -1;
@@ -208,6 +225,23 @@ void PortTalk::Tick() {
         Log(std::string("PortTalk: our own reply wheel is ") + (block ? "off (the host picks; SelectResponse " +
             std::string(PortHooks::g_selectResponseName.load() != 0xFFFFFFFFu ? "resolved)" : "NOT resolved yet)") :
             own ? "ours in conversation " + std::to_string(m_ownTalkResRef) + " (the host isn't in it)" : std::string("ours again")));
+#if ME_GAME == 1
+        // v0.21.287 (people session 19 Dec, #8: Alex's talk 303 became ours at 21:41:06 with the wheel we had hidden at 21:39:10
+        // still filled, so the game never drew it again: STUCK for 94 s): the handler redraws a wheel only when
+        // m_bDisplayingWheel is down (BioSFHandler_Conversation.Update, SFXGame.txt #20475), so the one we hid is lowered here
+        // and the game's next Update fills and shows it
+        if (!block && m_wheelHiddenOn) {
+            UObject* h = m_wheelHiddenOn;
+            m_wheelHiddenOn = nullptr;
+            EngineBridge& eb = EngineBridge::Get();
+            if (eb.IsLiveObject(h) && eb.IsA(h, "BioSFHandler_Conversation") &&
+                (Field<uint32_t>(h, Sdk::ConvHandler_Flags) & Sdk::ConvHandler_bDisplayingWheel)) {
+                Field<uint32_t>(h, Sdk::ConvHandler_Flags) &= ~Sdk::ConvHandler_bDisplayingWheel;
+                if (m_wheelDecidedOn == h) m_wheelDecidedOn = nullptr;
+                Log("PortTalk: the wheel we hid is ours now: the game draws it again");
+            }
+        }
+#endif
     }
     if (!net.IsActive() || !mirror) return;
     if (net.IsHost()) HostTick(); else ClientTick(EngineBridge::NowMs());
@@ -240,6 +274,7 @@ void PortTalk::OnConvHandlerUpdated(UObject* handler) {
         p.sMethodName = { s_name, 10, 10 };   // with the terminating zero, as FStrings count
         ok = eb.Call(panel, "InvokeMethod", "BioSFPanel", &p);
     }
+    if (ok) m_wheelHiddenOn = handler;   // v0.21.287
     const int32_t resRef = have ? c.resRef : 0;
     if (m_wheelLoggedResRef != resRef || !ok) {
         m_wheelLoggedResRef = resRef;
@@ -264,6 +299,15 @@ bool PortTalk::OwnTalkHere(double now) {
 }
 
 void PortTalk::DropHostPicks(const char* why) {
+    // v0.21.287 (people session 19 Dec, #8: 303's lend flipped mid-talk and the host's pick at entry 0 was dropped, leaving our
+    // copy at entry 0 while the host went on to 37): while the host's state still names the conversation that runs here, its
+    // picks are for that talk, not late ones (v0.20.51's crash came from picks after the host's talk had ended)
+    PortGame::ConvState c;
+    if (m_state.active && PortGame::ReadConversation(c) && c.active && !c.ended && c.resRef == m_state.conversationResRef) {
+        Log(std::string("PortTalk: our squadmate is ours again (") + why + "), but the host's conversation " + std::to_string(c.resRef) +
+            " still runs here too: its picks still answer our wheel");
+        return;
+    }
     m_dropPicksUntilMs = EngineBridge::NowMs() + 5000.0;
     if (!m_pending.empty()) Log("PortTalk: " + std::to_string(m_pending.size()) + " host pick(s) dropped (" + why + ")");
     m_pending.clear();
@@ -308,6 +352,9 @@ void PortTalk::HostTick() {
     p.entry = c.entry;
     p.reply = node ? (c.selected << 16) | c.replies[c.selected] : c.selected;
     NetManager::Get().Broadcast(CH_WORLD, p, true);
+    if (m_hostPicksResRef != c.resRef) { m_hostPicks.clear(); m_hostPicksResRef = c.resRef; }   // v0.21.289
+    m_hostPicks.push_back(p);
+    if (m_hostPicks.size() > 96) m_hostPicks.erase(m_hostPicks.begin());
     Log("PortTalk: host picked reply " + std::to_string(c.selected) + (node ? " (node " + std::to_string(c.replies[c.selected]) + ")" : std::string()) +
         " at entry " + std::to_string(c.entry) + " of conversation " +
         std::to_string(c.resRef) + " (" + EngineBridge::Get().FullPath(c.conv, 4) + "); sent #" + std::to_string(p.seq));
@@ -339,6 +386,382 @@ void PortTalk::OpenWheelTick(const PortGame::ConvState* c, double now) {
 #endif
 }
 
+bool PortTalk::ReopenVoteFor(uint8_t slot, int32_t resRef, double now) {
+    if (!NetManager::Get().IsHost() || !VotingOn() || resRef == 0 || m_voteResRef != resRef || m_voteEntry < 0) return false;
+#if ME_GAME == 1
+    // v0.21.300 (me1-qa 003610: a player that came into our hub talk at a wheel got no vote there): nobody watched when the wheel came up
+    if (m_voteUnwatched && !m_voteDeciding && !m_voteDone && m_voteMask) {
+        PortGame::ConvState w;
+        if (!PortGame::ReadConversation(w) || !w.active || w.ended || w.resRef != resRef || w.entry != m_voteEntry || w.selected >= 0) return false;
+        m_voteUnwatched = false;
+        m_voteStartMs = now + 2000.0;   // 2 s more for its copy to reach the wheel
+        Log("PortTalk: vote open on conversation " + std::to_string(resRef) + " entry " + std::to_string(m_voteEntry) + " (" +
+            PortSquad::Get().PlayerName(slot) + " came into our talk at this wheel): " + m_voteLines);
+        return true;
+    }
+#endif
+    if (!m_voteDone || !m_voteNoResult || m_voteUnwatched || !m_voteMask) return false;
+    if (m_voteReopenRes == resRef && m_voteReopenEntry == m_voteEntry) return false;   // once per wheel
+    PortGame::ConvState c;
+    if (!PortGame::ReadConversation(c) || !c.active || c.ended || c.resRef != resRef || c.entry != m_voteEntry || c.selected >= 0) return false;
+    m_voteReopenRes = resRef; m_voteReopenEntry = m_voteEntry;
+    m_voteDone = false; m_voteNoResult = false;
+    m_voteStartMs = now + 2000.0;   // 2 s more for its copy to reach the wheel
+    Log("PortTalk: vote open again on conversation " + std::to_string(resRef) + " entry " + std::to_string(m_voteEntry) + " (" +
+        PortSquad::Get().PlayerName(slot) + " came back into our talk; the vote had closed with no result while it was away): " + m_voteLines);
+    return true;
+}
+
+int PortTalk::ResendTalkTo(uint8_t slot, int32_t resRef) {
+    if (!NetManager::Get().IsHost() || resRef == 0 || m_hostPicksResRef != resRef) return 0;
+    for (const DialogueChoicePacket& p : m_hostPicks) NetManager::Get().SendToSlot(slot, CH_WORLD, p, true);
+    return static_cast<int>(m_hostPicks.size());
+}
+
+#if ME_GAME == 1
+// v0.21.295 (me1-qa 003588 and 003571: a client's late copy of 891 ended 0.1 s after it started at its wheel, no pick of ours, no
+// end of ours): what ME1's conversation says about itself and its actors, read at its start and again if it ends within 3 s.
+static std::string QuickConvState(UObject* conv) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!conv || !eb.IsLiveObject(conv)) return "(the conversation object is gone)";
+    const uint32_t f = Field<uint32_t>(conv, Sdk::Conversation_Flags2C0);
+    char head[160];
+    snprintf(head, sizeof(head), "flags 0x%X (ended %d, over %d, failed %d, interrupted %d, skip %d, kismet %d), entry %d, pick %d",
+             f, (f & Sdk::Conversation_bConversationEnded) ? 1 : 0, (f & Sdk::Conversation_bConversationOver) ? 1 : 0,
+             (f & Sdk::Conversation_bFailed) ? 1 : 0, (f & Sdk::Conversation_bInterrupted) ? 1 : 0, (f & Sdk::Conversation_bSkipRequested) ? 1 : 0,
+             (f & Sdk::Conversation_bKismetInitiated) ? 1 : 0, Field<int32_t>(conv, Sdk::Conversation_CurrentEntry),
+             Field<int32_t>(conv, Sdk::Conversation_SelectedReply));
+    std::string out = head;
+    APawn* me = eb.PlayerPawn();
+    const struct { const char* n; size_t off; } who[] = { { "owner", Sdk::Conversation_Owner }, { "player", Sdk::Conversation_Player },
+                                                         { "speaker", Sdk::Conversation_Speaker }, { "listener", Sdk::Conversation_Listener } };
+    for (const auto& w : who) {
+        UObject* a = Field<UObject*>(conv, w.off);
+        out += std::string("; ") + w.n + " ";
+        if (!a) { out += "none"; continue; }
+        if (!eb.IsLiveObject(a) || !eb.IsA(a, "Actor")) { out += "(not a live actor)"; continue; }
+        AActor* act = static_cast<AActor*>(a);
+        char t[120];
+        const float d = me ? (eb.Location(act) - eb.Location(me)).Size() : -1.0f;
+        snprintf(t, sizeof(t), " (hidden %d, %.0f units from our player pawn)", (Field<uint32_t>(act, Sdk::Actor_HiddenFlags) & Sdk::Actor_bHidden) ? 1 : 0, d);
+        out += eb.FullPath(a, 4) + (a == me ? " = our player pawn" : "") + t;
+    }
+    // v0.21.296: the room of the talk's op (its Kismet start), as our streaming has it
+    if (UObject* op = Field<UObject*>(conv, Sdk::Conversation_KismetStart); op && eb.IsLiveObject(op)) {
+        const std::string path = eb.FullPath(op, 12);
+        const std::string pkg = path.substr(0, path.find('.'));
+        const int st = eb.StreamingLevelState(pkg);
+        out += "; its op's room " + pkg + " " + (st == 2 ? "shown" : st == 1 ? "loaded, not shown" : st == 0 ? "not loaded" : "(not a streaming level)");
+    }
+    return out;
+}
+
+// v0.21.299 (me1-qa 003605: our late copy of Chakwas's 891 answered each wheel the host's picks didn't cover with reply 0, which loops
+// 11 -> 12 -> 14 -> 11, and stayed 3 minutes short of the host's entry 17): the conversation's own node graph (entry -> its replies ->
+// each reply's next entries), read with strides checked against the whole graph (SdkLayout LE1; a stride that reads any count or index
+// out of range is refused), searched breadth-first from our wheel for the host's entry. Returns the wheel position to take, or -1.
+namespace {
+struct ConvGraph { std::vector<std::vector<int32_t>> entryReplies; std::vector<std::vector<int32_t>> replyEntries; std::string how; size_t entryStride = 0; };
+bool ReadConvGraph(UObject* conv, ConvGraph& g) {
+    auto& entries = Field<TArray<uint8_t>>(conv, Sdk::Conversation_EntryList);
+    auto& replies = Field<TArray<uint8_t>>(conv, Sdk::Conversation_ReplyList);
+    if (!entries.Data || !replies.Data || entries.Count <= 0 || replies.Count <= 0 || entries.Count > 4000 || replies.Count > 4000) {
+        g.how = "node lists unreadable";
+        return false;
+    }
+    auto readInts = [](const TArray<int32_t>& a, int maxCount, int32_t limit, std::vector<int32_t>* out) {
+        if (a.Count < 0 || a.Count > maxCount || (a.Count > 0 && (!a.Data || IsBadReadPtr(a.Data, static_cast<size_t>(a.Count) * 4)))) return false;
+        for (int i = 0; i < a.Count; ++i) {
+            if (a.Data[i] < -1 || a.Data[i] >= limit) return false;
+            if (out) out->push_back(a.Data[i]);
+        }
+        return true;
+    };
+    for (size_t rs : { Sdk::ReplyNode_Stride, size_t(0x59), size_t(0x60) }) {
+        if (IsBadReadPtr(replies.Data, static_cast<size_t>(replies.Count) * rs)) continue;
+        bool ok = true;
+        for (int r = 0; r < replies.Count && ok; ++r)
+            ok = readInts(Field<TArray<int32_t>>(replies.Data + static_cast<size_t>(r) * rs, Sdk::ReplyNode_EntryList), 64, entries.Count, nullptr);
+        if (!ok) continue;
+        for (size_t es : { Sdk::EntryNode_Stride, size_t(0x70) })
+            for (size_t ds : { Sdk::ReplyDetails_Stride, size_t(0x19), size_t(0x20) }) {
+                if (IsBadReadPtr(entries.Data, static_cast<size_t>(entries.Count) * es)) continue;
+                bool good = true;
+                std::vector<std::vector<int32_t>> er(static_cast<size_t>(entries.Count));
+                for (int e = 0; e < entries.Count && good; ++e) {
+                    auto& det = Field<TArray<uint8_t>>(entries.Data + static_cast<size_t>(e) * es, Sdk::EntryNode_ReplyListNew);
+                    if (det.Count < 0 || det.Count > 32 || (det.Count > 0 && (!det.Data || IsBadReadPtr(det.Data, static_cast<size_t>(det.Count) * ds)))) { good = false; break; }
+                    for (int k = 0; k < det.Count; ++k) {
+                        const int32_t ri = Field<int32_t>(det.Data + static_cast<size_t>(k) * ds, Sdk::ReplyDetails_nIndex);
+                        if (ri < -1 || ri >= replies.Count) { good = false; break; }
+                        er[static_cast<size_t>(e)].push_back(ri);
+                    }
+                }
+                if (!good) continue;
+                g.entryReplies.swap(er);
+                g.entryStride = es;
+                g.replyEntries.assign(static_cast<size_t>(replies.Count), {});
+                for (int r = 0; r < replies.Count; ++r)
+                    readInts(Field<TArray<int32_t>>(replies.Data + static_cast<size_t>(r) * rs, Sdk::ReplyNode_EntryList), 64, entries.Count, &g.replyEntries[static_cast<size_t>(r)]);
+                char b[96];
+                snprintf(b, sizeof b, "%d entries, %d replies; strides 0x%zX/0x%zX/0x%zX", entries.Count, replies.Count, es, ds, rs);
+                g.how = b;
+                return true;
+            }
+    }
+    g.how = "no stride reads the whole graph";
+    return false;
+}
+}   // namespace
+
+static int PathReplyToward(UObject* conv, int32_t from, const std::vector<int32_t>& wheel, const std::vector<int32_t>& targets, std::string& why) {
+    ConvGraph g;
+    if (!ReadConvGraph(conv, g)) { why = g.how; return -1; }
+    if (from < 0 || static_cast<size_t>(from) >= g.entryReplies.size()) { why = "our entry isn't in the graph (" + g.how + ")"; return -1; }
+    const std::vector<int32_t>& ours = g.entryReplies[static_cast<size_t>(from)];
+    // breadth-first over entries; firstPos = the wheel position each entry was first reached through
+    std::vector<int> firstPos(g.entryReplies.size(), -1), steps(g.entryReplies.size(), -1);
+    std::vector<int32_t> queue;
+    for (size_t i = 0; i < wheel.size(); ++i) {
+        const int32_t v = wheel[i];
+        if (v < 0 || static_cast<size_t>(v) >= ours.size()) continue;   // a wheel value is a position in the entry's ReplyListNew
+        const int32_t r = ours[static_cast<size_t>(v)];
+        if (r < 0) continue;
+        for (int32_t e : g.replyEntries[static_cast<size_t>(r)])
+            if (e >= 0 && e != from && steps[static_cast<size_t>(e)] < 0) { steps[static_cast<size_t>(e)] = 1; firstPos[static_cast<size_t>(e)] = static_cast<int>(i); queue.push_back(e); }
+    }
+    for (size_t q = 0; q < queue.size(); ++q) {
+        const int32_t e = queue[q];
+        if (std::find(targets.begin(), targets.end(), e) != targets.end()) {
+            why = "the host's entry " + std::to_string(e) + " is " + std::to_string(steps[static_cast<size_t>(e)]) + " entr" + (steps[static_cast<size_t>(e)] == 1 ? "y" : "ies") +
+                  " on (" + g.how + ")";
+            return firstPos[static_cast<size_t>(e)];
+        }
+        for (int32_t r : g.entryReplies[static_cast<size_t>(e)])
+            if (r >= 0)
+                for (int32_t n : g.replyEntries[static_cast<size_t>(r)])
+                    if (n >= 0 && n != from && steps[static_cast<size_t>(n)] < 0) {
+                        steps[static_cast<size_t>(n)] = steps[static_cast<size_t>(e)] + 1;
+                        firstPos[static_cast<size_t>(n)] = firstPos[static_cast<size_t>(e)];
+                        queue.push_back(n);
+                    }
+    }
+    why = "no path from entry " + std::to_string(from) + " to the host's entries (" + g.how + ")";
+    return -1;
+}
+
+// ME1 v0.21.301 (me1-qa 003611, the Normandy intro's 916: its entry 0 plays only while plot bool 5123 is off and sets it as it plays;
+// the bool reached us before the talk did, so our copy began at the next start, entry 9, a dead end: it ended 1.2 s later and our own
+// drop to Eden Prime ran 25 s before the host's). A talk's starts are tried in order, each with its condition (m_StartingList), and the
+// host's talk has changed what they read. Our copy starts at the host's line instead: the first start is that entry, with no condition,
+// until our copy runs (then the lists are put back). Late (4 s or more after the host's) = the host's entry now, else its first.
+std::string PortTalk::PrimeStart(UObject* op, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || !op) return "";
+    PrimeRestore("another talk starts");
+    UObject* conv = Field<UObject*>(op, Sdk::StartConversation_Conv);
+    if (!conv || !eb.IsLiveObject(conv) || !eb.IsA(conv, "BioConversation")) return "";
+    const int32_t res = Field<int32_t>(conv, Sdk::Conversation_ResRefID);
+    if (!HostTalkIs(res) || m_trailResRef != res || m_hostTrail.empty()) return "";
+    const bool late = m_hostTalkSinceRes == res && m_hostTalkSinceMs > 0 && now - m_hostTalkSinceMs >= 4000.0;
+    int32_t want = late ? m_state.currentEntry : m_hostTrail.front();
+    auto& starts = Field<TArray<int32_t>>(conv, Sdk::Conversation_StartingList);
+    auto& entries = Field<TArray<uint8_t>>(conv, Sdk::Conversation_EntryList);
+    ConvGraph g;
+    if (want < 0 || !starts.Data || starts.Count < 1 || starts.Count > 256 || IsBadReadPtr(starts.Data, static_cast<size_t>(starts.Count) * 4) ||
+        !ReadConvGraph(conv, g) || g.entryStride != Sdk::EntryNode_Stride || want >= entries.Count)
+        return "; it can't be made to start at the host's entry " + std::to_string(want) + " (" + g.how + ")";
+    // v0.21.303 (me1-qa 003617: Kirrahe's talk begun at the host's entry 11 left him out of the shot: its start 9 and line 10 come
+    // before it, skipped): one of the conversation's own starts that leads to the host's entry within 4 lines is taken instead;
+    // LateCopyTick skips from there to the host's line, so those lines still start (the shortest way wins, else the host's entry itself)
+    std::string via;
+    if (late) {
+        constexpr int kMaxLead = 4;
+        std::vector<int> dist(static_cast<size_t>(entries.Count), -1);
+        int best = kMaxLead + 1;
+        int32_t from = want;
+        for (int s = 0; s < starts.Count; ++s) {
+            const int32_t st = starts.Data[s];
+            if (st < 0 || st >= entries.Count) continue;
+            std::fill(dist.begin(), dist.end(), -1);
+            std::vector<int32_t> frontier{ st };
+            dist[static_cast<size_t>(st)] = 0;
+            for (int step = 1; step <= kMaxLead && dist[static_cast<size_t>(want)] < 0 && !frontier.empty(); ++step) {
+                std::vector<int32_t> next;
+                for (int32_t e : frontier)
+                    for (int32_t rp : g.entryReplies[static_cast<size_t>(e)]) {
+                        if (rp < 0) continue;
+                        for (int32_t to : g.replyEntries[static_cast<size_t>(rp)])
+                            if (to >= 0 && dist[static_cast<size_t>(to)] < 0) { dist[static_cast<size_t>(to)] = step; next.push_back(to); }
+                    }
+                frontier.swap(next);
+            }
+            const int len = dist[static_cast<size_t>(want)];
+            if (len >= 0 && len < best) { best = len; from = st; }
+        }
+        if (from != want) {
+            via = "; begun at " + std::to_string(from) + ", the conversation's own start " + std::to_string(best) + " line(s) before it";
+            want = from;
+        }
+    }
+    uint8_t* node = entries.Data + static_cast<size_t>(want) * g.entryStride;
+    m_prime = StartPrime{};
+    m_prime.conv = conv; m_prime.resRef = res; m_prime.entry = want; m_prime.atMs = now;
+    m_prime.startData = starts.Data; m_prime.entryData = entries.Data;
+    m_prime.oldStart = starts.Data[0];
+    m_prime.oldFunc = Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc);
+    m_prime.oldParam = Field<int32_t>(node, Sdk::DialogNode_ConditionalParam);
+    m_prime.oldFire = Field<uint32_t>(node, Sdk::DialogNode_Flags) & Sdk::DialogNode_bFireConditional;
+    starts.Data[0] = want;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc) = -1;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalParam) = -1;
+    Field<uint32_t>(node, Sdk::DialogNode_Flags) |= Sdk::DialogNode_bFireConditional;
+    return "; it starts at the host's " + std::string(late ? "entry now, " : "first entry, ") + std::to_string(late ? m_state.currentEntry : want) + via + " (its own first start: " +
+           std::to_string(m_prime.oldStart) + "; the entry's condition was " + std::to_string(m_prime.oldFunc) + ")";
+}
+
+void PortTalk::PrimeRestore(const char* why) {
+    if (!m_prime.conv) return;
+    const StartPrime s = m_prime;
+    m_prime = StartPrime{};
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsLiveObject(s.conv) || !eb.IsA(s.conv, "BioConversation") || Field<int32_t>(s.conv, Sdk::Conversation_ResRefID) != s.resRef) return;   // unloaded
+    auto& starts = Field<TArray<int32_t>>(s.conv, Sdk::Conversation_StartingList);
+    auto& entries = Field<TArray<uint8_t>>(s.conv, Sdk::Conversation_EntryList);
+    if (starts.Data != s.startData || entries.Data != s.entryData || starts.Count < 1 || s.entry >= entries.Count) return;
+    starts.Data[0] = s.oldStart;
+    uint8_t* node = entries.Data + static_cast<size_t>(s.entry) * Sdk::EntryNode_Stride;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc) = s.oldFunc;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalParam) = s.oldParam;
+    uint32_t& fl = Field<uint32_t>(node, Sdk::DialogNode_Flags);
+    fl = (fl & ~Sdk::DialogNode_bFireConditional) | s.oldFire;
+    Log("PortTalk: conversation " + std::to_string(s.resRef) + "'s own starts are back (" + why + ")");
+}
+
+void PortTalk::PrimeTick(double now) {
+    if (!m_prime.conv) return;
+    PortGame::ConvState c;
+    if (PortGame::ReadConversation(c) && c.active && c.conv == m_prime.conv && c.entry >= 0) {
+        const std::string why = "our copy began at entry " + std::to_string(c.entry) + ", asked for " + std::to_string(m_prime.entry);
+        PrimeRestore(why.c_str());
+    } else if (now - m_prime.atMs > 10000.0) {
+        PrimeRestore("our copy didn't begin within 10 s");
+    }
+}
+
+// v0.21.289 (ME1, DECISIONS bc8cb9c4, the user: "for these long scenes it can leave them unable to participate for a long time"): our
+// copy of the host's talk that starts here 4 s or more after the host's did, at another entry than the host's (we joined or reloaded
+// mid-talk, or its level had to load first), is run forward to the host's line: each line is skipped (BioConversation.SkipNode every
+// 0.3 s, a one-reply line answered with it), each wheel answered with the host's pick at that entry (resent to us by the host), or
+// reply 0 after 2.5 s for a wheel the host answered before its picks were kept. It ends at the host's entry or one of its last two.
+void PortTalk::LateCopyTick(double now) {
+    if (!NetManager::Get().IsClient()) return;
+    PortGame::ConvState c;
+    if (!PortGame::ReadConversation(c) || !c.active || c.ended || c.ambient || !HostTalkIs(c.resRef)) {
+        if (m_lateConv) Log("PortTalk: our late copy of the host's conversation is gone (" + std::to_string(m_lateSkips) + " lines skipped, " +
+                            std::to_string(m_lateWheels) + " wheels answered)");
+        if (m_quickConv) {   // v0.21.295
+            if (now - m_quickSinceMs < 3000.0)
+                Log("PortTalk: our copy of the host's conversation ended " + std::to_string(static_cast<int>(now - m_quickSinceMs)) +
+                    " ms after it started here. At its start: " + m_quickStart + ". Now: " + QuickConvState(m_quickConv) + "; game mode " +
+                    PortGame::ModeName(EngineBridge::Get().CurrentGameMode()));
+            m_quickConv = nullptr;
+        }
+        m_lateConv = nullptr;
+        if (!PortGame::ReadConversation(c) || !c.active) { m_lateSeenConv = nullptr; m_lateSeenRes = 0; }
+        return;
+    }
+    if (c.conv != m_lateSeenConv || c.resRef != m_lateSeenRes) {   // a copy of the host's talk just started here
+        m_lateSeenConv = c.conv; m_lateSeenRes = c.resRef;
+        m_quickConv = c.conv; m_quickSinceMs = now; m_quickStart = QuickConvState(c.conv);   // v0.21.295
+        const double hostFor = m_hostTalkSinceRes == c.resRef && m_hostTalkSinceMs > 0 ? now - m_hostTalkSinceMs : 0.0;
+        if (hostFor >= 4000.0 && m_state.currentEntry >= 0 && c.entry != m_state.currentEntry) {
+            m_lateConv = c.conv; m_lateSkips = 0; m_lateWheels = 0; m_lateNextMs = now + 500.0; m_lateWheelEntry = -1; m_lateSinceMs = now; m_lateLoggedEntry = -1;
+            Log("PortTalk: joining the host's conversation " + std::to_string(c.resRef) + " late: ours started " +
+                std::to_string(static_cast<int>(hostFor / 1000.0)) + " s after the host's, at entry " + std::to_string(c.entry) +
+                "; the host is at entry " + std::to_string(m_state.currentEntry) + " (" + std::to_string(m_history.size()) + " host picks known)");
+        }
+        return;
+    }
+    if (c.conv != m_lateConv) return;
+    const size_t n = m_hostTrail.size();
+    const bool there = c.entry == m_state.currentEntry || (n >= 1 && c.entry == m_hostTrail[n - 1]) || (n >= 2 && c.entry == m_hostTrail[n - 2]);
+    if (there) {
+        Log("PortTalk: joined the host's conversation " + std::to_string(c.resRef) + " partway: at entry " + std::to_string(c.entry) + " with the host after " +
+            std::to_string(static_cast<int>((now - m_lateSinceMs) / 1000.0)) + " s (" + std::to_string(m_lateSkips) + " lines skipped, " +
+            std::to_string(m_lateWheels) + " wheels answered)");
+        m_lateConv = nullptr;
+        m_cmpEntry = -1;   // v0.21.300 (003610: N3169.talkline failed once per join, on the last line of the way here): judged from here on
+        return;
+    }
+    if (now < m_lateNextMs) return;
+    m_lateNextMs = now + 300.0;
+    if (m_lateSkips >= 400 || now - m_lateSinceMs > 180000.0) {
+        Log("PortTalk: late start of conversation " + std::to_string(c.resRef) + " refused: still at entry " + std::to_string(c.entry) + " after " +
+            std::to_string(m_lateSkips) + " skips; it plays on from here");
+        m_lateConv = nullptr;
+        return;
+    }
+    EngineBridge& eb = EngineBridge::Get();
+    if (c.replies.size() >= 2) {   // a wheel
+        if (c.selected >= 0) return;   // answered; the line after it comes
+        if (m_lateWheelEntry != c.entry) { m_lateWheelEntry = c.entry; m_lateWheelMs = now; }
+        if (now - m_lateWheelMs < 800.0) return;   // v0.21.293 (003571): a wheel answered at once ended the conversation
+        if (m_historyResRef == c.resRef)
+            for (auto h = m_history.rbegin(); h != m_history.rend(); ++h) {
+                if (h->entry != c.entry || h->kind == 1) continue;
+                int32_t pos = h->reply;
+                if (h->kind == 2) {
+                    const int32_t want = h->reply & 0xFFFF;
+                    pos = h->reply >> 16;
+                    const auto f = std::find(c.replies.begin(), c.replies.end(), want);
+                    if (f != c.replies.end()) pos = static_cast<int32_t>(f - c.replies.begin());
+                }
+                const bool ok = PortGame::ChooseReply(c.conv, pos);
+                ++m_lateWheels;
+                Log("PortTalk: late copy of conversation " + std::to_string(c.resRef) + ": our wheel at entry " + std::to_string(c.entry) +
+                    " answered with the host's pick #" + std::to_string(h->seq) + " (reply " + std::to_string(pos) + "): " + (ok ? "QueueReply OK" : "QueueReply REFUSED"));
+                m_lateNextMs = now + 600.0;
+                return;
+            }
+        // v0.21.299 (003605): no host pick for this wheel: the reply toward the host's entry by the conversation's own graph, the line
+        // before the wheel skipped once it is queued; reply 0 only when the graph has no path (each logged once per entry)
+        std::vector<int32_t> targets{ m_state.currentEntry };
+        if (n >= 1) targets.push_back(m_hostTrail[n - 1]);
+        if (n >= 2) targets.push_back(m_hostTrail[n - 2]);
+        std::string why;
+        const int pos = PathReplyToward(c.conv, c.entry, c.replies, targets, why);
+        if (pos < 0 && now - m_lateWheelMs < 2500.0) return;
+        const int take = pos >= 0 ? pos : 0;
+        const bool ok = PortGame::ChooseReply(c.conv, take);
+        Sdk::Parms::BoolReturn skw{ 0 };
+        if (ok) eb.Call(c.conv, "SkipNode", "BioConversation", &skw);
+        if (m_lateLoggedEntry != c.entry) {
+            m_lateLoggedEntry = c.entry;
+            ++m_lateWheels;
+            Log("PortTalk: late copy of conversation " + std::to_string(c.resRef) + ": no host pick known for our wheel at entry " + std::to_string(c.entry) +
+                (pos >= 0 ? "; reply " + std::to_string(take) + " (node " + std::to_string(c.replies[static_cast<size_t>(take)]) + ") leads toward it: " + why
+                          : "; reply 0 taken (" + why + ")") +
+                ": " + (ok ? "QueueReply OK" : "QueueReply REFUSED") + (ok ? (skw.ReturnValue ? ", its line skipped" : ", its line plays") : ""));
+        }
+        m_lateNextMs = now + 600.0;
+        return;
+    }
+    Sdk::Parms::BoolReturn sk{ 0 };
+    eb.Call(c.conv, "SkipNode", "BioConversation", &sk);
+    std::string how = sk.ReturnValue ? "SkipNode ok" : "SkipNode refused";
+    if (!sk.ReturnValue && c.replies.size() == 1 && c.replies[0] >= 0 && c.selected < 0) {
+        const bool q = PortGame::ChooseReply(c.conv, 0);
+        Sdk::Parms::BoolReturn sk2{ 0 };
+        if (q) eb.Call(c.conv, "SkipNode", "BioConversation", &sk2);
+        how = !q ? "SkipNode refused, QueueReply(0) refused" : sk2.ReturnValue ? "QueueReply(0) + SkipNode ok" : "QueueReply(0) ok, SkipNode refused";
+    }
+    if (m_lateSkips++ % 20 == 0)
+        Log("PortTalk: late copy of conversation " + std::to_string(c.resRef) + ": at entry " + std::to_string(c.entry) + ", the host at " +
+            std::to_string(m_state.currentEntry) + "; " + how + " (skip " + std::to_string(m_lateSkips) + ")");
+}
+#endif
+
 // v0.19.68b (ME2; ME3 v0.18.8 R2, v0.18.22 S7, v0.18.34 H7 back-port): our copy of the host's conversation can fall behind (a
 // late start, a line that waits for its sound). Three or more of the host's lines behind, with no wheel up, our line is skipped
 // (BioConversation.SkipNode) every 0.3 s; a line that refuses the skip and has one continuation is answered with it (QueueReply 0,
@@ -351,6 +774,7 @@ void PortTalk::CatchUpTick(double now) {
     if ((GameInfo::kGameId != 2 && GameInfo::kGameId != 1) || !NetManager::Get().IsClient() || m_hostTrail.size() < static_cast<size_t>(kCatchUpLines)) return;
     PortGame::ConvState c;
     if (!PortGame::ReadConversation(c) || !c.active || c.ended || c.resRef != m_trailResRef) return;
+    if (m_lateConv && c.conv == m_lateConv) return;   // v0.21.289: LateCopyTick drives it
     if (c.conv != m_catchConv) { m_catchConv = c.conv; m_catchSkips = 0; m_catchNextMs = 0; m_catchLongLogged = false; m_catchLastHow.clear(); }
     if (now < m_catchNextMs || m_catchSkips >= 60 || c.entry < 0) return;
     int at = -1;
@@ -377,6 +801,52 @@ void PortTalk::CatchUpTick(double now) {
             std::to_string(behind) + " of the host's lines behind (host at " + std::to_string(m_hostTrail.back()) + "); " + how + " (" +
             std::to_string(c.replies.size()) + " replies)" + (m_catchSkips > 1 ? "; try " + std::to_string(m_catchSkips) : ""));
     }
+}
+
+// ME2 v0.21.133 (me2-qa 003169, Jack's loyalty juncvl_jungle_h_dlg: reply 2 leads to one variant of a line per squadmate, each gated by
+// BioAutoConditionals.F60 (the speaker's InPlayerParty), the first that passes plays; the host showed 'Jacob: It was a mistake coming
+// back here', the client 'Miranda: ...'; InPlayerParty matched on both screens in 003179). Each game picks its conversation's lines
+// itself, so a conditional that reads differently on a client gives it another line. Client: a line of ours is checked against the
+// host's path (m_hostTrail, the host's entries in its state packets) 4 s after it starts, or when it ends sooner; one the host never
+// played is logged with its speaker and the host's last entries. Ambient talks and our own conversations (another resref) are skipped.
+void PortTalk::EntryCompareTick(double now) {
+    if ((GameInfo::kGameId != 2 && GameInfo::kGameId != 1) || !NetManager::Get().IsClient()) return;
+    PortGame::ConvState c;
+    const bool have = PortGame::ReadConversation(c) && c.active && !c.ended && !c.ambient && c.entry >= 0 && m_trailResRef != 0 && c.resRef == m_trailResRef;
+    auto inTrail = [&](int32_t e) { return std::find(m_hostTrail.begin(), m_hostTrail.end(), e) != m_hostTrail.end(); };
+    auto check = [&]() {
+        m_cmpChecked = true;
+        if (m_cmpEntry < 0 || inTrail(m_cmpEntry) || m_cmpLogs >= 5) return;
+#if ME_GAME == 1
+        if (m_lateConv && m_cmpConv == m_lateConv) return;   // v0.21.299: a late copy runs lines the host passed on its way to the host
+#endif
+        ++m_cmpLogs;
+        std::string tail;
+        const size_t from = m_hostTrail.size() > 6 ? m_hostTrail.size() - 6 : 0;
+        for (size_t i = from; i < m_hostTrail.size(); ++i) tail += (tail.empty() ? "" : ", ") + std::to_string(m_hostTrail[i]);
+        char d[300];
+        snprintf(d, sizeof(d), "our copy of the host's conversation %d played entry %d (speaker %s), which the host's game didn't play (its last entries: %s)",
+                 static_cast<int>(m_trailResRef), static_cast<int>(m_cmpEntry), m_cmpSpeaker.c_str(), tail.empty() ? "none" : tail.c_str());
+        Log(std::string("PortTalk: ") + d);
+        COOP_EXPECT_MSG(false, "N3169.talkline", d);
+    };
+    if (!have) {
+        if (m_cmpEntry >= 0 && !m_cmpChecked && m_trailResRef != 0) check();   // our talk ended or moved off the host's: judge the last line
+        if (!m_trailResRef) { m_cmpConv = nullptr; m_cmpLogs = 0; }
+        m_cmpEntry = -1;
+        return;
+    }
+    if (c.conv != m_cmpConv) { m_cmpConv = c.conv; m_cmpLogs = 0; m_cmpEntry = -1; }
+    if (c.entry != m_cmpEntry) {
+        if (m_cmpEntry >= 0 && !m_cmpChecked) check();
+        EngineBridge& eb = EngineBridge::Get();
+        m_cmpEntry = c.entry;
+        m_cmpSinceMs = now;
+        m_cmpChecked = false;
+        m_cmpSpeaker = c.speaker && eb.IsLiveObject(c.speaker) ? eb.NameWithNumber(c.speaker) + " '" + eb.FNameToString(eb.TagOf(c.speaker)) + "'" : std::string("none");
+        return;
+    }
+    if (!m_cmpChecked && (inTrail(m_cmpEntry) || now - m_cmpSinceMs > 4000.0)) check();
 }
 
 // ME2 v0.21.34 (me2-qa 001925/001932, BlbGtl: after the host's boarding conversation ended the client sat on a 4-reply wheel of a
@@ -492,7 +962,20 @@ void PortTalk::DisplacedCopyTick(double now) {
     if (eb.WorldEpoch() != m_hostCopyEpoch) { m_hostCopyConv = nullptr; return; }
     const bool hostStillIn = m_state.active && static_cast<int32_t>(m_state.conversationResRef) == m_hostCopyResRef;
     if (hostStillIn) { m_hostCopyLeftMs = 0; return; }
-    if (!m_hostCopyLeftMs) { m_hostCopyLeftMs = now; return; }
+    if (!m_hostCopyLeftMs) { m_hostCopyLeftMs = now; m_hostCopyHeldLogged = false; return; }
+    // ME2 v0.21.135 (me2-qa 003190, Thane's shuttle talk 731: entry 2 hands over to a Bink movie, and for its 9 s neither game has
+    // the talk in the world's current slot (the host's state said ended); 2 s in we ended our paused copy; after the movie the host's
+    // talk went on (StartConversation_2) and ours came back onto entry 5's wheel unseen by this module, the host's picks dropped,
+    // our wheel left up to the end): while the host is in a cutscene or a scene of ours plays, the 2 s count waits and starts again after
+    if (PortSquad::Get().HostInCinematic() || PortScenes::Get().OurCinematicPlaying(nullptr)) {
+        if (!m_hostCopyHeldLogged) {
+            m_hostCopyHeldLogged = true;
+            Log("PortTalk: our copy of the host's conversation " + std::to_string(m_hostCopyResRef) + " is out of the current slot while " +
+                (PortSquad::Get().HostInCinematic() ? "the host is in a cutscene" : "a scene of ours plays") + ": left alone until it ends");
+        }
+        m_hostCopyLeftMs = now;
+        return;
+    }
     if (now - m_hostCopyLeftMs < 2000.0) return;
     UObject* obj = m_hostCopyConv;
     if (!eb.IsLiveObject(obj) || eb.IsPendingKill(obj) || !eb.IsA(obj, "BioConversation")) { m_hostCopyConv = nullptr; return; }
@@ -645,6 +1128,22 @@ void PortTalk::EndStaleCopyTick(double now) {
     const bool wheelLong = waitingWheel && now - m_staleWheelSinceMs >= 2000.0 && now - m_lastHostTalkMs >= 2000.0;
     if (now - m_lastHostTalkMs < 1000.0) return;   // the host's end may be a beat ahead of our last line
     if (!wheelLong && now - m_staleMovedMs < stillFor) return;
+#if ME_GAME == 2
+    // v0.21.180 (me2-qa 003447 and 003455, BioP_EndGm3: our copy of 2267 stood on entry 33, a line with no replies, and the forced
+    // EndConversation crashed the game twice at MassEffect2.exe+0xa4293a; ME1 v0.21.52 saw the same on a line still playing): a copy
+    // on a line (no replies, no pick) is first moved on by the game's own SkipNode, up to 3 times 4 s apart, so it ends itself
+    if (c.conv != m_staleSkipConv) { m_staleSkipConv = c.conv; m_staleSkips = 0; }
+    if (c.replies.empty() && c.selected < 0 && m_staleSkips < 3 && c.conv && EngineBridge::Get().IsLiveObject(c.conv)) {
+        ++m_staleSkips;
+        Sdk::Parms::BoolReturn sk{ 0 };
+        const bool called = EngineBridge::Get().Call(c.conv, "SkipNode", "BioConversation", &sk);
+        Log("PortTalk: our copy of the host's conversation " + std::to_string(c.resRef) + " stands on entry " + std::to_string(c.entry) +
+            " (a line, no replies) after the host's end: SkipNode " + (!called ? "FAILED" : sk.ReturnValue ? "ok" : "refused") +
+            " (try " + std::to_string(m_staleSkips) + " of 3; it ends itself, no forced end yet)");
+        m_staleMovedMs = now;
+        return;
+    }
+#endif
     std::string how;
     const bool ok = c.conv && EngineBridge::Get().IsLiveObject(c.conv) && PortGame::EndStaleConversation(c.conv, how);
     if (m_staleLogs < 20) {
@@ -662,9 +1161,27 @@ void PortTalk::EndStaleCopyTick(double now) {
     m_staleSinceMs = 0;
 }
 
+// ME1 v0.21.300 (me1-qa 003610, J-b: the host picked reply 2 at entry 17 of 891, which leads back to 17, and waited there; the client that
+// had reloaded meanwhile was sent that pick again, caught up, and answered its wheel at 17 with it, going round again without the
+// host): while the host stands at an entry, every pick we had for it before the host came to it belongs to an earlier visit
+void PortTalk::DropOldPicks(int32_t resRef, int32_t entry) {
+    if (!m_state.active || m_state.conversationResRef != resRef || m_state.currentEntry != entry || m_seqAtHostEntry < 0) return;
+    auto old = [&](const DialogueChoicePacket& p) { return p.kind != 1 && p.conversationResRef == resRef && p.entry == entry && p.seq <= m_seqAtHostEntry; };
+    int n = 0;
+    for (auto it = m_pending.begin(); it != m_pending.end();) { if (old(it->p)) { it = m_pending.erase(it); ++n; } else ++it; }
+    for (auto it = m_history.begin(); it != m_history.end();) { if (old(*it)) { it = m_history.erase(it); ++n; } else ++it; }
+    if (n) Log("PortTalk: our wheel is at entry " + std::to_string(entry) + " of conversation " + std::to_string(resRef) + ", where the host is again: " +
+               std::to_string(n) + " pick(s) of its earlier visit(s) dropped (up to #" + std::to_string(m_seqAtHostEntry) + ")");
+}
+
 void PortTalk::ClientTick(double now) {
     ClientVoteTick();
+#if ME_GAME == 1
+    PrimeTick(now);      // v0.21.301
+    LateCopyTick(now);   // v0.21.289
+#endif
     CatchUpTick(now);   // v0.19.68b (ME2)
+    EntryCompareTick(now);   // ME2 v0.21.133
     EndStaleCopyTick(now);   // v0.19.134
     const uint32_t swallowed = PortHooks::g_swallowedPicks.load();
     if (swallowed != m_swallowedSeen && now - m_swallowLogMs > 3000.0) {
@@ -690,6 +1207,9 @@ void PortTalk::ClientTick(double now) {
     // host's hub talks play only on the host) is dropped then, once per conversation in the log.
     PortGame::ConvState c;
     const bool haveConv = PortGame::ReadConversation(c);
+#if ME_GAME == 1
+    if (haveConv && c.active && !c.ended && c.replies.size() >= 2 && c.selected < 0) DropOldPicks(c.resRef, c.entry);   // v0.21.300
+#endif
     if (haveConv && c.active && !c.ended && c.replies.size() >= 2) PortKismet::Get().NoteWheelConversation(c.conv);   // v0.20.51
     for (auto it = m_pending.begin(); it != m_pending.end();) {
         if (haveConv && it->p.conversationResRef == c.resRef) it->seen = true;
@@ -719,6 +1239,12 @@ void PortTalk::ClientTick(double now) {
         }
     }
     if (c.replies.empty() || c.selected >= 0) return;
+    // v0.21.293 (me1-qa 003571: our late copy of 891 started at its wheel, the host's pick was queued on it in the same ms, and ME1 ended
+    // the conversation 16 ms later): a wheel is answered once it has been up 0.8 s
+#if ME_GAME == 1
+    if (m_wheelUpConv != c.conv || m_wheelUpEntry != c.entry) { m_wheelUpConv = c.conv; m_wheelUpEntry = c.entry; m_wheelUpMs = now; }
+    if (now - m_wheelUpMs < 800.0) return;
+#endif
     if (now < m_dropPicksUntilMs) {   // v0.20.51: the 5 Nov crash 1 s after such a pick (Gianna's talk, MassEffect1.exe+0xc856f6)
         Log("PortTalk: " + std::to_string(m_pending.size()) + " host pick(s) came after our squadmate was given back: not played on our wheel");
         m_pending.clear();
@@ -746,6 +1272,19 @@ void PortTalk::ClientTick(double now) {
             (ok ? "QueueReply OK" : "QueueReply REFUSED"));
         ++m_applied;
         m_pending.erase(it);
+        return;
+    }
+    // v0.21.287 (people session 19 Dec, #8; the user: "the client was already stuck ... for these long scenes it can leave them unable
+    // to participate for a long time": Alex's copy of 303 waited at entry 0 from 21:39:16 to the end, 107 s, its pick dropped): our
+    // wheel waiting 2.5 s at an entry the host already answered in this talk, while the host's talk goes on, takes that answer again
+    if (m_wheelWaitResRef != c.resRef || m_wheelWaitEntry != c.entry) { m_wheelWaitResRef = c.resRef; m_wheelWaitEntry = c.entry; m_wheelWaitMs = now; }
+    if (now - m_wheelWaitMs < 2500.0 || !m_state.active || m_state.conversationResRef != c.resRef || m_historyResRef != c.resRef) return;
+    for (auto h = m_history.rbegin(); h != m_history.rend(); ++h) {
+        if (h->entry != c.entry) continue;
+        m_pending.push_back({ *h, now, true });
+        m_wheelWaitMs = now;   // once per 2.5 s at most
+        Log("PortTalk: catching up the host's conversation " + std::to_string(c.resRef) + ": our wheel waits at entry " + std::to_string(c.entry) +
+            " which the host answered (#" + std::to_string(h->seq) + "); that pick is played again");
         return;
     }
 }
@@ -951,6 +1490,7 @@ void PortTalk::HostVoteTick(const PortGame::ConvState* c, double now) {
                 p.voteSecondsLeft = static_cast<uint8_t>(std::max(0.0, std::min(255.0, std::ceil(left))));
             } else {
                 m_voteDone = true;
+                m_voteNoResult = false;
                 int counts[kMaxDialogueReplies] = {};
                 int voters = 0;
                 for (uint8_t s = 1; s < kMaxPlayers; ++s)
@@ -962,6 +1502,7 @@ void PortTalk::HostVoteTick(const PortGame::ConvState* c, double now) {
                     else if (counts[i] == bestCount && bestCount > 0) tie = true;
                 }
                 if (best < 0 || tie) {
+                    m_voteNoResult = true;
                     Log("PortTalk: vote closed: " + std::string(voters ? "tie" : "no votes") + "; the host decides");
                 } else if (best == m_voteReturnEntry) {
                     // v0.21.32: the box's Return entry won: the host's wheel leaves its submenu (its own click at the Return slot)

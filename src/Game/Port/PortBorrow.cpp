@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <vector>
 
 #include "Core/Log.hpp"
@@ -60,6 +61,34 @@ std::string MatineeUse(UObject* interp, const std::vector<UObject*>& objs) {
     }
     return {};
 }
+
+#if ME_GAME == 1
+// v0.21.315 (me1-qa 003740: after Kirrahe's talk the host's Kaidan went back to his action station, whose idle loop always has a
+// BioSeqAct_Delay on his controller, so the client got him back only at the 60 s cap): does this op sit in a sequence that also holds
+// a BioSeqAct_ActionStation (JUG20_08's ...SequenceReference_12.Sequence_2567: the station, a random Delay, gesture matinees)? That
+// is a hub character idling, not the story using it. Found by the stations' parents (SequenceObjects is empty in cooked levels).
+bool InIdleStationLoop(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    static std::map<UObject*, bool> s_known;
+    static uint64_t s_epoch = 0;
+    static double s_atMs = 0;
+    const double now = EngineBridge::NowMs();
+    if (s_epoch != eb.WorldEpoch() || now - s_atMs > 30000.0) { s_known.clear(); s_epoch = eb.WorldEpoch(); s_atMs = now; }
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    if (!seq || !eb.IsLiveObject(seq)) return false;
+    auto it = s_known.find(seq);
+    if (it != s_known.end()) return it->second;
+    bool found = false;
+    UClass* cls = eb.FindClass("BioSeqAct_ActionStation");
+    TArray<UObject*>* objs = eb.GObjects();
+    for (int32_t i = 0; cls && objs && !found && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        found = o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && Field<UObject*>(o, SeqObj_ParentSequence) == seq;
+    }
+    s_known[seq] = found;
+    return found;
+}
+#endif
 
 std::string ShortName(uint8_t id) {
     const PortGame::SquadInfo* info = PortGame::Info(id);
@@ -119,6 +148,9 @@ std::string PortBorrow::StoryUseOf(APawn* pawn, bool withScene, bool* sceneOnly,
             if (!act || !eb.IsLiveObject(act) || eb.IsPendingKill(act)) continue;
             const char* cls = eb.Name(eb.ClassOf(act));
             if (const char* why = NoLendWhy(cls)) { skip(std::string(cls) + " (" + why + ")"); continue; }
+#if ME_GAME == 1
+            if (hub && InIdleStationLoop(act)) { skip(std::string(cls) + " (its idle loop in an action station)"); continue; }   // v0.21.315
+#endif
             std::string use = cls;
             if (eb.IsA(act, "SeqAct_Interp")) {
                 use = MatineeUse(act, objs);
@@ -271,7 +303,16 @@ void PortBorrow::HostTick(double now) {
         }
         if (!ignored.empty() && m_logged.size() < 200 && m_logged.insert("ignored: " + ignored).second)
             Log("PortBorrow: not lending " + eb.NameWithNumber(p) + " for " + ignored + "; Player " + std::to_string(s + 1) + " keeps control");
-        const bool inScene = hub ? HostSceneWith(p) : (HostInScene() || squad.HostSpecialMode() != 0);
+        // v0.21.287 (people session 19 Dec, #8: the post-beacon talk 303 lent Ashley, then gave her back whenever a node went to
+        // another speaker for 2 s, five times in 90 s; each give-back dropped the host's picks on that player's screen, whose copy
+        // stayed at entry 0 and soft-locked): a lend for a hub talk lasts while that talk runs, whoever speaks now
+        bool talkGoesOn = false;
+        if (hub && l.active && l.talkResRef) {
+            PortGame::ConvState hc;
+            talkGoesOn = PortGame::ReadConversation(hc) && hc.active && !hc.ended && !hc.ambient && hc.resRef == l.talkResRef;
+            if (!talkGoesOn) l.talkResRef = 0;
+        }
+        const bool inScene = hub ? (HostSceneWith(p) || talkGoesOn) : (HostInScene() || squad.HostSpecialMode() != 0);
         if (l.active) {
             // Never given back mid-scene. Outside one a lend ends 60 s after the last NEW story use (a Kismet action that
             // never finishes); a matinee that has the pawn now keeps it (ME3 v0.18.0: a chase restarted matinees for minutes).
@@ -304,6 +345,10 @@ void PortBorrow::HostTick(double now) {
         if (now - l.candidateSinceMs >= (sceneOnly ? kLendSceneAfterMs : kLendAfterMs)) {
             SetLend(s, true, use);
             l.candidate.clear();
+            l.talkResRef = 0;
+            PortGame::ConvState hc;
+            if (hub && use.find("conversation") != std::string::npos && PortGame::ReadConversation(hc) && hc.active && !hc.ended && !hc.ambient)
+                l.talkResRef = hc.resRef;   // v0.21.287
         }
     }
 }

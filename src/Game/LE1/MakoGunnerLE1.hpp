@@ -26,6 +26,8 @@ void Probe(const std::string& arg);
 double MsSinceHostInMako();
 // v0.21.203 (client): the players on foot while the host drives (bit = slot), from the host's last seat state
 uint32_t HostFootMask();
+// v0.21.275: a vehicle behaviour's health, maximum and shields (-1 where unread); false if its health can't be read
+bool ReadVehicleVitals(UObject* behavior, float& health, float& healthMax, float& shields);
 
 } // namespace MakoGunnerLE1
 } // namespace ME3Coop

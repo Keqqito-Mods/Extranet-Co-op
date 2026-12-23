@@ -388,6 +388,19 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         if (s_logs++ < 10) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (it kept taking the squadmate we control)");
         return false;
     }
+    // v0.21.103 (me3-qa 003258/003263, Tuchanka's wormsign radio stopped after its first node here): our own
+    // BioSeqAct_InterruptAmbientConversation whose chain starts a conversation op the host's start already began here (in the
+    // last 10 s) would end that conversation; its script is skipped, its output still fires (the start then meets the running
+    // conversation, as on the host's screen where the interrupt runs first).
+    if (NetManager::Get().IsClient() && InMission() && IsA(op, "BioSeqAct_InterruptAmbientConversation")) {
+        if (UObject* talk = CutsceneWatch::Get().HostTalkStartedFrom(op, NowMs(), 10000.0)) {
+            static int s_logs = 0;
+            if (s_logs++ < 30)
+                Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (its chain starts " + FullPath(talk, 10) +
+                    ", which the host's start already began here; it would end that conversation)");
+            return false;
+        }
+    }
     // v0.18.99 (QA 000949): a mirrored event of ours that runs past the host's count is logged (diagnostic)
     if (NetManager::Get().IsClient() && IsA(op, "SequenceEvent")) KismetSync::Get().OnEventActivated(op);
     // v0.18.92 (C2): in a mission our checks and random picks take the host's outputs (false = the script skipped)
@@ -629,7 +642,8 @@ bool EngineBridge::IsDead(const APawn* p) const {
 // back with Resurrect; MP uses bIsDowned.
 bool EngineBridge::IsDownOrDead(APawn* p) {
     if (!p) return false;
-    if (Field<uint32_t>(p, BioPawn_FlagsE20) & (BioPawn_bIsDead | BioPawn_bIsDowned)) return true;
+    // v0.21.89: the BioPawn flags only on a BioPawn (the host's PlayerPawn can be a mounted gun, me3-qa 003134)
+    if (IsA(p, "BioPawn") && (Field<uint32_t>(p, BioPawn_FlagsE20) & (BioPawn_bIsDead | BioPawn_bIsDowned))) return true;
     Parms::BoolReturn r{ 0 };
     if (Call(p, "IsDead", "Pawn", &r) && r.ReturnValue) return true;
     const float h = GetHealth(p);
@@ -666,8 +680,10 @@ bool EngineBridge::IsCombatMissionMap(const std::string& mapName) {
     std::string lower = mapName;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
     if (!(lower.rfind("biop_", 0) == 0 || lower.rfind("biod_", 0) == 0)) return false;
+    // v0.21.141 (me3-qa 003693): BioP_SPNov is out of this list. It is a combat map (its Main_Sequence runs
+    // SFXSeqAct_ForceCombatOn, BioP_SPNov.txt; 13+ Cerberus in 003687), so the enemy sync was off there.
     static const char* nonCombat[] = { "biop_nor", "biod_nor", "biop_cithub", "biod_cithub", "biop_citprs", "biop_citapt", "biod_citapt",
-                                       "biop_char", "biop_entry", "entrymenu", "biop_start", "biop_spnov" };
+                                       "biop_char", "biop_entry", "entrymenu", "biop_start" };
     for (const char* n : nonCombat) if (lower.rfind(n, 0) == 0) return false;
     return true;
 }

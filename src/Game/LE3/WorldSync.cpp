@@ -104,13 +104,27 @@ void WorldSync::Initialize() {
         memcpy(&m_remoteDialogue, d, sizeof(m_remoteDialogue));
         m_remoteDialogueMs = EngineBridge::NowMs();   // v0.15.1: the vote countdown runs on from here between resends
         // v0.18.8 (R2): the host's path through its conversation (states are sent on every change)
-        if (!m_remoteDialogue.active) { m_trailResRef = 0; m_hostTrail.clear(); }
+        if (!m_remoteDialogue.active) { m_trailResRef = 0; m_hostTrail.clear(); m_hostTrailMs.clear(); m_hostTrailLeftMs.clear(); m_hostTrailLineEndMs.clear(); }
         else {
-            if (m_remoteDialogue.conversationResRef != m_trailResRef) { m_trailResRef = m_remoteDialogue.conversationResRef; m_hostTrail.clear(); }
+            if (m_remoteDialogue.conversationResRef != m_trailResRef) { m_trailResRef = m_remoteDialogue.conversationResRef; m_hostTrail.clear(); m_hostTrailMs.clear(); m_hostTrailLeftMs.clear(); m_hostTrailLineEndMs.clear(); }
             const int32_t e = m_remoteDialogue.currentEntry;
+            // v0.21.110 (me3-qa 003320): Shepard's lines are replies, and while one plays the entry is -1; the time an entry was
+            // left is when the entry changed at all, not when the next entry came (that included the reply's whole line)
+            if (!m_hostTrail.empty() && e != m_hostTrail.back() && m_hostTrailLeftMs.back() < 0) m_hostTrailLeftMs.back() = m_remoteDialogueMs;
+            // v0.21.112 (me3-qa 003331: the entry stays the same while Shepard's reply plays, so an entry's time held the
+            // reply too): the host's own line on an entry ends when its subtitle first changes (the host resends on every change)
+            const std::string sub = SafeString(m_remoteDialogue.subtitle);
+            if (!m_hostTrail.empty() && e != m_hostTrail.back() && m_hostTrailLineEndMs.back() < 0) m_hostTrailLineEndMs.back() = m_remoteDialogueMs;
             if (e >= 0 && (m_hostTrail.empty() || m_hostTrail.back() != e)) {
                 m_hostTrail.push_back(e);
-                if (m_hostTrail.size() > 128) m_hostTrail.erase(m_hostTrail.begin());
+                m_hostTrailMs.push_back(m_remoteDialogueMs);
+                m_hostTrailLeftMs.push_back(-1.0);
+                m_hostTrailLineEndMs.push_back(-1.0);
+                m_hostLineText = sub;
+                if (m_hostTrail.size() > 128) { m_hostTrail.erase(m_hostTrail.begin()); m_hostTrailMs.erase(m_hostTrailMs.begin()); m_hostTrailLeftMs.erase(m_hostTrailLeftMs.begin()); m_hostTrailLineEndMs.erase(m_hostTrailLineEndMs.begin()); }
+            } else if (e >= 0 && !m_hostTrail.empty() && m_hostTrail.back() == e) {
+                if (m_remoteDialogueMs - m_hostTrailMs.back() < kLineTextSettleMs) m_hostLineText = sub;
+                else if (m_hostTrailLineEndMs.back() < 0 && sub != m_hostLineText) m_hostTrailLineEndMs.back() = m_remoteDialogueMs;
             }
         }
     });
@@ -387,6 +401,31 @@ void WorldSync::SendStreamStates(uint8_t toSlot, bool force) {
     else NetManager::Get().SendToSlot(toSlot, CH_WORLD, p, true);
 }
 
+// v0.21.140 (me2-code's ME2 v0.21.193, 003660: a client standing in a stream trigger kept the atrium after the host's chain
+// had set new names): BioSeqAct_SetStreamingState.Activated is SetState then the native RetouchTriggers (ME3 SFXGame.txt
+// #18316); our names followed the host's but no trigger picked again until it was touched anew. Called on any live op of
+// that class in our world (it takes no parameters and writes nothing to the op).
+static std::string RetouchStreamTriggers() {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* cls = eb.FindClass("BioSeqAct_SetStreamingState");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data || !eb.WorldInfo()) return "no BioSeqAct_SetStreamingState class or world";
+    static UObject* s_op = nullptr;
+    static uint64_t s_epoch = 0;
+    if (s_epoch != eb.WorldEpoch() || !s_op || !eb.IsLiveObject(s_op) || !eb.IsA(s_op, cls)) {
+        s_op = nullptr;
+        s_epoch = eb.WorldEpoch();
+        for (int32_t i = 0; i < objs->Count && !s_op; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+            if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            s_op = o;
+        }
+    }
+    if (!s_op) return "no BioSeqAct_SetStreamingState op in this world";
+    return eb.Call(s_op, "RetouchTriggers", "BioSeqAct_SetStreamingState", nullptr) ? std::string() : "the RetouchTriggers call failed";
+}
+
 void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     // the same rule as the skipped SetStreamingState ops: in a settled mission with streaming sync on, the host's names win
@@ -406,6 +445,7 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         m_streamStatesRecvHash = h;
     }
     std::string changes;
+    bool changed = false;   // v0.21.140: a name really changed here (not only "no such name" notes)
     std::vector<bool> seen(static_cast<size_t>(count), false);
     auto& states = Field<TArray<uint8_t>>(wi, BioWorldInfo_WorldStreamingStates);
     const int n = states.Data ? std::min(states.Count, 256) : 0;
@@ -422,6 +462,7 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         if (want == ours) continue;
         flags = want ? (flags | 1u) : (flags & ~1u);
         changes += " " + name + (want ? "(on)" : "(off)");
+        changed = true;
     }
     for (int k = 0; k < count; ++k) {
         if (seen[static_cast<size_t>(k)] || !((p.enabledBits >> k) & 1u)) continue;
@@ -440,12 +481,16 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         }
         Parms::SetStreamingState s{ fn, 1u };
         const bool ok = eb.Call(wi, "SetStreamingState", "BioWorldInfo", &s);
+        if (ok) changed = true;
         changes += " " + name + (ok ? "(added, on" : "(SetStreamingState FAILED") +
                    (from.empty() ? std::string(")") : "; FindName missed it, the name from " + from + ")");
     }
+    // v0.21.140: as the host's op does after its name change, the triggers we stand in pick again now
+    const std::string retouch = changed ? RetouchStreamTriggers() : std::string();
     if (!changes.empty() && m_streamStateLogs < 40) {
         ++m_streamStateLogs;
-        Log("WorldSync: our streaming states set as the host's (our stream triggers now pick its states):" + changes);
+        Log("WorldSync: our streaming states set as the host's (our stream triggers now pick its states):" + changes +
+            (!changed ? std::string() : retouch.empty() ? std::string("; triggers retouched") : "; no retouch: " + retouch));
     }
 }
 
@@ -943,7 +988,7 @@ void WorldSync::PollHostReplies() {
             list += (i ? " " : "") + std::to_string(avail.Data[i]) + ":" + std::to_string(ReplyNodeOf(replies, avail.Data[i]));
         if (list.empty()) list = std::to_string(wheel) + " in the entry's list";
         Log("WorldSync: host conversation " + std::to_string(resRef) + " entry " + std::to_string(entry) +
-            " offers replies [" + list + "]");
+            " offers replies [" + list + "] (current reply " + std::to_string(reply) + ")");
     }
     // v0.8.0 item 23: mid-line Paragon/Renegade interrupts (no wheel). The wheel GUI's SelectInterrupt
     // never reaches ProcessEvent, so poll m_tInterruptInfo: the prompt showing (bEnabled), then taken
@@ -968,7 +1013,17 @@ void WorldSync::PollHostReplies() {
     }
     m_hostInterruptTaken = iTaken;
 
-    if (reply == m_hostLastReply) return;
+    // v0.21.148 (003786, 003787, 003791, conversation 6242): picking reply node 0 on a talk's first wheel sent nothing, because the
+    // current reply already was 0, and the next line's own reply (node 2) went out as this wheel's pick; the client hung in the talk.
+    // A reply selected on the armed wheel that is the current one is a pick even when the number didn't change.
+    bool sameNodePicked = false;
+    if (reply >= 0 && reply == m_hostLastReply && m_hostWheelEntry >= 0 && entry == m_hostWheelEntry) {
+        const int32_t sel = Field<int32_t>(ctrl, ConvController_SelectedReply);
+        const bool haveList = avail.Data && avail.Count > 0;   // the selection is the position in the wheel's list
+        sameNodePicked = sel >= 0 && (!haveList || sel < avail.Count) && ReplyNodeOf(replies, haveList ? avail.Data[sel] : sel) == reply;
+        if (sameNodePicked) Log("WorldSync: the host picked reply node " + std::to_string(reply) + ", which was the current one already");
+    }
+    if (reply == m_hostLastReply && !sameNodePicked) return;
     m_hostLastReply = reply;
     if (reply < 0 || m_hostWheelEntry < 0) return;
     DialogueChoicePacket p{};
@@ -1056,7 +1111,24 @@ void WorldSync::ApplyDialogueChoices(double now) {
                 // Not on our wheel (yet). Interrupt replies are taken with SelectInterruption.
                 Parms::BoolReturn r{ 0 };
                 eb.Call(ctrl, "SelectInterruption", "BioConversationController", &r);
-                if (r.ReturnValue || ++it->tries >= 40) {
+                ++it->tries;
+                // v0.21.148 (003791): dropping it left our wheel open for good (hidden, no clicks), and us in the talk after the host's
+                // had ended. The host's game decides what the talk changes, so after 10 s our copy goes on with its first reply.
+                if (!r.ReturnValue && it->tries >= 40 && WheelOpen(ctrl)) {
+                    int first = 0;
+                    while (first < avail.Count && avail.Data[first] < 0) ++first;
+                    Parms::QueueReply fq{ first, 0 };
+                    eb.Call(ctrl, "QueueReply", "BioConversationController", &fq);
+                    Parms::BoolReturn fs{ 0 };
+                    if (fq.ReturnValue) eb.Call(ctrl, "SkipNode", "BioConversationController", &fs);
+                    snprintf(line, sizeof(line), "WorldSync: host choice #%u (conversation %d entry %d, reply node %d): not on our wheel [%s]; going on with our reply %d: %s",
+                             p.seq, resRef, entry, p.reply, seen.c_str(), first, fq.ReturnValue ? "queued here" : "refused here");
+                    Log(line);
+                    m_appliedCtrl = ctrl; m_appliedResRef = resRef; m_appliedEntry = entry; m_appliedMs = now;
+                    m_choices.erase(it);
+                    return;
+                }
+                if (r.ReturnValue || it->tries >= 40) {
                     snprintf(line, sizeof(line), "WorldSync: host choice #%u (conversation %d entry %d, reply node %d): %s; wheel [%s]",
                              p.seq, resRef, entry, p.reply, r.ReturnValue ? "taken as an interrupt here" : "not on our wheel, dropped",
                              seen.c_str());
@@ -1146,21 +1218,87 @@ void WorldSync::ApplyDialogueChoices(double now) {
 // 300 ms. Wheels aren't skipped: the host's queued choice answers them (ApplyDialogueChoices), and the subtitles are
 // our own playback again once we are within a line.
 void WorldSync::CatchUpConversation(double now) {
-    if (!NetManager::Get().IsClient() || !GameState::Get().Settings().dialogueMirror.load() || m_hostTrail.size() < 3) return;
+    if (!NetManager::Get().IsClient() || !GameState::Get().Settings().dialogueMirror.load()) return;
     UObject* ctrl = LocalFullConversation();
-    if (!ctrl || ConversationResRef(ctrl) != m_trailResRef) return;
-    if (ctrl != m_catchCtrl) { m_catchCtrl = ctrl; m_catchSkips = 0; m_catchNextMs = 0; m_catchLongLogged = false; m_catchLastHow.clear(); }
-    if (now < m_catchNextMs || m_catchSkips >= 60) return;
+    if (!ctrl) return;
+    // v0.21.112 (me3-qa 003331: our line 0 "lasted 5.3 s" though it played 18.5 s): our entry's clock started only once the
+    // host's trail had two entries; it starts with the conversation now
+    if (ctrl != m_catchCtrl) { m_catchCtrl = ctrl; m_catchSkips = 0; m_catchNextMs = 0; m_catchLongLogged = false; m_catchLastHow.clear(); m_lagEntry = -1; m_lagSkipped = -1; m_lagLogs = 0; m_lagLineEndMs = -1.0; m_lagLineSkipped = false; m_lagLineText.clear(); }
+    const bool sameConv = !m_hostTrail.empty() && ConversationResRef(ctrl) == m_trailResRef;
     const int32_t ours = Field<int32_t>(ctrl, ConvController_CurrentEntry);
+    const std::string ourSub = EngineBridge::FStringToUtf8(Field<FStringRaw>(ctrl, ConvController_SubTitle));
+    if (ours != m_lagEntry) {
+        // v0.21.111 (me3-qa 003324: the line-lag skip still never fired): say how long each of our lines lasted and what we
+        // know of the host's time on it (diagnostic, 80 lines per conversation)
+        if (m_lagEntry >= 0 && m_lagLogs < 80 && sameConv) {
+            ++m_lagLogs;
+            int at = -1;
+            for (int i = static_cast<int>(m_hostTrail.size()) - 1; i >= 0; --i) if (m_hostTrail[i] == m_lagEntry) { at = i; break; }
+            auto& av = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
+            char line[260];
+            if (at < 0) snprintf(line, sizeof(line), "WorldSync: our line %d lasted %.1f s; not on the host's trail (%d entries, last %d); %d replies now",
+                                 m_lagEntry, (now - m_lagEntryMs) / 1000.0, static_cast<int>(m_hostTrail.size()), m_hostTrail.empty() ? -1 : m_hostTrail.back(), av.Data ? av.Count : 0);
+            else {
+                const double hostLine = (static_cast<size_t>(at) < m_hostTrailLineEndMs.size() && m_hostTrailLineEndMs[at] >= 0)
+                                            ? (m_hostTrailLineEndMs[at] - m_hostTrailMs[at]) / 1000.0 : -1.0;
+                snprintf(line, sizeof(line), "WorldSync: our line %d lasted %.1f s (its own line %.1f s); the host's %s (its own line %.1f s) (trail %d of %d); now at %d, %d replies",
+                         m_lagEntry, (now - m_lagEntryMs) / 1000.0, ((m_lagLineEndMs >= 0 ? m_lagLineEndMs : now) - m_lagEntryMs) / 1000.0,
+                         (static_cast<size_t>(at) < m_hostTrailLeftMs.size() && m_hostTrailLeftMs[at] >= 0)
+                             ? (std::to_string((m_hostTrailLeftMs[at] - m_hostTrailMs[at]) / 1000.0).substr(0, 4) + " s").c_str() : "is still on it",
+                         hostLine, at, static_cast<int>(m_hostTrail.size()), ours, av.Data ? av.Count : 0);
+            }
+            Log(line);
+        }
+        m_lagEntry = ours; m_lagEntryMs = now;
+        m_lagLineText = ourSub; m_lagLineEndMs = -1.0; m_lagLineSkipped = false;
+    } else if (now - m_lagEntryMs < kLineTextSettleMs) m_lagLineText = ourSub;
+    else if (m_lagLineEndMs < 0 && ourSub != m_lagLineText) m_lagLineEndMs = now;
+    if (!sameConv) return;
+    if (now < m_catchNextMs || m_catchSkips >= 60) return;
     if (ours < 0) return;
     int at = -1;
     for (int i = static_cast<int>(m_hostTrail.size()) - 1; i >= 0; --i) if (m_hostTrail[i] == ours) { at = i; break; }
     const int behind = at < 0 ? 0 : static_cast<int>(m_hostTrail.size()) - 1 - at;
+    auto& avail = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
+    // a wheel: the host's choice answers it. v0.21.111: a line whose wheel isn't open yet can still be a line the host skipped
+    const bool wheelish = avail.Data && avail.Count >= 2;
+    if (wheelish && WheelOpen(ctrl)) return;
+    // v0.21.109 (me3-qa 003316, kro002_mordin_goodbye_m_d): the host skipped its first line 2 s in; ours played it in full and
+    // stayed one line (~6.9 s) behind to the end, and the host's next conversation cut our last line. One or two lines behind
+    // still plays on (H7), but a line we have played 1.5 s longer than the host did is one the host skipped: skip it once.
+    // v0.21.110 (me3-qa 003320: it never fired): the host's time on the line ends when it left the entry (m_hostTrailLeftMs),
+    // also while it plays Shepard's reply after it (entry -1, so 0 lines behind)
+    // v0.21.112 (me3-qa 003331: the host skipped Mordin's first line 4 s in; an entry's time also holds Shepard's reply, so ours
+    // was never "too long" by the entry): while our entry's own line still plays, one the host's own line ended 1 s sooner skips
+    bool lineSkip = false;
+    if (behind < kCatchUpLines && at >= 0 && !m_lagLineSkipped && m_lagLineEndMs < 0 &&
+        static_cast<size_t>(at) < m_hostTrailLineEndMs.size() && m_hostTrailLineEndMs[at] >= 0) {
+        const double hostLine = m_hostTrailLineEndMs[at] - m_hostTrailMs[at];
+        if (hostLine >= 0.0 && now - m_lagEntryMs > hostLine + kOwnLineSlackMs) {
+            lineSkip = true;
+            m_lagLineSkipped = true;
+            char line[200];
+            snprintf(line, sizeof(line), "WorldSync: the host's own line on entry %d ended after %.1f s and ours is %.1f s in (%d of its lines behind): skipping it here",
+                     ours, hostLine / 1000.0, (now - m_lagEntryMs) / 1000.0, behind);
+            Log(line);
+        }
+    }
+    bool lagSkip = false;
+    if (!lineSkip && behind < kCatchUpLines && at >= 0 && static_cast<size_t>(at) < m_hostTrailLeftMs.size() && m_hostTrailLeftMs[at] >= 0 &&
+        m_lagSkipped != ours) {
+        const double hostOn = m_hostTrailLeftMs[at] - m_hostTrailMs[at];
+        lagSkip = hostOn >= 0.0 && now - m_lagEntryMs > hostOn + kLineLagSlackMs;
+        if (lagSkip) {
+            m_lagSkipped = ours;
+            char line[200];
+            snprintf(line, sizeof(line), "WorldSync: the host left its line %d after %.1f s and we are %.1f s into ours (%d of its lines behind): skipping it here",
+                     ours, hostOn / 1000.0, (now - m_lagEntryMs) / 1000.0, behind);
+            Log(line);
+        }
+    }
     // v0.18.34 (WORKLIST_2026-10-31 H7, 30 Oct: after a rejoin both clients stayed exactly 2 of the host's lines behind and
     // skipped 11 lines in 4 s, so the talk never played for them): two lines behind plays on; only three or more skip
-    if (behind < kCatchUpLines) return;
-    auto& avail = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
-    if (avail.Data && avail.Count >= 2) return;            // a wheel: the host's choice answers it
+    if (!lagSkip && !lineSkip && (m_hostTrail.size() < 2 || behind < kCatchUpLines || wheelish)) return;
     m_catchNextMs = now + 300.0;
     EngineBridge& eb = EngineBridge::Get();
     Parms::BoolReturn sk{ 0 };
@@ -2388,6 +2526,9 @@ void WorldSync::OnSessionEnded() {
     m_remoteDialogue = DialogueStatePacket{};
     m_trailResRef = 0;
     m_hostTrail.clear();
+    m_hostTrailMs.clear();
+    m_hostTrailLeftMs.clear();
+    m_hostTrailLineEndMs.clear();
     m_choices.clear();
     m_appliedCtrl = nullptr;
     KeepWorldRunning(false);

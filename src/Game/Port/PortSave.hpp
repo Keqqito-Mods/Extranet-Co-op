@@ -58,10 +58,12 @@ public:
 
     // Client (game thread).
     void RequestHostSave(bool loadAfterDownload = false);   // true: load it as soon as it is written
-    void AwaitHostSave(const std::string& why);              // next host save: download + load (v0.4.4)
+    void AwaitHostSave(const std::string& why, bool fallBack = true);   // fallBack false (v0.21.203): never the host's last save instead
+                                                             //            // next host save: download + load (v0.4.4)
     bool AwaitingHostSave() const { return m_awaitingSave; }
     // Host (game thread): save as soon as the game allows it, so clients can load our state.
     void HostRequestSave(const std::string& why);
+    bool HostSaveWaiting() const { return m_saveWanted; }   // v0.21.143: a save for clients is asked for and not made yet
     void OnHostSaveAdvertised(const std::string& career, const std::string& file, uint32_t size, uint32_t ageSeconds);
     // Client (game thread), v0.6.0: the mod is about to change our world itself (load the host's save,
     // follow it, go to the menu). Any other load on a client is the player's own and gets resynced.
@@ -119,8 +121,13 @@ private:
     bool m_spotDone = true;
     const void* m_spotSaveObj = nullptr;
     std::string m_spotSaveName, m_spotLastMap;
+    // v0.21.294 (ME1, me1-qa 003580): before hosting, a save the game writes in this world is where it was made
+    uint64_t m_soloWatchEpoch = 0, m_soloWrite = 0, m_soloSettling = 0;
+    double m_soloPollMs = 0;
+    bool m_soloBaselined = false;
     bool m_joinHold = false, m_joinHoldChecked = false;
     bool m_joinHoldNearLogged = false;   // "already waits, keeps waiting" said once per request
+    bool m_joinTookLast = false;         // v0.21.192: the joiner took our last save (its fallback); no join hold after that
     // the levels visible in every 5 s sample since this world started are left out of the comparison (ME3 v0.18.18 N1)
     std::vector<std::string> m_alwaysVisible;
     bool m_alwaysSampled = false;
@@ -156,6 +163,11 @@ private:
     // Host: a save requested for clients (join, mission start).
     bool m_saveWanted = false;
     std::string m_saveWhy, m_saveReasonLogged;
+    bool m_followWaitTold = false;   // v0.21.142: clients told that a map follow waits past 10 min
+    // v0.21.145 (me2-qa 003297): our last save announced as made (kind Saved), and in which world and map
+    HostSaveInfo m_savedInfo;
+    uint64_t m_savedEpoch = 0;
+    std::string m_savedMap;
     const char* m_menuWaitTold = nullptr;   // v0.15.0: what we told clients while the host is at a menu (main menu, character creation)
     double m_saveWantedSinceMs = 0, m_lastSaveAttemptMs = 0;
     uint64_t m_saveWantedWrite = 0;
@@ -176,6 +188,9 @@ private:
     std::string m_sentKey[kMaxPlayers];   // host (v0.20.51): the save last sent to each player, and when
     double m_sentMs[kMaxPlayers] = {};
     void LoadCheckTick(double now);
+#if ME_GAME == 1
+    std::string m_lastLoadKey;   // v0.21.305: career/file|CRC of the host's save we last took to load
+#endif
     std::string m_loadingFile;   // the save the last load came from, for "Playing the host's save (...)"
     // v0.17.0 (P1.3, two-PC crash 22:22:25 during `open EntryMenu` after the host loaded AutoSave): the trip to the main
     // menu waits until the world is idle: settled, no level mid-load, no matinee playing, no possession change in the

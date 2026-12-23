@@ -29,6 +29,8 @@
 #include "SquadManager.hpp"
 #include "Gamepad.hpp"
 #include "CombatSync.hpp"
+#include "CutsceneWatch.hpp"
+#include "BodyProbe.hpp"
 
 namespace ME3Coop {
 
@@ -122,7 +124,7 @@ void SquadManager::EndReviveSession() {
 
 void SquadManager::HostDownedTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
-    APawn* shep = eb.PlayerPawn();
+    APawn* shep = HostShepardBody();             // v0.21.89: the gun's Driver while the host mans a mounted gun
     const bool armed = GameState::Get().Settings().hostRevive.load() && NetManager::Get().ConnectedClientCount() > 0 &&
                        eb.InMission() && shep && shep != m_killedPawn;
     if (m_min1Pawn && (m_min1Pawn != shep || !armed)) {
@@ -141,6 +143,18 @@ void SquadManager::HostDownedTick(double now) {
             Log("SquadManager: 1 s after the kill: Shepard's pawn is gone (death/reload flow)");
         }
     }
+    // v0.21.108 (me3-qa 003298/003302, Kill_Laser's KillPawn on Tuchanka's road): the game's own mission-failed screen came up
+    // while Shepard was down for the co-op revive; the bleed-out kept running under it (it 'killed' him 60 s in) and our input
+    // lock stayed on. The game has decided: the down ends where he lies (no stand-up) and no new down starts until the world
+    // changes (a reload resets m_killedPawn).
+    if (NetManager::Get().IsHost() && CutsceneWatch::Get().MissionFailedShown()) {
+        if (m_hostDowned) {
+            m_killedPawn = shep;
+            EndHostDowned("the game's mission-failed screen came up; the game's own Resume or Load follows", /*standUp=*/false);
+        }
+        m_reviverDistance = -1.0f;
+        return;
+    }
     if (!armed) {
         if (m_hostDowned) EndHostDowned("co-op revive off (no players / left the mission)");
         m_reviverDistance = -1.0f;
@@ -150,12 +164,26 @@ void SquadManager::HostDownedTick(double now) {
         eb.SetMin1Health(shep, true);
         m_min1Pawn = shep;
         Log("SquadManager: Shepard goes down instead of dying while players are connected (" + eb.NameWithNumber(shep) + ")");
+    } else if (!(Field<uint32_t>(shep, BioPawn_FlagsE1C) & BioPawn_bMin1Health)) {
+        // v0.21.129 (me3-qa 003524: "testgod off" cleared it, and the next hit killed him for real: the game's mission failed
+        // 3 s after the down): anything else that clears Shepard's min-1 health while we hold it, we set it again
+        eb.SetMin1Health(shep, true);
+        Log("SquadManager: Shepard's min-1 health was cleared by something else; set again (" + eb.NameWithNumber(shep) + ")");
     }
     if (now - m_lastHealthCheckMs < 100.0) return;
     m_lastHealthCheckMs = now;
     const float h = eb.GetHealth(shep);
     if (!m_hostDowned) {
         if (h < 0.0f || (h > kDownedHealth && !m_forceDown)) return;
+        // v0.21.134 (me3-qa 003559): under probe testgod a burst reached the 1-health floor before testgod's 250 ms refill,
+        // so Shepard went down and bled out mid-recipe; testgod means no down (downhost still forces one)
+        if (!m_forceDown && BodyProbe::Get().TestGodOn()) {
+            const float maxH = eb.GetMaxHealth(shep);
+            if (maxH > 0.0f) eb.SetHealth(shep, maxH);
+            static int s_testGodLogs = 0;
+            if (s_testGodLogs++ < 10) Log("SquadManager: Shepard reached the 1-health floor under probe testgod; refilled, not downed");
+            return;
+        }
         if (m_forceDown) { m_forceDown = false; eb.SetHealth(shep, 1.0f); Log("SquadManager: downhost probe: Shepard forced down"); }
         m_hostDowned = true;
         m_allDownSinceMs = 0;
@@ -190,10 +218,24 @@ void SquadManager::HostDownedTick(double now) {
     // Nearest co-op player still up (HUD), and whether anyone is.
     bool anyUp = false;
     float nearest = -1.0f;
+    // v0.21.145 (me3-qa 003770: Shepard went down 3 s after the only co-op player connected and died 4 s later, "everyone is
+    // down", before that player's world had loaded): a connected player with no squadmate here (still loading, or none claimed
+    // yet) isn't down, as in ME1/ME2 (PortRevive::AnyHelperUp). At most for the bleed-out time, 60 s when that is off.
+    const double joinWaitMs = (bleed > 0 ? bleed : 60) * 1000.0;
     for (uint8_t s = 1; s < kMaxPlayers; ++s) {
-        if (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s)) continue;
-        APawn* comp = FindCompanion(m_claims[s]);
-        if (!comp || eb.IsDownOrDead(comp)) continue;
+        if (!NetManager::Get().IsSlotReady(s)) continue;
+        APawn* comp = m_claims[s] == SquadmateID::None ? nullptr : FindCompanion(m_claims[s]);
+        if (!comp) {
+            if (now - m_downedSinceMs >= joinWaitMs) continue;
+            anyUp = true;
+            if (m_joinWaitLoggedMs != m_downedSinceMs) {
+                m_joinWaitLoggedMs = m_downedSinceMs;
+                Log("SquadManager: Player " + std::to_string(s + 1) + " has no squadmate here yet (loading in, or none claimed); Shepard waits for them (up to " +
+                    std::to_string(static_cast<int>(joinWaitMs / 1000.0)) + " s after going down)");
+            }
+            continue;
+        }
+        if (eb.IsDownOrDead(comp)) continue;
         anyUp = true;
         const float d = (eb.Location(comp) - eb.Location(shep)).Size();
         if (nearest < 0.0f || d < nearest) nearest = d;
@@ -230,6 +272,48 @@ void SquadManager::KillDownedShepard(APawn* shep, const char* why) {
     for (int hit = 0; hit < 3 && !eb.IsDead(shep); ++hit) {
         eb.ApplyDamage(shep, 1.0e6f, nullptr, "SFXDamageType_Suicide");
         state(hit == 0 ? "after the hit" : "after another hit");
+    }
+    // v0.21.114 (me3-qa 003337, Tuchanka's boss arena: three hits left him at 1 health and he stood up at 100, a free revive):
+    // the game's damage gate was shut (BioPawn.ModifyDamage: god mode, plot protection, bCanBeDamaged off, a neutral zone).
+    // Say which, open it for the hit, then BioPawn.Died directly (the first sends him to 'Downed', the second is permanent).
+    if (!eb.IsDead(shep)) {
+        UObject* ctrl = Field<UObject*>(shep, Pawn_Controller);
+        if (ctrl && !(eb.IsLiveObject(ctrl) && eb.IsA(ctrl, "Controller"))) ctrl = nullptr;
+        UObject* vol = Field<UObject*>(shep, Actor_PhysicsVolume);
+        if (vol && !(eb.IsLiveObject(vol) && eb.IsA(vol, "PhysicsVolume"))) vol = nullptr;
+        uint32_t& pf = Field<uint32_t>(shep, BioPawn_FlagsE1C);
+        uint32_t& af = Field<uint32_t>(shep, Actor_Flags260);
+        const bool god = ctrl && (Field<uint32_t>(ctrl, Controller_Flags47C) & Controller_bGodMode);
+        const bool plot = (pf & BioPawn_bPlotProtected) != 0;
+        const bool noDmg = !(af & Actor_bCanBeDamaged);
+        const bool neutral = vol && (Field<uint32_t>(vol, PhysicsVolume_Flags300) & PhysicsVolume_bNeutralZone);
+        Log(std::string("SquadManager: kill (") + why + "): the hits did nothing; the game's damage gate: god mode " + (god ? "on" : "off") +
+            ", plot protected " + (plot ? "yes" : "no") + ", can be damaged " + (noDmg ? "no" : "yes") + ", neutral zone " +
+            (neutral ? "yes (" + eb.NameWithNumber(vol) + ")" : std::string("no")));
+        if (god) Field<uint32_t>(ctrl, Controller_Flags47C) &= ~Controller_bGodMode;
+        if (plot) pf &= ~BioPawn_bPlotProtected;
+        if (noDmg) af |= Actor_bCanBeDamaged;
+        if (god || plot || noDmg) {
+            eb.ApplyDamage(shep, 1.0e6f, nullptr, "SFXDamageType_Suicide");
+            state("after the hit with the gate open");
+        }
+        for (int i = 0; i < 2 && !eb.IsDead(shep); ++i) {
+            struct { Parms::Died d; uint8_t locals[0x20]; } buf{};   // Died's locals follow (as BodyProbe's downcopy)
+            buf.d.DamageType = eb.FindClass("SFXDamageType_Suicide");
+            if (!buf.d.DamageType) buf.d.DamageType = eb.FindClass("SFXDamageType");
+            const FVector at = eb.Location(shep);
+            buf.d.HitLocation = { at.X, at.Y, at.Z };
+            eb.SetHealth(shep, 0.0f);
+            const bool ok = eb.Call(shep, "Died", "BioPawn", &buf);
+            state(!ok ? "BioPawn.Died NOT called" : i == 0 ? "after BioPawn.Died" : "after BioPawn.Died again");
+        }
+        if (!eb.IsDead(shep)) {   // still alive: the gate as it was, and a living pawn not at 0 health
+            if (god) Field<uint32_t>(ctrl, Controller_Flags47C) |= Controller_bGodMode;
+            if (plot) pf |= BioPawn_bPlotProtected;
+            if (noDmg) af &= ~Actor_bCanBeDamaged;
+            if (eb.GetHealth(shep) < 1.0f) eb.SetHealth(shep, 1.0f);
+            Log(std::string("SquadManager: kill (") + why + "): Shepard is still alive; the gate is as it was");
+        }
     }
     EndHostDowned(why, /*standUp=*/false);      // he stays where he fell; the game's death flow takes over
     m_killCheckAtMs = EngineBridge::NowMs() + 1000.0;

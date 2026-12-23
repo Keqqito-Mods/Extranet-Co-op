@@ -26,6 +26,8 @@ public:
     static PlotSync& Get();
     void Initialize();
     void Tick();
+    void ProbeGateHold(const std::string& args);   // v0.21.151: gatehold [on|off]
+    void ReleaseGates(const std::string& opPath);  // v0.21.150: this op's level: its held bools go in now (its gates close)
     void OnSessionEnded();
     void ProbeStatus();                            // plotsync: table sizes, sent/applied counts
     void ProbeSet(const std::string& args);        // plotset bool|int|float <index> <value>: change our own table (host test)
@@ -47,6 +49,16 @@ private:
     void Flush(uint8_t kind, std::vector<PlotEntry>& entries, uint8_t toSlot);
     void Apply(const PlotDeltaPacket& p);
     void ApplyWords(const PlotBoolWordsPacket& p);
+
+    // v0.21.150 (me3-qa 003805, Leviathan's dive): the host's run-once gate (REF_Save_Actions) sets its plot bool as it runs; when that
+    // bool reached us before our own copy of the gate asked, ours answered "has run before" and its chain (our Atlas, the fade back
+    // from black) never ran. Such a bool waits until our own gate has set it, 5 s after its level shows here at most (15 s in all).
+    struct GateHeld { int32_t index; std::string level, target; double sinceMs, shownMs; };
+    std::vector<GateHeld> m_gateHeld;
+    bool m_gateHoldOn = true;                      // v0.21.151: PlotSync.cpp kGateHoldDefault
+    uint64_t m_gateEpoch = 0;
+    bool HoldForGate(int32_t index);
+    void GateTick(double now);
 
     // Host baseline (re-taken on every new world).
     std::vector<uint32_t> m_words;

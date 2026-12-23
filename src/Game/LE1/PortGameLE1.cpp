@@ -20,6 +20,7 @@
 #include "Stage1Probe.hpp"
 #include "StoreLE1.hpp"
 #include "MedigelLE1.hpp"
+#include "GrenadeLE1.hpp"
 #include "HudArcLE1.hpp"
 #include "DownPoseLE1.hpp"
 #include "MakoGunnerLE1.hpp"
@@ -138,6 +139,7 @@ bool s_hostBodyShown = false;
 UObject* s_hostBodyLitBy = nullptr;
 double s_hostBodyNextTryMs = 0, s_hostBodyNextLightMs = 0;
 int s_hostBodyTries = 0;
+int s_hostBodyFaceTries = 0;
 }
 
 static bool HostBodyLive() {
@@ -150,6 +152,30 @@ static bool HostBodyLive() {
 
 APawn* HostBody() { return HostBodyLive() ? s_hostBody : nullptr; }
 bool IsBriefingLevel(const std::string&) { return false; }   // v0.19.67 (ME2 Code): ME2 only for now (ME3 v0.18.57 X1); ME1 Code decides
+
+// v0.21.311 (me1-qa 003701: the host's body had the default male Shepard's head beside our custom one): the actor type carries no custom
+// head. SFXSaveGame.LoadAppearance (#29297) puts it in m_oAppearanceType.m_oMorphFace, one package object (BIOG_MORPH_FACE.Player_Base_*)
+// that any pawn may point to; our Shepard loaded the host's save, so the body takes ours.
+static UObject* AppearanceOf(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = (pawn && eb.IsLiveObject(pawn) && eb.IsA(pawn, "BioPawn")) ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioPawnBehavior")) return nullptr;
+    UObject* look = Field<UObject*>(beh, BioActorBehavior_AppearanceType);
+    return (look && eb.IsLiveObject(look) && eb.IsA(look, "BioInterface_Appearance")) ? look : nullptr;
+}
+// true when the body took a head it hadn't: its look must be made again
+static bool TakeFace(APawn* body, APawn* shepard) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!body || !shepard || body == shepard) return false;
+    UObject* to = AppearanceOf(body);
+    UObject* from = AppearanceOf(shepard);
+    if (!to || !from || to == from || eb.ClassOf(body) != eb.ClassOf(shepard)) return false;
+    UObject* face = Field<UObject*>(from, Appearance_MorphFace);
+    if (!face || !eb.IsLiveObject(face) || !eb.IsA(face, "BioMorphFace") || Field<UObject*>(to, Appearance_MorphFace) == face) return false;
+    Field<UObject*>(to, Appearance_MorphFace) = face;
+    Log("PortGame: host body: " + eb.NameWithNumber(body) + " takes our Shepard's custom head (" + eb.Name(face) + ")");
+    return true;
+}
 
 static APawn* SpawnHostBody(APawn* me, const FVector& pos, const FRotator& rot) {
     EngineBridge& eb = EngineBridge::Get();
@@ -170,6 +196,7 @@ static APawn* SpawnHostBody(APawn* me, const FVector& pos, const FRotator& rot) 
     uint32_t& cf = Field<uint32_t>(body, Pawn_PickupFlags);
     cf = (cf & ~Pawn_bIsFemale) | (Field<uint32_t>(me, Pawn_PickupFlags) & Pawn_bIsFemale);
     UObject* beh = eb.IsA(body, "BioPawn") ? Field<UObject*>(body, BioPawn_Behavior) : nullptr;
+    TakeFace(body, me);
     if (beh && eb.IsA(beh, "BioPawnBehavior")) eb.Call(beh, "ForceAppearanceUpdate", "BioPawnBehavior", nullptr);
     Field<FNameRaw>(body, Actor_Tag) = Field<FNameRaw>(eb.ClassOf(body), Object_Name);   // not our Shepard's tag
     Parms::SetCollision sc{ 0u, 0u, 0u };
@@ -235,7 +262,7 @@ void HostBodyTick(bool want, const FVector& pos, const FRotator& rot, const FVec
         s_hostBodyNextTryMs = now + 10000.0;
         s_hostBody = SpawnHostBody(me, pos, rot);
         s_hostBodyEpoch = eb.WorldEpoch();
-        s_hostBodyShown = false; s_hostBodyLitBy = nullptr; s_hostBodyNextLightMs = 0;
+        s_hostBodyShown = false; s_hostBodyLitBy = nullptr; s_hostBodyNextLightMs = 0; s_hostBodyFaceTries = 0;
         if (!s_hostBody) { if (s_hostBodyTries >= 3) Log("PortGame: host body: 3 spawns failed in this world; no host body"); return; }
     }
     if (!s_hostBodyShown) {
@@ -244,7 +271,15 @@ void HostBodyTick(bool want, const FVector& pos, const FRotator& rot, const FVec
         s_hostBodyShown = true;
         Log("PortGame: host body: shown");
     }
-    if (now >= s_hostBodyNextLightMs) { s_hostBodyNextLightMs = now + 1000.0; LightHostBody(lightFrom); }
+    if (now >= s_hostBodyNextLightMs) {
+        s_hostBodyNextLightMs = now + 1000.0;
+        // v0.21.311: our Shepard's head can come after the body (its save's look is read after the spawn)
+        if (s_hostBodyFaceTries < 3 && TakeFace(s_hostBody, PortSquad::Get().LocalShepard())) {
+            ++s_hostBodyFaceTries;
+            eb.Call(Field<UObject*>(s_hostBody, BioPawn_Behavior), "ForceAppearanceUpdate", "BioPawnBehavior", nullptr);
+        }
+        LightHostBody(lightFrom);
+    }
     eb.ApplyPuppetTransform(s_hostBody, pos, rot, vel);
 }
 
@@ -1706,9 +1741,24 @@ bool SetDoorState(AActor* door, uint8_t state) {
 
 // ---- Streaming states (v0.20.75, census C: me2-code's PortWorld sends the host's on-states; ME1 registers its offsets) -----
 // ME1 has no BioWorldInfo.SetStreamingState, so `add` is null: a name new to our list is only logged (PortWorld).
+// v0.21.307 (after me2-code's v0.21.193, me2-qa 003660): the rest of what the host's op does. ME1's BioSeqAct_SetStreamingState.Activated
+// (SFXGame.txt #19219) calls BioTriggerStream.Retouch (#24323, native, no parameters) on the first trigger of the world after the name
+// change, so a trigger our pawn already stands in picks again by the new names.
+static std::string RetouchStreamTriggersLE1() {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* cls = eb.FindClass("BioTriggerStream");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data || !eb.WorldInfo()) return "no BioTriggerStream class or world";
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || Field<void*>(o, Object_Class) != cls || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        return eb.Call(o, "Retouch", "BioTriggerStream", nullptr) ? std::string() : "the Retouch call failed";
+    }
+    return "no BioTriggerStream in this world";
+}
 static const PortGame::StreamStateSupport kStreamStatesLE1{ BioWorldInfo_WorldStreamingStates, WorldStreamingState_Size,
     WorldStreamingState_Name, WorldStreamingState_Flags, BioTriggerStream_StreamingStates, BioStreamingState_Size,
-    BioStreamingState_StateName, nullptr };
+    BioStreamingState_StateName, nullptr, &RetouchStreamTriggersLE1 };
 static const bool s_streamStatesRegistered = (PortGame::RegisterStreamStateSupport(&kStreamStatesLE1), true);
 
 // ---- Plot (G7: m_oGlobalVariables 0xAFC, plain arrays) ----------------------------------------------------------------
@@ -1840,6 +1890,103 @@ static void PossessedDrawTick() {
     if (s_drawLogged < 20 && ++s_drawLogged)
         Log("PortGameLE1: fire held with " + eb.NameWithNumber(pawn) + "'s weapon away: DrawPrimaryWeapon (before: " + before + "; after: " +
             FireStateLE1(pawn) + ")");
+}
+
+// v0.21.264 (me1-qa 003193, A263-2: a client riding the Normandy lift lost its own Kaidan from view within 3 s): the actor rode down
+// (physics None, no base) but every mesh's bounds and bones stayed up the shaft (dz 576-629), so the meshes were culled, and an unrendered
+// skeletal mesh never updates its pose, so the bounds never followed. The probe's `bones <tag> update` (ActorComponent.ForceUpdate(false))
+// brought him back for good. Here: our squadmate's meshes (the hub body, else the possessed one), checked every 250 ms; one whose bounds origin lies over 250 units
+// from the actor gets that ForceUpdate while none of the pawn's meshes has been drawn for 0.5 s.
+// v0.21.267 (me1-qa 003208, A265-1: .265's one ForceUpdate brought Kaidan down, then his meshes froze again while drawn, 229 units over
+// the actor at arrival, only a boot showing at the ceiling): the meshes' transforms don't follow the actor on that ride. FrozenFollow
+// looks every 100 ms: the actor moved 10+ units since the last look while the main mesh's bounds moved under 1 and lie 40+ units off ->
+// a follow: ForceUpdate on every mesh each tick until the actor has stood still 0.5 s (a final update then). Logged at start and end.
+static bool FrozenFollow(EngineBridge& eb, APawn* pawn, const std::vector<UObject*>& meshes, const FVector& at, double now) {
+    static APawn* s_pawn = nullptr;
+    static uint64_t s_epoch = 0;
+    static FVector s_lookAt, s_lookBounds, s_lastAt;
+    static double s_lookMs = 0, s_movedMs = 0;
+    static bool s_follow = false;
+    static int s_ticks = 0, s_logs = 0;
+    if (meshes.empty()) return false;
+    const float* b0 = &Field<float>(meshes[0], PrimComp_Bounds);
+    const FVector bounds(b0[0], b0[1], b0[2]);
+    auto dist = [](const FVector& a, const FVector& c) { const float x = a.X - c.X, y = a.Y - c.Y, z = a.Z - c.Z; return std::sqrt(x * x + y * y + z * z); };
+    if (pawn != s_pawn || s_epoch != eb.WorldEpoch()) {
+        s_pawn = pawn; s_epoch = eb.WorldEpoch(); s_follow = false; s_lookMs = now; s_lookAt = s_lastAt = at; s_lookBounds = bounds;
+        return false;
+    }
+    if (s_follow) {
+        if (dist(at, s_lastAt) > 0.5f) s_movedMs = now;
+        s_lastAt = at;
+        for (UObject* m : meshes) { Parms::ForceUpdate u{ 0 }; eb.Call(m, "ForceUpdate", "ActorComponent", &u); }
+        ++s_ticks;
+        if (now - s_movedMs > 500.0) {
+            s_follow = false;
+            s_lookMs = now; s_lookAt = at; s_lookBounds = Field<FVector>(meshes[0], PrimComp_Bounds);
+            if (s_logs < 20 && ++s_logs) {
+                const float* nb = &Field<float>(meshes[0], PrimComp_Bounds);
+                char line[220];
+                snprintf(line, sizeof line, "PortGameLE1: %s stood still: mesh follow ends after %d ticks (bounds dz now %.0f)", eb.NameWithNumber(pawn).c_str(), s_ticks, nb[2] - at.Z);
+                Log(line);
+            }
+        }
+        return true;
+    }
+    if (now - s_lookMs < 100.0) return false;
+    const float actorMoved = dist(at, s_lookAt), boundsMoved = dist(bounds, s_lookBounds), off = dist(bounds, at);
+    s_lookMs = now; s_lookAt = s_lastAt = at; s_lookBounds = bounds;
+    if (actorMoved < 10.0f || boundsMoved >= 1.0f || off < 40.0f) return false;
+    s_follow = true; s_movedMs = now; s_ticks = 0;
+    if (s_logs < 20 && ++s_logs) {
+        char line[260];
+        snprintf(line, sizeof line, "PortGameLE1: %s's mesh %s is frozen (the actor moved %.0f units in 0.1 s, its bounds %.1f; %.0f units off, dz %.0f, physics %u): ForceUpdate every tick while it moves",
+                 eb.NameWithNumber(pawn).c_str(), eb.NameWithNumber(meshes[0]).c_str(), actorMoved, boundsMoved, off, bounds.Z - at.Z, Field<uint8_t>(pawn, Actor_Physics));
+        Log(line);
+    }
+    for (UObject* m : meshes) { Parms::ForceUpdate u{ 0 }; eb.Call(m, "ForceUpdate", "ActorComponent", &u); }
+    return true;
+}
+
+static void PossessedBoundsTick() {
+    static double s_atMs = 0;
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    // v0.21.265 (me1-qa 003198: .264 never fired on the lift): in ME1's hubs a client doesn't possess its squadmate, the squadmate is
+    // PortSquad's body following our hidden Shepard, so that body is checked first, else the pawn our PlayerController possesses
+    APawn* pawn = PortSquad::Get().HubBody();
+    if (!pawn || !PortSquad::Get().IsLivePawn(pawn)) pawn = eb.PlayerPawn();
+    if (!pawn || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player") || !eb.WorldInfo()) return;
+    const float nowS = Field<float>(eb.WorldInfo(), WorldInfo_TimeSeconds);
+    const FVector at = eb.Location(pawn);
+    std::vector<UObject*> meshes;
+    if (UObject* m = Field<UObject*>(pawn, Pawn_Mesh); m && eb.IsLiveObject(m)) meshes.push_back(m);
+    auto& arr = Field<TArray<UObject*>>(pawn, BioPawn_Meshes);
+    for (int i = 0; arr.Data && i < arr.Count && i < 16; ++i)
+        if (UObject* m = arr.Data[i]; m && eb.IsLiveObject(m) && std::find(meshes.begin(), meshes.end(), m) == meshes.end()) meshes.push_back(m);
+    if (FrozenFollow(eb, pawn, meshes, at, now)) return;
+    if (now < s_atMs) return;
+    s_atMs = now + 250.0;
+    // v0.21.266 (me1-qa 003202: two of Kaidan's m_aoMeshes read "not drawn for 1025 s" while he was on screen, so each teleport fired):
+    // 'not drawn' is the pawn's newest render time over all its meshes; a pawn any of whose meshes was drawn within 0.5 s is left alone
+    float newest = -1e30f;
+    for (UObject* m : meshes) newest = std::max(newest, Field<float>(m, PrimComp_LastRenderTime));
+    const float idle = nowS - newest;
+    if (meshes.empty() || idle < 0.5f) return;
+    for (UObject* m : meshes) {
+        const float* b = &Field<float>(m, PrimComp_Bounds);
+        const float dx = b[0] - at.X, dy = b[1] - at.Y, dz = b[2] - at.Z;
+        if (dx * dx + dy * dy + dz * dz < 250.0f * 250.0f) continue;
+        Parms::ForceUpdate u{ 0 };
+        const bool ok = eb.Call(m, "ForceUpdate", "ActorComponent", &u);
+        if (s_logs < 20 && ++s_logs) {
+            char line[260];
+            snprintf(line, sizeof line, "PortGameLE1: %s's mesh %s was left behind (bounds %.0f units from the actor, dz %.0f, not drawn for %.1f s): ForceUpdate %s",
+                     eb.NameWithNumber(pawn).c_str(), eb.NameWithNumber(m).c_str(), std::sqrt(dx * dx + dy * dy + dz * dz), dz, idle, ok ? "called" : "FAILED");
+            Log(line);
+        }
+    }
 }
 
 // v0.20.59 (ME1 QA's 000835, E77-2: a client playing Garrus pressed X three times and nothing happened): the game's swap key
@@ -1999,6 +2146,45 @@ static void PossessedYawLogTick() {
     s_pawn = pawn; s_last = yaw;
 }
 
+// v0.21.292 (#4 of the 19 Dec session, no sniper scope for a client; me1-qa 003549/003566: 'PC.IsZoomed yes ... scoped no, zoom FOV
+// 90.0' for the possessed Kaidan/Ashley, Shepard's pistol 39.6): BioWeaponRanged.InitializeWeapon (SFXGame.txt #10716) makes the
+// weapon's Stats only when its Instigator is human-controlled, so a squadmate's weapons, made under its AI, have none: no zoom FOV,
+// no scope, the default camera setup (SFXGameModeDefault.GetCameraMode, SFXCameraMode_TightAim.Tick). Each ranged weapon of the
+// squadmate we play that has no Stats is initialized again once, now that our PlayerController drives it.
+static void PossessedWeaponStatsTick() {
+    static APawn* s_pawn = nullptr;
+    static std::set<UObject*> s_done;
+    static double s_nextMs = 0;
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (now < s_nextMs) return;
+    s_nextMs = now + 1000.0;
+    APawn* pawn = eb.PlayerPawn();
+    if (pawn != s_pawn) { s_pawn = pawn; s_done.clear(); }
+    if (!pawn || !eb.IsLiveObject(pawn) || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) return;
+    UObject* pc = eb.PC();
+    if (!pc || eb.ControllerOf(pawn) != pc) return;
+    UObject* beh = PawnBehaviorOf(pawn);
+    UObject* equip = beh ? Field<UObject*>(beh, PawnBehavior_Equipment) : nullptr;
+    if (!equip || !eb.IsLiveObject(equip)) return;
+    for (int k = 0; k < 4; ++k) {
+        UObject* w = Field<UObject*>(equip, Equipment_QuickSlots + 8 * static_cast<size_t>(k));
+        if (!w || !eb.IsLiveObject(w) || eb.IsPendingKill(w) || !eb.IsA(w, "BioWeaponRanged")) continue;
+        if (Field<UObject*>(w, WeaponRanged_Stats) || Field<APawn*>(w, Actor_Instigator) != pawn || !s_done.insert(w).second) continue;
+        const bool called = eb.Call(w, "InitializeWeapon", "BioWeaponRanged", nullptr);
+        UObject* st = Field<UObject*>(w, WeaponRanged_Stats);
+        Parms::FloatReturn fov{};
+        if (st) eb.Call(w, "GetZoomFOV", "BioWeaponRanged", &fov);
+        if (s_logs < 40 && ++s_logs) {
+            char b[96];
+            snprintf(b, sizeof b, " (zoom FOV %.1f)", fov.ReturnValue);
+            Log("PortGameLE1: " + eb.NameWithNumber(pawn) + "'s " + eb.NameWithNumber(w) + " had no weapon stats (made under its AI): InitializeWeapon " +
+                (called ? "called" : "FAILED") + "; stats " + (st ? std::string(eb.Name(eb.ClassOf(st))) + b : std::string("still none")));
+        }
+    }
+}
+
 static void PossessedStormTick() {
     struct Saved { APawn* pawn = nullptr; float ground = 0, combat = 0; bool on = false; };
     static Saved s;
@@ -2119,6 +2305,45 @@ void CopyHolsterTick();   // v0.21.99 (SquadMenuLE1.cpp): a holstered copy stuck
 // off. Here: our game mode Conversation for 3 s with no active conversation (PortGame::ReadConversation) -> the game's own
 // SFXGameModeManager.DisableMode(Conversation) (SFXGame.txt #22259: deactivates that mode and UpdateCurrentMode; same parms as
 // EnableMode, LExSDK LE1 USFXGameModeManager_eventDisableMode_Parms). Any player (the host too).
+// v0.21.316 (me1-qa 003744: the client crashed at +0xC858E7 at the end of Kirrahe's talk): a talk notes each squadmate's weapon state
+// when it begins (m_mapPreviousWeps) and gives it back when it ends, by pawn pointer. The camp's beach squad was destroyed 0.36 s after
+// our copy of the talk began (MirrorHostSoloSquad), and nothing takes a dead pawn out of that native map. The give-back skips a null
+// key (exe 0xc858ab), so a pawn that is gone or going has its key cleared, every tick: its memory lasts until the next GC.
+static void DeadPawnsInTalkTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsA(wi, "BioWorldInfo")) return;
+    UObject* conv = Field<UObject*>(wi, BioWorldInfo_CurrentConversation);
+    if (!conv || !eb.IsLiveObject(conv)) return;
+    uint8_t* map = reinterpret_cast<uint8_t*>(conv) + Conversation_PreviousWeps;
+    auto& el = *reinterpret_cast<TArray<uint8_t>*>(map);
+    const int bits = *reinterpret_cast<int32_t*>(map + PreviousWeps_NumBits);
+    if (!el.Data || el.Count <= 0 || el.Count > 64 || bits < el.Count || bits > 1024) return;
+    const uint32_t* heap = *reinterpret_cast<uint32_t**>(map + PreviousWeps_BitsHeap);
+    const uint32_t* words = heap ? heap : reinterpret_cast<uint32_t*>(map + PreviousWeps_Bits);
+    for (int i = 0; i < el.Count; ++i) {
+        if (!(words[i / 32] & (1u << (i % 32)))) continue;   // a free slot
+        UObject*& key = *reinterpret_cast<UObject**>(el.Data + static_cast<size_t>(i) * PreviousWeps_Stride);
+        if (!key) continue;
+        // v0.21.317 (003755: noticed 23 s after the destroy): Destroy sets only bDeleteMe; IsPendingKill is true once it is freed
+        const bool freed = eb.IsPendingKill(key);
+        if (!freed && !(eb.IsA(key, "Actor") && (Field<uint32_t>(key, Actor_DeleteFlags) & Actor_bDeleteMe))) continue;
+        const std::string who = eb.IsLiveObject(key) ? eb.NameWithNumber(key) : std::string("a pawn already freed");
+        key = nullptr;
+        static int s_logs = 0;
+        if (s_logs < 30) { ++s_logs; Log("PortGame (ME1): " + who + " is gone, but the running talk (" + eb.NameWithNumber(conv) + ") still had it on its list to give its weapon back: taken off"); }
+    }
+}
+
+// v0.21.317 (me1-qa 003762): the mission has failed here (EndGame ran) and no save is loaded yet. The game still lets us save then.
+bool GameOver() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    return wi && eb.IsA(wi, "BioWorldInfo") && (Field<uint32_t>(wi, BioWorldInfo_FlagsC88) & BioWorldInfo_bTriggeredGameOver) != 0;
+}
+
+static double s_orphanSoonMs = 0;   // v0.21.314 (003733): we just ended a talk of our own: its mode goes after 0.2 s, not 3 s
+void EndOrphanModeSoon() { s_orphanSoonMs = EngineBridge::NowMs(); }
 void OrphanConversationModeTick() {
     static double s_sinceMs = 0;
     static int s_fixes = 0;
@@ -2129,8 +2354,10 @@ void OrphanConversationModeTick() {
     const double now = EngineBridge::NowMs();
     if (!orphan) { s_sinceMs = 0; return; }
     if (s_sinceMs == 0) { s_sinceMs = now; return; }
-    if (now - s_sinceMs < 3000.0) return;
+    const bool soon = s_orphanSoonMs > 0 && now - s_orphanSoonMs < 3000.0;
+    if (now - s_sinceMs < (soon ? 200.0 : 3000.0)) return;
     s_sinceMs = 0;
+    s_orphanSoonMs = 0;
     UObject* pc = eb.PC();
     UObject* mgr = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_GameModeManager) : nullptr;
     Parms::EnableMode m{};   // DisableMode's parms have the same layout (Mode 0x0, the optional ModeSpecifier 0x4)
@@ -2141,7 +2368,7 @@ void OrphanConversationModeTick() {
     COOP_EXPECT_MSG(ok && !IsConversationMode(after), "E2248-1",
                     std::string("orphan ") + ModeName(mode) + (ok ? std::string(" still ") + ModeName(after) + " after DisableMode" : std::string(": no game mode manager")));
     if (++s_fixes <= 20)
-        Log(std::string("PortGame (ME1): game mode ") + ModeName(mode) + " for 3 s with no conversation: " +
+        Log(std::string("PortGame (ME1): game mode ") + ModeName(mode) + (soon ? " still on after we ended our talk: " : " for 3 s with no conversation: ") +
             (ok ? std::string("DisableMode called, game mode now ") + ModeName(eb.CurrentGameMode()) : std::string("DisableMode NOT called (no game mode manager)")));
 }
 
@@ -2199,11 +2426,39 @@ static void PossessedFirstAidTick() {
     if (!pressed) return;
     APawn* pawn = eb.PlayerPawn();
     if (!pawn || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) return;   // Shepard: the game's own key
-    if (ModeName(eb.CurrentGameMode()) != "Default") return;
+    if (std::string(ModeName(eb.CurrentGameMode())) != "Default") return;
     MedigelLE1::RequestHeal("first-aid key");
 }
 
-void ProbeTick() { OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+// v0.21.319: the same for the grenade key: UseGrenade (#26519) also wants an SFXPawn_Player
+static void PossessedGrenadeTick() {
+    static std::vector<uint32_t> s_keys;
+    static std::string s_names;
+    static double s_readMs = -1e12;
+    static bool s_wasDown = false;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (now - s_readMs > 5000.0) {
+        std::vector<uint32_t> keys;
+        std::string names;
+        if (ReadAliasKeys("PC_Grenade", keys, names)) {
+            s_readMs = now;
+            if (!keys.empty() && names != s_names) Log("PortGameLE1: the game's grenade key (PC_Grenade) is " + names + "; a co-op player's press asks the host for a grenade");
+            if (!keys.empty()) { s_keys = keys; s_names = names; }
+        }
+    }
+    bool down = false;
+    for (uint32_t k : s_keys) if (Gamepad::KeyDown(k)) down = true;
+    const bool pressed = down && !s_wasDown;
+    s_wasDown = down;
+    if (!pressed) return;
+    APawn* pawn = eb.PlayerPawn();
+    if (!pawn || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) return;   // Shepard: the game's own key
+    if (std::string(ModeName(eb.CurrentGameMode())) != "Default") return;
+    GrenadeLE1::RequestThrow("grenade key");
+}
+
+void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

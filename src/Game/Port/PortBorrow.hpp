@@ -51,6 +51,7 @@ private:
         double sinceMs = 0, clearSinceMs = 0, freshUseMs = 0, quietUntilMs = 0, forcedUntilMs = 0, candidateSinceMs = 0;
         std::string reason, candidate, lastUse;
         bool candidateScene = false;
+        int32_t talkResRef = 0;   // v0.21.287: the host's hub talk this lend came from (0 none); kept until that talk ends
     };
     std::string StoryUseOf(APawn* pawn, bool withScene, bool* sceneOnly, bool detailed, std::string* ignored) const;
     bool HostInScene() const;

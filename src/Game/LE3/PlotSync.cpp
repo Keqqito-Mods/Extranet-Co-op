@@ -10,6 +10,7 @@
 #include "Network/NetManager.hpp"
 #include "GameState.hpp"
 #include "CutsceneWatch.hpp"
+#include "LevelData.hpp"
 
 namespace ME3Coop {
 
@@ -19,6 +20,7 @@ static constexpr double kPollMs = 500.0;
 static constexpr int kMaxWords = 8192;              // 262,144 bools: far above ME3's table
 static constexpr int kMaxMapSlots = 20000;
 static constexpr int kLogLines = 30;                // per world, then debug only
+static constexpr bool kGateHoldDefault = true;      // v0.21.151: v0.21.150's wait for our own run-once gate; probe "gatehold on|off"
 
 // v0.18.4 (WORKLIST_2026-10-20d S4.5, X19: "direct travel didn't work"): each player rides the elevators on its own,
 // and their Kismet keeps where this game's elevator is in plot ints. The host's values made a client's elevator think
@@ -35,6 +37,7 @@ PlotSync& PlotSync::Get() {
 }
 
 void PlotSync::Initialize() {
+    m_gateHoldOn = kGateHoldDefault;
     NetManager& net = NetManager::Get();
     net.RegisterHandler(PacketType::PlotDelta, [this](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient()) return;
@@ -58,6 +61,7 @@ void PlotSync::OnSessionEnded() {
     m_haveBaseline = false;
     m_words.clear(); m_ints.clear(); m_floats.clear();
     m_resyncEpoch = 0;
+    m_gateHeld.clear();
 }
 
 UObject* PlotSync::Table() {
@@ -116,6 +120,7 @@ void PlotSync::Tick() {
         HostPoll(false);
         return;
     }
+    GateTick(now);                              // v0.21.150
     // Client: after our world settles (a load), ask for the host's whole table once.
     if (!eb.WorldSettled()) { m_settledSinceMs = 0; return; }
     if (m_settledSinceMs == 0) m_settledSinceMs = now;
@@ -205,6 +210,55 @@ void PlotSync::SendFull(uint8_t slot) {
         std::to_string(mapEntries) + " ints/floats)");
 }
 
+// Client: does this host bool guard a run-once gate of a mission level in our world, and is it still off here? Then it waits.
+bool PlotSync::HoldForGate(int32_t index) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_gateHoldOn || !NetManager::Get().IsClient() || !eb.InMission() || !eb.WorldSettled()) return false;
+    for (const GateHeld& g : m_gateHeld) if (g.index == index) return true;
+    if (eb.GetPlotBool(index) != 0) return false;   // on already, or unreadable
+    for (const LevelData::Gate* g : LevelData::GatesOnBool(static_cast<uint32_t>(index))) {
+        if (eb.StreamingLevelState(g->level) < 0) continue;   // another map's
+        m_gateEpoch = eb.WorldEpoch();
+        m_gateHeld.push_back(GateHeld{ index, g->level, g->target, EngineBridge::NowMs(), 0.0 });
+        if (m_applied <= kLogLines * 10) Log("PlotSync: host bool " + std::to_string(index) + " guards " + g->target + " (run once); it waits for our own chain");
+        return true;
+    }
+    return false;
+}
+
+void PlotSync::ProbeGateHold(const std::string& args) {
+    if (args == "on" || args == "off") m_gateHoldOn = args == "on";
+    if (!m_gateHoldOn) { for (GateHeld& g : m_gateHeld) g.sinceMs = -1e9; GateTick(EngineBridge::NowMs()); }
+    Log(std::string("PlotSync: gatehold ") + (m_gateHoldOn ? "on" : "off") + ", " + std::to_string(m_gateHeld.size()) + " held");
+}
+
+void PlotSync::ReleaseGates(const std::string& opPath) {
+    const std::string op = LevelData::Lower(opPath);
+    for (GateHeld& g : m_gateHeld) if (op.rfind(LevelData::Lower(g.level) + ".", 0) == 0) g.sinceMs = -1e9;
+    GateTick(EngineBridge::NowMs());
+}
+
+void PlotSync::GateTick(double now) {
+    if (m_gateHeld.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* table = Table();
+    if (!table) return;
+    if (m_gateEpoch != eb.WorldEpoch()) { m_gateHeld.clear(); return; }   // a new world asks for the whole table
+    for (auto it = m_gateHeld.begin(); it != m_gateHeld.end();) {
+        const bool ours = eb.GetPlotBool(it->index) == 1;
+        if (!ours) {
+            if (it->shownMs <= 0 && eb.StreamingLevelState(it->level) == 2) it->shownMs = now;
+            if (now - it->sinceMs < 15000.0 && (it->shownMs <= 0 || now - it->shownMs < 5000.0)) { ++it; continue; }
+            Parms::PlotSetBool s{ it->index, 1u, 0u, 0u };
+            if (eb.Call(table, "SetBool", "BioGlobalVariableTable", &s)) ++m_applied; else ++m_rejected;
+        }
+        if (m_applied <= kLogLines * 10) Log("PlotSync: host bool " + std::to_string(it->index) + (ours ? ": our own chain set it, " : " applied here: our own chain didn't run, ") +
+                                             (it->sinceMs < 0 ? std::string("released early (its spawner is started for the host)")
+                                                              : std::to_string(static_cast<int>(now - it->sinceMs)) + " ms after the host's came"));
+        it = m_gateHeld.erase(it);
+    }
+}
+
 void PlotSync::Apply(const PlotDeltaPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* table = Table();
@@ -217,6 +271,8 @@ void PlotSync::Apply(const PlotDeltaPacket& p) {
         if (m_guard) m_guardHost.insert((static_cast<int64_t>(p.kind) << 32) | static_cast<uint32_t>(e.index));   // v0.18.2
         bool ok = false;
         if (p.kind == PlotKind::Bool) {
+            if (e.value && HoldForGate(e.index)) continue;   // v0.21.150
+            if (!e.value) m_gateHeld.erase(std::remove_if(m_gateHeld.begin(), m_gateHeld.end(), [&e](const GateHeld& g) { return g.index == e.index; }), m_gateHeld.end());
             Parms::PlotSetBool s{ e.index, e.value ? 1u : 0u, 0u, 0u };
             ok = eb.Call(table, "SetBool", "BioGlobalVariableTable", &s);
         } else if (p.kind == PlotKind::Int) {
@@ -241,6 +297,7 @@ void PlotSync::ApplyWords(const PlotBoolWordsPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* table = Table();
     if (!table || !GameState::Get().Settings().plotSync.load()) return;
+    m_gateHeld.clear();                         // v0.21.150: the whole table comes
     auto& bools = Field<TArray<uint32_t>>(table, GlobalVars_BoolVariables);
     const int count = std::min<int>(p.count, kMaxPlotWords);
     int changed = 0;

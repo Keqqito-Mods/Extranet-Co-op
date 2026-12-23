@@ -63,6 +63,9 @@ void StateReport::Rebuild() {
         m_targets.push_back({p, "squad." + std::to_string(static_cast<int>(who)), 1});
     }
     // the host's enemies and NPCs, by CombatSync's net id (the same id on every screen for a matched pawn)
+    // v0.21.142 (me3-qa 003736: "DIVERGE SFXPawn_EDI#5de2e29b present host=1 client=missing" on Lev001): outside a mission CombatSync
+    // sends no snapshot, so a client can never have the host's ids; the squad is compared above by name
+    if (net.IsHost() && !eb.InMission()) return;
     CombatSync& cs = CombatSync::Get();
     for (auto& [id, pawn] : cs.BuildLocalIndex()) {
         if (m_targets.size() >= kMaxTargets) break;
@@ -78,7 +81,11 @@ void StateReport::ReportOne(const Target& t) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* p = t.pawn;
     if (!eb.IsLiveObject(p) || eb.IsPendingKill(p)) return;   // gone since the list was built: not reported (Present goes stale)
-    const bool dead = eb.IsDownOrDead(p);
+    // v0.21.88 (me3-qa 003087: "DIVERGE player1 health host=0/0 client=4/274" while that player was down): a client's own
+    // squadmate never goes down here (the mod's 1-HP floor; the host's copy is the one down, and our vitals say so), so our body
+    // reads as down while the host's vitals say we are
+    const bool dead = eb.IsDownOrDead(p) || (t.kind == 0 && NetManager::Get().IsClient() && t.name == "player" + std::to_string(NetManager::Get().MySlot()) &&
+                                             SquadManager::Get().MyVitals().downed);
     const std::string& n = t.name;
     if (t.kind != 0) {
         if (dead) { StateNet::Report(n, StateNet::Field::Health, 0, -1); return; }   // a corpse's lifetime differs per screen
@@ -110,7 +117,7 @@ void StateReport::ReportOne(const Target& t) {
     const PlayerVitalsEntry* hv = (NetManager::Get().IsClient() && t.kind == 0 && n == "player0") ? SquadManager::Get().HostShepardVitals() : nullptr;
     if (hv) StateNet::Report(n, StateNet::Field::Health, PerMille(hv->health, hv->healthMax), PerMille(hv->shields, hv->shieldsMax));
     else StateNet::Report(n, StateNet::Field::Health, dead ? 0 : PerMille(eb.GetHealth(p), eb.GetMaxHealth(p)),
-                          PerMille(eb.GetShields(p), eb.GetMaxShields(p)));
+                          dead ? 0 : PerMille(eb.GetShields(p), eb.GetMaxShields(p)));   // v0.21.88: a downed body's shields are 0 on every screen
     if (t.kind != 0) return;
     // v0.21.61 (me3-qa 002401: "DIVERGE player0 weapon host=none client=shotgun" on the mission failure screen): the game takes a
     // dead Shepard's weapon; a client's copy only lies there with its own. No stance or weapon compare for a dead Shepard.
@@ -180,13 +187,27 @@ void StateReport::ObserveStuck() {
         else StuckWatch::Observe(Kind::Menu, 0, "watching the host's hub scene (the host's mode unknown)");
         return;
     }
+    // v0.21.85 (me3-qa 003070: "STUCK menu for 430 s (the mod's input lock with our claimed squadmate not possessed here (a hub
+    // walks it as a body) ...; host: conversation" while the host's Sur'Kesh scenes had Liara lent): while the host's story has our
+    // squadmate we watch the host's screen by design, so it mirrors the host's mode, as watching a hub scene does (the lend's own
+    // lines say how long it took)
+    if (NetManager::Get().IsClient() && SquadManager::Get().ClientLent()) {
+        int32_t host[3] = {0, 0, 0};
+        if (StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, host))
+            StuckWatch::Observe(static_cast<Kind>(host[0]), static_cast<uint32_t>(host[1]), "our squadmate lent to the host's story");
+        else StuckWatch::Observe(Kind::Menu, 0, "our squadmate lent to the host's story (the host's mode unknown)");
+        return;
+    }
     if (eb.InputLockedByUs()) {
         // a client that claimed nobody watches the host on purpose (not stuck); down/grabbed is the mod's hold
+        // v0.21.85 (15 Dec people session note 1: "STUCK menu for 393 s (the mod's input lock ...)" read as the cause while the game
+        // sat in movie mode 10): the line names the game mode too
+        const std::string gm = ", game mode " + std::to_string(mode);
         if (NetManager::Get().IsClient() && !SquadManager::Get().PossessedPawn() && !SquadManager::Get().MyVitals().downed)
-            StuckWatch::Observe(Kind::Menu, 0, SquadManager::Get().ClaimOf(NetManager::Get().MySlot()) != SquadmateID::None
-                ? "the mod's input lock with our claimed squadmate not possessed here (a hub walks it as a body)"
-                : "spectating the host (no squadmate claimed)");
-        else StuckWatch::Observe(Kind::InputOff, 0, "the mod's input lock (down or grabbed)");
+            StuckWatch::Observe(Kind::Menu, 0, (SquadManager::Get().ClaimOf(NetManager::Get().MySlot()) != SquadmateID::None
+                ? std::string("the mod's input lock with our claimed squadmate not possessed here")
+                : std::string("spectating the host (no squadmate claimed)")) + gm);
+        else StuckWatch::Observe(Kind::InputOff, 0, "the mod's input lock (down or grabbed)" + gm);
         return;
     }
     if (UObject* pc = eb.PC()) {
@@ -248,9 +269,17 @@ void StateReport::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     // v0.21.25 (automation item 2): our player's state to StuckWatch every tick in a session (also while a world settles)
+    // v0.21.85 (me3-qa 003070: "STUCK conversation for 370 s" on Sur'Kesh counted from the CIC talk on the Normandy, the run going on
+    // through the load and the mission intro): a new world starts a new run once it has settled (a load's own run keeps its length)
+    static uint64_t s_stuckEpoch = 0;
+    if (eb.WorldSettled() && eb.WorldEpoch() != s_stuckEpoch) { s_stuckEpoch = eb.WorldEpoch(); StuckWatch::Reset(); }
     if (net.IsActive()) { ObserveStuck(); HudWatch(); }
     StuckWatch::Tick();
-    if (!net.IsActive() || !eb.InGame() || !eb.InMission() || !eb.WorldSettled()) { m_targets.clear(); return; }
+    // v0.21.85 (me3-qa 003070: "DIVERGE squad.1 present host=missing client=1" on Sur'Kesh's opening walk): the gate was each
+    // screen's own InMission, false on the host there (its Shepard is a NonCombat pawn) but true on a client that plays combat
+    // Liara, so only the client reported. Both now report in any pawn section (SquadManager::PawnSection: a mission, or a
+    // non-combat section whose squadmates are pawns), which every screen reads the same.
+    if (!net.IsActive() || !eb.InGame() || !eb.WorldSettled() || !SquadManager::Get().PawnSection()) { m_targets.clear(); return; }
     const double now = EngineBridge::NowMs();
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_targets.clear(); m_cycleMs = 0; m_lastAt.clear(); }
     if (m_next >= m_targets.size()) {

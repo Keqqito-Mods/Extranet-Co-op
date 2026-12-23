@@ -37,6 +37,8 @@ public:
     void Tick();
     void OnSessionEnded();
     void FillSnapshot(GameSnapshot& s) const;
+    // v0.21.124 (ME2 host body, me2-qa 003012): a client covered while the host chooses the squad (IntroState SquadScreen)
+    bool ClientWaitingForSquad() const { return m_client == ClientState::Watching; }
     void StartWithout();                                   // host: launch without the players not ready yet
     // The ProcessEvent hooks (game thread): the confirm box's answer and the screen's Flash commands.
     void OnFinalizeParty(UObject* handler, void* parms);
@@ -65,6 +67,7 @@ private:
     void HandleReady(uint8_t slot, const IntroReadyPacket& p);
     void SendProgress(uint8_t progress);
     void ClientLaunch();
+    void ConfirmOwn(UObject* own, const char* why);   // v0.21.115: the host's squad on our own screen, confirmed
     void LateScreenTick(double now);   // v0.19.53 (E2)
 
     // Host
@@ -93,6 +96,19 @@ private:
     // v0.20.104 (ME1, the 8 Nov session's E1, X57): our own squad screen was confirmed at the host's launch; ME1's mission goes on
     // in the same map, so the cover lifts once that screen has closed (not 30 s on: it hid the launch movie)
     bool m_ownConfirmed = false;
+    // v0.21.115 (ME2, me2-qa 002902, Horizon: the host's launch reached us 3 ms before our own squad screen's HandleEvent(1) and
+    // 7 s before our world settled; the confirm was lost and our squad kept Shepard alone): the screen that last opened, and
+    // a confirm waiting for our screen to open and our world to settle (at most kConfirmWaitMs)
+    UObject* m_openedHandler = nullptr;
+    uint64_t m_openedEpoch = 0;
+    bool m_confirmPending = false;
+    // v0.21.116 (ME2, me2-qa 002905/002902, Horizon: our screen opened, or opened again, after our confirm, and stayed up;
+    // our squad kept Shepard alone): when the last screen opened, our last confirm and the host's last launch, and how many
+    // screens have been confirmed again since that launch
+    double m_openedMs = 0, m_ownConfirmMs = 0, m_hostLaunchMs = 0;
+    int m_reconfirms = 0;
+    void ReopenTick(double now);
+    double m_confirmPendingSinceMs = 0;
     bool m_leftBehindChecked = false;   // v0.21.64 (ME1 H5, the Normandy's airlock): a launch with no map change, checked once
     // v0.19.53 (ME2, the 3 Nov session's E2): a squad screen of ours that opens after the host launched (a reload of a save made
     // at squad selection) is confirmed with the host's squad; once per screen

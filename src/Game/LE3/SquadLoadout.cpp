@@ -316,6 +316,7 @@ void SquadLoadout::RequestWeapon(int group, const std::string& weapon) {
     CopyToField(p.weapon, weapon);
     net.SendToHost(CH_LOBBY, p, true);
     m_status = "Asking the host for " + ShortWeaponName(weapon) + "...";
+    Log("SquadLoadout: asked the host for " + weapon + " (group " + std::to_string(group) + ")");   // v0.21.130
 }
 
 void SquadLoadout::Fill(std::vector<LoadoutGroupRow>& rows, std::string& squad, std::string& status) const {

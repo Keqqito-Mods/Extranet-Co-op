@@ -56,8 +56,8 @@ namespace {
 
 // v0.20.114 (E113-1, 001099: F is the game's PC_VehicleLeaveWorld in the Vehicle mode, SFXGameModeVehicle.LeaveWorld #26790 fires
 // BioSeqEvt_VehicleLeaveWorld): the seat key is the first of these the game's Vehicle mode doesn't bind and the mod doesn't use
-// (its defaults: G ping, K squad menu, F7/F8, F11, Insert, Enter, Alt+1..4, digits for votes). Polled, our window in focus.
-constexpr char kSeatKeyCandidates[] = "HJLUYNBOP";
+// (its defaults: B ping (v0.21.322; G before), K squad menu, F7/F8, F11, Insert, Enter, Alt+1..4, digits for votes). Polled, our window in focus.
+constexpr char kSeatKeyCandidates[] = "HJLUYNOP";
 uint32_t s_seatKey = 0;
 constexpr uint32_t kPadSeat = 0x0200;   // v0.21.2: XINPUT_GAMEPAD_RIGHT_SHOULDER, with Back (PortPad)          // 0 until the Vehicle mode's bindings were read
 std::string s_seatKeyName = "H";
@@ -145,6 +145,15 @@ bool s_footWant = false;          // client: we asked to be (or are) on foot
 bool s_footConfirmed = false;     // client: the host's state has our bit
 double s_footAskMs = 0;
 bool s_footKeyWas = false, s_footUseWas = false;
+// v0.21.275 (me1-qa 003349, X57: the host's Mako at half health and repairing; the client's Mako HUD showed it untouched the whole
+// time): the host's Mako health and shields ride in State (aim[0..2], kMakoSeatVitals) and our copy takes them
+float s_vitSentHealth = -1.0f, s_vitSentShields = -1.0f;   // host: what the last State carried
+double s_vitSentMs = 0;
+float s_hostMakoHealth = -1.0f, s_hostMakoHealthMax = -1.0f, s_hostMakoShields = -1.0f;   // client: the host's last numbers
+double s_hostMakoVitalsMs = 0;
+int s_vitalsLogs = 0;
+constexpr double kVitalsEveryMs = 250.0;      // host: a State with new numbers at most 4 times a second (besides the 1 s one)
+constexpr double kVitalsFreshMs = 3000.0;     // client: the host's numbers are applied while this fresh
 
 AActor* OurVehicle(UObject** behavior = nullptr) {
     EngineBridge& eb = EngineBridge::Get();
@@ -155,6 +164,27 @@ AActor* OurVehicle(UObject** behavior = nullptr) {
     if (behavior) *behavior = (beh && eb.IsLiveObject(beh)) ? beh : nullptr;
     return me;
 }
+
+} // namespace
+
+// v0.21.275: a vehicle behaviour's health (BioEpicPawnBehavior.GetCurrentHealth / GetMaxHealth: the vehicle isn't a BioPawn, its
+// numbers are m_PawnAttributes', SFXGame.txt BioVehicleBehaviorBase.ProxyTakeDamage #24567) and shields (m_oShield.m_pAttributes.
+// m_DamageCapacity, BioActorBehavior); -1 where it can't be read
+bool ReadVehicleVitals(UObject* beh, float& health, float& healthMax, float& shields) {
+    EngineBridge& eb = EngineBridge::Get();
+    health = healthMax = shields = -1.0f;
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioEpicPawnBehavior")) return false;
+    Parms::FloatReturn h{ -1.0f }, m{ -1.0f };
+    if (!eb.Call(beh, "GetCurrentHealth", "BioEpicPawnBehavior", &h) || !eb.Call(beh, "GetMaxHealth", "BioEpicPawnBehavior", &m)) return false;
+    health = h.ReturnValue;
+    healthMax = m.ReturnValue;
+    UObject* sh = Field<UObject*>(beh, Behavior_Shield);
+    UObject* at = sh && eb.IsLiveObject(sh) ? Field<UObject*>(sh, Shield_Attributes) : nullptr;
+    if (at && eb.IsLiveObject(at) && eb.IsA(at, "BioAttributesShield")) shields = Field<float>(at, ShieldAttr_DamageCapacity);
+    return std::isfinite(health) && std::isfinite(healthMax);
+}
+
+namespace {
 
 bool NameIndex(const char* name, std::atomic<uint32_t>& slot) {
     if (slot.load() != 0xFFFFFFFFu) return true;
@@ -172,6 +202,15 @@ void SendState(int toSlot = -1) {
     p.gunnerSlot = s_gunner;
     p.fire = s_paused ? kMakoSeatPaused : 0;
     p.targetNetId = s_hostFootMask;   // v0.21.41: the players on foot
+    {   // v0.21.275: our Mako's health and shields, for the clients' copies (their Mako HUD)
+        UObject* beh = nullptr;
+        float h, hm, sh;
+        if (OurVehicle(&beh) && ReadVehicleVitals(beh, h, hm, sh) && hm > 0.0f) {
+            p.fire |= kMakoSeatVitals;
+            p.aim[0] = h; p.aim[1] = hm; p.aim[2] = sh;
+            s_vitSentHealth = h; s_vitSentShields = sh; s_vitSentMs = EngineBridge::NowMs();
+        }
+    }
     NetManager& net = NetManager::Get();
     if (toSlot >= 0) net.SendToSlot(static_cast<uint8_t>(toSlot), CH_COMBAT, p, true);
     else net.Broadcast(CH_COMBAT, p, true);
@@ -276,6 +315,16 @@ void HostTick(double now) {
         else if (now - s_lastAimMs > kFreeAfterMs) HostUnseat("no aim from that player for 10 s");
     }
     if (inMako && now - s_lastStateMs >= kStateEveryMs) { s_lastStateMs = now; SendState(); }
+    else if (inMako && net.ConnectedClientCount() > 0 && now - s_vitSentMs >= kVitalsEveryMs) {
+        // v0.21.275: a hit or a repair goes out within 250 ms (a change of 1% of the maximum or more), not only with the 1 s State
+        UObject* beh = nullptr;
+        float h, hm, sh;
+        if (OurVehicle(&beh) && ReadVehicleVitals(beh, h, hm, sh) && hm > 0.0f &&
+            (std::fabs(h - s_vitSentHealth) >= hm * 0.01f || std::fabs(sh - s_vitSentShields) >= std::max(1.0f, hm * 0.01f))) {
+            s_lastStateMs = now;
+            SendState();
+        }
+    }
     // v0.21.30: the turret's aim to the clients, 10 a second (op Aim, host -> clients; the gunner's own screen aims its own): the
     // gunner's aim while one sits and isn't paused, else our own view's centre 10000 units out
     if (inMako && net.ConnectedClientCount() > 0 && now - s_turretSendMs >= 100.0) {
@@ -1038,6 +1087,12 @@ void ClientFootBackIn(const char* why);
 void ClientState(const MakoGunnerPacket& p) {
     s_hostStateMs = EngineBridge::NowMs();
     s_hostStateFootMask = p.targetNetId;
+    if ((p.fire & kMakoSeatVitals) && std::isfinite(p.aim[0]) && std::isfinite(p.aim[1]) && std::isfinite(p.aim[2]) && p.aim[1] > 0.0f) {   // v0.21.275
+        s_hostMakoHealth = std::max(0.0f, std::min(p.aim[0], p.aim[1]));
+        s_hostMakoHealthMax = p.aim[1];
+        s_hostMakoShields = p.aim[2];
+        s_hostMakoVitalsMs = s_hostStateMs;
+    }
     const uint8_t me = NetManager::Get().MySlot();
     {   // v0.21.41 (G6): our on-foot bit
         const bool bit = me < 32 && ((p.targetNetId >> me) & 1u) != 0;
@@ -1063,12 +1118,25 @@ std::string BannerLine() {
     if (s_seated) return s_statePaused ? "You're the Mako's gunner. Your aim isn't reaching the host; it has the guns for now. " + key + " leaves the gun."
                                        : "You're the Mako's gunner: the mouse aims, your fire keys shoot. " + key + " leaves the gun.";
     if (s_asked) return "Asking the host for the Mako's gun...";
+    // v0.21.284 (me1-qa 003437: the host got in by 'probe mako enter', our pawn stayed on foot, and the banner offered H, which needs us
+    // in our copy of the Mako (ClientTick's usable))
+    if (!OurVehicle()) return "The host is driving the Mako. You're outside it, so its gun can't be taken from here.";
     if (s_stateGunner != 0xFF && s_stateGunner != NetManager::Get().MySlot())
         return "Player " + std::to_string(s_stateGunner + 1) + " is the Mako's gunner. You're watching.";
     return "You're watching. Press " + key + " to take the Mako's gun (the host keeps driving), or " + s_footKeyName + " to stay on foot.";
 }
 
-const PortGame::SpecialSupport kSpecial{ &BannerLine };
+// v0.21.243 (me1-qa 002988/003033): the host in the Mako has the BioVehicleWheeled as its pawn, which has no BioEpicPawnBehavior,
+// so Shepard's co-op HUD bars read empty on every screen; his numbers come from the Mako's Driver (AVehicle.Driver, SdkLayout)
+APawn* VitalsPawn(APawn* hostPawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!hostPawn || !eb.IsA(hostPawn, "BioVehicleBase")) return hostPawn;
+    APawn* d = Field<APawn*>(hostPawn, Vehicle_Driver);
+    if (!d || d == hostPawn || !eb.IsLiveObject(d) || eb.IsPendingKill(d) || !eb.IsA(d, "BioPawn")) return hostPawn;
+    return d;
+}
+
+const PortGame::SpecialSupport kSpecial{ &BannerLine, &VitalsPawn };
 const bool s_specialRegistered = (PortGame::RegisterSpecialSupport(&kSpecial), true);
 
 // v0.21.146: the pad's exit buttons (see s_padExitBinds). Block: every game mode's binding named XboxTypeS_* whose command names one of
@@ -1204,6 +1272,60 @@ void Tick() {
             }
             PadExitBlock(block);
         }
+    }
+    // v0.21.249 (me1-qa 003090, Therum on .247: a client with no claim watched from its copy of the host's Mako; a ridge Armature's
+    // replayed GETH_SiegePulse hit that copy for real, so the client's own game destroyed it and showed CRITICAL MISSION FAILURE):
+    // the host decides its Mako's health (the Mako HUD bars come from the host's vitals), so a client's copy of the host's Mako
+    // can't be damaged here and keeps the most health it had, as the probe's `mako god` does for the host (v0.21.9/10)
+    if (net.IsClient()) {
+        EngineBridge& eb = EngineBridge::Get();
+        static APawn* s_heldVeh = nullptr;
+        static int32_t s_heldHealth = 0;
+        APawn* v = PortSquad::Get().LocalShepard();
+        if (v && eb.IsLiveObject(v) && !eb.IsPendingKill(v) && eb.IsA(v, "BioVehicleBase") && !PortGame::IsOwnVehicle(v)) {
+            if (v != s_heldVeh) {
+                s_heldVeh = v;
+                s_heldHealth = 0;
+                Note("our copy of the host's Mako (" + eb.NameWithNumber(v) + ") takes no damage here: the host's game decides its health");
+            }
+            Field<uint32_t>(v, Actor_CollideFlags) &= ~Actor_bCanBeDamaged;
+            int32_t& h = Field<int32_t>(v, Pawn_HealthInt);
+            s_heldHealth = std::max({ s_heldHealth, h, Field<int32_t>(v, Pawn_HealthMaxInt) });
+            if (s_heldHealth > 0 && h < s_heldHealth) h = s_heldHealth;
+            // v0.21.275 (me1-qa 003349: the client's Mako HUD showed the host's Mako untouched at half health and through a repair): the
+            // HUD reads the behaviour's health and shields, which nothing here changed (the copy takes no damage). Our copy takes the
+            // host's numbers (its share of the maximum, at least 1 so it never dies here; the host's game decides that)
+            UObject* beh = Field<UObject*>(v, Vehicle_Behavior);
+            float ch, cm, cs;
+            if (s_hostMakoVitalsMs > 0 && now - s_hostMakoVitalsMs < kVitalsFreshMs && ReadVehicleVitals(beh, ch, cm, cs) && cm > 0.0f) {
+                const float want = std::max(1.0f, s_hostMakoHealth / s_hostMakoHealthMax * cm);
+                const bool healthMoved = std::fabs(ch - want) >= 1.0f;
+                if (healthMoved) {
+                    Parms::FloatParm sv{ want };
+                    eb.Call(beh, "SetCurrentHealth", "BioEpicPawnBehavior", &sv);
+                }
+                UObject* sh = Field<UObject*>(beh, Behavior_Shield);
+                UObject* at = sh && eb.IsLiveObject(sh) ? Field<UObject*>(sh, Shield_Attributes) : nullptr;
+                const bool shieldMoved = s_hostMakoShields >= 0.0f && cs >= 0.0f && std::fabs(cs - s_hostMakoShields) >= 1.0f;
+                if (shieldMoved && at && eb.IsLiveObject(at) && eb.IsA(at, "BioAttributesShield")) Field<float>(at, ShieldAttr_DamageCapacity) = s_hostMakoShields;
+                if (healthMoved && eb.IsA(beh, "BioVehicleBehaviorBase")) {   // the wheels' damage look (native, SFXGame.txt #24532)
+                    Parms::BoolReturn r{ 0 };
+                    eb.Call(beh, "UpdateDamageModel", "BioVehicleBehaviorBase", &r);
+                }
+                if ((healthMoved && std::fabs(ch - want) >= cm * 0.1f) || (shieldMoved && s_vitalsLogs == 0)) {
+                    if (s_vitalsLogs < 40) {
+                        ++s_vitalsLogs;
+                        char line[220];
+                        snprintf(line, sizeof line, "our copy of the host's Mako takes the host's numbers: health %.0f -> %.0f of %.0f (host %.0f of %.0f), shields %.0f -> %.0f",
+                                 ch, want, cm, s_hostMakoHealth, s_hostMakoHealthMax, cs, s_hostMakoShields);
+                        Note(line);
+                    }
+                }
+            }
+        }
+        // v0.21.250 put a 1-health floor and no damage on our Shepard copy in the Mako; me1-qa 003099 (D250-2): then even a claimed
+        // client got CRITICAL MISSION FAILURE at the first pulse (on .249 it survived 26). Taken out again in v0.21.251; a client's
+        // own failure screen is skipped instead (LE1 EngineBridgeGame ClientGameOverSkipped), which names the death behind it.
     }
     if (net.IsHost()) HostTick(now);
     else if (net.IsClient()) ClientTick(now);

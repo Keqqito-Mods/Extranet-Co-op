@@ -9,6 +9,7 @@
 #include "Core/GameInfo.hpp"
 #include "Core/Log.hpp"
 #include "OpNet.hpp"
+#include "StateNet.hpp"
 #include "Network/NetManager.hpp"
 #include "Util/Validation.hpp"
 #include "PortBorrow.hpp"
@@ -16,6 +17,7 @@
 #include "PortHooks.hpp"
 #include "PortKismet.hpp"
 #include "PortSquad.hpp"
+#include "PortTalk.hpp"
 #include "PortWorld.hpp"
 
 namespace ME3Coop {
@@ -29,12 +31,23 @@ std::atomic<const void*> g_guardPC{ nullptr };      // v0.19.118 (census N2)
 std::atomic<const void*> g_guardPawn{ nullptr };
 std::atomic<uint32_t> g_guardNames[kGuardNames] = { {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu} };
 bool GuardPlayerOp(UObject* object, const void* parms) { return PortScenes::Get().GuardPlayerOp(object, parms); }
-std::atomic<const void*> g_skipOpClass[kSkipOpClasses] = { {nullptr}, {nullptr}, {nullptr}, {nullptr} };   // v0.19.118 (census N4)
+std::atomic<const void*> g_skipOpClass[kSkipOpClasses] = { {nullptr}, {nullptr}, {nullptr}, {nullptr}, {nullptr} };   // v0.19.118 (census N4)
 void OnSkippedOp(UObject* op) { PortScenes::Get().OnSkippedOp(op); }
+std::atomic<const void*> g_debugTransitionClass{nullptr};   // v0.21.169 (ME2)
+bool IsDebugSequenceOp(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* seq = op ? Field<UObject*>(op, Object_Outer) : nullptr;
+    if (!seq || !eb.IsLiveObject(seq)) return false;
+    const char* n = eb.Name(seq);
+    return n && _strnicmp(n, "SEQ_DEBUG_", 10) == 0;
+}
 }
 
 #if ME_GAME == 2
 static bool SequenceTicked(EngineBridge& eb, UObject* seq);   // v0.19.129 (O1), below
+struct FactoryWatch { UObject* op; uint32_t collision; uint32_t visibility; double untilMs; };   // v0.21.114 (n18, 002794)
+static std::vector<FactoryWatch> s_factoryWatch;
+static void FactoryWatchTick(EngineBridge& eb, double now);   // below
 #endif
 
 // v0.19.118 (census N2): the handlers UE3's SequenceAction calls on each of its targets (Engine.txt, ME2 and ME1 alike)
@@ -56,7 +69,11 @@ constexpr double kOpStartTtlMs = 12000.0;
 // (which the host ran in its own load, before a join) are the client's own.
 constexpr double kOwnSpawnWindowMs = 30000.0;
 constexpr double kHostSpawnReleaseMs = 1000.0;
+constexpr double kSpawnRunGapMs = 250.0, kSpawnRunCapMs = 3000.0;   // v0.21.195 (ME2): between two host runs of one spawner started here
 constexpr int kMaxHoldLogs = 60;
+#endif
+#if ME_GAME == 1
+constexpr int kMaxHoldLogs = 60;   // v0.21.277: ConvHoldTick's lines
 #endif
 // v0.19.92 (ME2; 000807-000818): starting a host cutscene through its idle sub-sequence's input (v0.19.90, 1 of 3 runs) and making a
 // host movie wait for our own chain (v0.19.91, 0 of 3) both did worse than v0.19.89's direct starts (2 of 3); both are off, kept for
@@ -93,6 +110,19 @@ void PortScenes::Initialize() {
         KismetOpBindPacket p; memcpy(&p, d, sizeof(p));
         HandleOpBind(p);
     });
+#if ME_GAME == 1
+    net.RegisterHandler(PacketType::KismetOpSeek, [this](uint8_t, const uint8_t* d, size_t) {   // v0.21.290
+        if (!NetManager::Get().IsClient()) return;
+        KismetOpSeekPacket p; memcpy(&p, d, sizeof(p));
+        if (!std::isfinite(p.position) || p.position < 0.0f || p.position > 3600.0f) return;
+        if (!std::isfinite(p.playRate) || p.playRate < 0.01f || p.playRate > 10.0f) p.playRate = 1.0f;
+        if (m_seeks.size() > 32) m_seeks.clear();
+        m_seeks[p.opPathHash] = Seek{ p.position, p.playRate, EngineBridge::NowMs() };
+        char b[96];
+        snprintf(b, sizeof b, "PortScenes: the host's matinee #%08x is at %.1f s (rate %.2f): our late copy plays from there", p.opPathHash, p.position, p.playRate);
+        Log(b);
+    });
+#endif
 }
 
 void PortScenes::OnSessionEnded() {
@@ -105,6 +135,10 @@ void PortScenes::OnSessionEnded() {
     m_showWatch.clear();
     m_movieWatch.clear();
     m_hubTalks.clear();
+    m_liveTalk = LiveTalk{};   // v0.21.289
+#if ME_GAME == 1
+    m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+#endif
     m_hubWatch = HubWatch{};
     m_hubHoldMs = 0;
 }
@@ -152,8 +186,27 @@ void PortScenes::ScanSlice() {
         op.op = o;
         op.gobjIndex = i;
         op.lastCount = Field<int32_t>(o, SeqOp_ActivateCount);   // baseline: only new runs count
+        op.sendBase = op.lastCount;                               // v0.21.153
         m_byPtr[o] = m_ops.size();
         m_ops.push_back(op);
+#if ME_GAME == 1
+        // v0.21.291 (me1-qa 003562: the host's load replayed River Ambush at once, 4 s before this world settled, so no start went out
+        // and the client that followed the load, settled 10 s into it, saw only the host's camera): a cinematic matinee already playing
+        // when we first see it in a new world is our live cutscene; HostLiveSceneTick sends it, with where it is, to each player here
+        if (op.interp && !m_liveScene.op && NetManager::Get().IsHost() && NetManager::Get().ConnectedClientCount() > 0) {
+            const uint32_t fl = Field<uint32_t>(o, Interp_Flags);
+            if ((fl & Interp_bIsPlaying) && !(fl & Interp_bLooping) && IsCinematic(m_ops.back())) {
+                const double now = EngineBridge::NowMs();
+                m_liveScene = LiveScene{};
+                m_liveScene.op = o; m_liveScene.atMs = now;
+                m_lastSentMs[o] = now;
+                char b[64];
+                snprintf(b, sizeof b, " (at %.1f s)", Field<float>(o, Interp_Position));
+                Log("PortScenes: our cutscene " + path + " was already playing when we started watching this world" + b +
+                    ": each player in our world is sent it from where it is");
+            }
+        }
+#endif
     }
     m_scanCursor = end;
 }
@@ -258,6 +311,10 @@ void PortScenes::Tick() {
         m_lastSentMs.clear();
         m_ambientLogged.clear();
         m_hubTalks.clear();
+        m_liveTalk = LiveTalk{};   // v0.21.289
+#if ME_GAME == 1
+        m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+#endif
         m_lastHubTalkMs = 0;
         m_lastHubTalkSent = 0;
         m_hubWatch = HubWatch{};
@@ -268,22 +325,54 @@ void PortScenes::Tick() {
         m_ownSceneLevels.clear();
         m_levelLinger.clear();   // v0.19.132
         m_keptSetLogged.clear();   // v0.19.135
+        m_sceneReShown.clear();   // v0.21.131
         m_sceneKeepLogs = 0;
         m_holdLogs = m_heldCount = 0;   // v0.21.99
         m_holdOn = false;
+        m_convHoldOn = false;   // v0.21.277
+#if ME_GAME == 1
+        m_soloMute = SoloMuted{};   // v0.21.314: the old world's op
+#endif
+        m_missionWorld = m_missionHubLogged = false;
+#if ME_GAME == 2
+        s_factoryWatch.clear();   // v0.21.114: the old world's ops are gone
+#endif
     }
     NetManager& net = NetManager::Get();
     const bool active = m_forced || (net.IsActive() && (net.IsClient() || net.ConnectedClientCount() > 0));
     // v0.19.9 (D1): hubs too, for the host's talks with a squadmate a player plays (nothing else is sent or started there)
-    const bool hub = !eb.InMission();
+    bool hub = !eb.InMission();
+#if ME_GAME == 2
+    // v0.21.144 (me2-qa 003295, BioP_N7Geth1: the level's store_the_henchmen_in_the_squad emptied the squad, so this world counted as
+    // a hub; the host's Posses_Hammerhead.SeqAct_ActorFactory_2 ran 0.5 s later and was never sent, while the client's own run of it
+    // was still held (F2697), so the client never had the host's Hammerhead): a world that was a mission stays one until it changes
+    if (!hub && !m_missionWorld) {
+        m_missionWorld = true;
+    } else if (hub && m_missionWorld && eb.InGame()) {
+        hub = false;
+        if (!m_missionHubLogged) {
+            m_missionHubLogged = true;
+            Log("PortScenes: " + eb.MapName() + "'s squad is empty now (the level stored it); still a mission here: the host's runs are sent and our spawners keep following them");
+        }
+    }
+#endif
     SpawnHoldTick(active && net.IsClient() && !hub && eb.InGame() && eb.WorldSettled(), EngineBridge::NowMs());   // v0.21.99 (ME2)
+    ConvHoldTick(active && net.IsClient() && eb.InGame() && eb.WorldSettled() && PortSquad::Get().HostSpecialMode() != 0, EngineBridge::NowMs());   // v0.21.277 (ME1)
     if (!active || !eb.InGame() || !eb.WorldSettled()) { m_activated.clear(); return; }
     if (net.IsClient()) DriveTick(EngineBridge::NowMs());   // v0.19.129 (O1)
+#if ME_GAME == 2
+    FactoryWatchTick(eb, EngineBridge::NowMs());   // v0.21.114
+#endif
     if (net.IsClient() && !hub) SceneLevelKeepTick(EngineBridge::NowMs());   // v0.19.130
     ScanSlice();
     const double now = EngineBridge::NowMs();
     if (now < m_nextPollMs) return;
     m_nextPollMs = now + kPollMs;
+#if ME_GAME == 1
+    if (net.IsHost()) HostLiveTalkTick(now);   // v0.21.289
+    if (net.IsHost()) HostLiveSceneTick(now);  // v0.21.290
+    if (net.IsClient()) SeekWatchTick(now);    // v0.21.290
+#endif
     if (hub) {
         if (net.IsHost()) {
             for (auto& [op, input] : m_activated) {
@@ -353,10 +442,13 @@ void PortScenes::Tick() {
     }
     for (auto& o : m_ops) if (Alive(o)) Report(o);
     if (net.IsClient()) ClientApplyOpStarts(now);
+    // v0.21.176 (me2-qa 003442, BioP_PtyMtL): ClientApplyOpStarts takes its own hub test (!InMission), so a hub talk can start a
+    // watch in a world kept a mission by v0.21.144 (the party map stores its squad); its end, ClientHubWatchTick, ran only on the
+    // hub branch, so the watch never ended and PortSquad never took our squadmate back. It ends here too
+    if (net.IsClient()) ClientHubWatchTick(now);
 }
 
-void PortScenes::ReleaseHold(Op& o) {
-#if ME_GAME == 2
+void PortScenes::ReleaseHold(Op& o) {   // v0.21.277: both games (ME1's held story talks, ConvHoldTick)
     if (!o.held) return;
     o.held = false;
     if (m_heldCount > 0) --m_heldCount;
@@ -366,9 +458,6 @@ void PortScenes::ReleaseHold(Op& o) {
     auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
     for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i)
         if (mask & (1u << i)) Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) &= ~SeqInputLink_bDisabled;
-#else
-    (void)o;
-#endif
 }
 
 // v0.21.99 (ME2, F2697; see kOwnSpawnWindowMs; v0.21.101: plain SeqAct_ActorFactory only): on: we are a client in a mission. Every spawner of this world that isn't a prefab's
@@ -386,6 +475,7 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
     if (!on && m_heldCount == 0) return;
     if (on && now < m_holdPollMs) return;
     m_holdPollMs = now + kPollMs;
+    bool releasing = false;   // v0.21.146
     for (auto& o : m_ops) {
         if (!o.factory || o.prefab) continue;
         // v0.21.101 (me2-qa 002709, n18 Omega: the 12 BioSeqAct_RespawnFactory held here never ran, since the host's runs of that
@@ -393,7 +483,15 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
         // SeqAct_ActorFactory, whose host runs PortScenes replays (002704), is held; its subclasses run here as before .99
         if (strcmp(eb.Name(eb.ClassOf(o.op)), "SeqAct_ActorFactory") != 0) continue;
         if (!Alive(o)) { if (o.held && m_heldCount > 0) --m_heldCount; o.held = false; o.heldMask = 0; continue; }
-        if (!on || now < o.releaseUntilMs) { ReleaseHold(o); continue; }
+        // v0.21.146 (me2-qa 003299, N7Geth1: the host ran Posses_Hammerhead.SeqAct_ActorFactory_2 once, and in the 1 s it was let go
+        // here our own chain ran it twice more, so we had three Hammerheads besides our own): a released spawner is held again as
+        // soon as its one run went by (checked every tick while one is released), at the latest after the 1 s
+        if (on && now < o.releaseUntilMs && o.releaseCount >= 0 && Field<int32_t>(o.op, SeqOp_ActivateCount) > o.releaseCount) {
+            o.releaseUntilMs = 0;
+            o.releaseCount = -1;
+            Log("PortScenes: spawner " + eb.FullPath(o.op, 12) + " ran the host's run here; held again");
+        }
+        if (!on || now < o.releaseUntilMs) { ReleaseHold(o); releasing = releasing || (on && now < o.releaseUntilMs); continue; }
         auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
         for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i) {
             uint32_t& f = Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags);
@@ -403,6 +501,7 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
         }
         if (!o.held) {
             o.held = true;
+            o.everHeld = true;
             ++m_heldCount;
             if (!o.holdLogged && m_holdLogs < kMaxHoldLogs) {
                 o.holdLogged = true;
@@ -410,6 +509,172 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
                 Log("PortScenes: spawner " + eb.FullPath(o.op, 12) + " (" + eb.Name(eb.ClassOf(o.op)) + "): our own runs held; the host's runs start it here");
             }
         }
+    }
+    if (releasing) m_holdPollMs = now;   // v0.21.146: every tick while a released spawner waits for its run
+#else
+    (void)on; (void)now;
+#endif
+}
+
+#if ME_GAME == 1
+// v0.21.314 (ME1): a talk op whose talk we ended early finishes without running what the level has after the talk: its outputs' link
+// counts read 0 until it is done (the engine's op loop walks a fired output's links by that count, exe 0x51cf18), then they are back
+void PortScenes::SoloMute(UObject* op, double now) {
+    if (m_soloMute.op) return;
+    Op* o = FindOp(op);
+    if (!o || !(Field<uint32_t>(op, SeqOp_Flags) & SeqOp_bActive)) return;
+    auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+    if (!outs.Data || outs.Count <= 0 || outs.Count > 8) return;
+    m_soloMute = SoloMuted{};
+    m_soloMute.op = op;
+    m_soloMute.gobjIndex = o->gobjIndex;
+    m_soloMute.untilMs = now + 3000.0;
+    m_soloMute.n = outs.Count;
+    for (int i = 0; i < outs.Count; ++i) {
+        auto& links = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        m_soloMute.count[i] = links.Count;
+        links.Count = 0;
+    }
+}
+
+void PortScenes::SoloMuteTick(double now) {
+    if (!m_soloMute.op) return;
+    EngineBridge& eb = EngineBridge::Get();
+    Op probe;
+    probe.op = m_soloMute.op;
+    probe.gobjIndex = m_soloMute.gobjIndex;
+    if (!Alive(probe)) { m_soloMute = SoloMuted{}; return; }   // its level went away
+    const bool done = !(Field<uint32_t>(m_soloMute.op, SeqOp_Flags) & SeqOp_bActive);
+    if (!done && now < m_soloMute.untilMs) return;
+    auto& outs = Field<TArray<uint8_t>>(m_soloMute.op, SeqOp_OutputLinks);
+    for (int i = 0; outs.Data && i < std::min(outs.Count, m_soloMute.n); ++i) {
+        auto& links = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        if (links.Count == 0 && m_soloMute.count[i] > 0 && m_soloMute.count[i] <= links.Max) links.Count = m_soloMute.count[i];
+    }
+    Log("PortScenes: story talk " + eb.FullPath(m_soloMute.op, 12) + (done ? ": the op we ended is done" : ": the op we ended still runs after 3 s") +
+        "; its outputs are back");
+    m_soloMute = SoloMuted{};
+}
+#endif
+
+// v0.21.277 (ME1, me1-qa 003366, Virmire: once .276 streamed the salarian camp in on a client riding the host's Mako, the camp's
+// SeqEvent_LevelLoaded_0 chain (BIOA_JUG20_08_DSG Plot_CH2_Virmire_Rendezvous_20.jug20_sal_captainkirrahe_dlg: SequenceReference_6's
+// ActionStation and matinees, ActivateHenchmen, Delay, OverrideStagePlacement) ran BioSeqAct_StartConversation_2 on the client
+// alone: the host's copy of the chain waits in SequenceReference_6 while the host drives, so the client sat in Kirrahe's talk by
+// itself, 'STUCK conversation', no control for 68 s). on: a client while the host is in a special section (the Mako). A story
+// talk (a StartConversation whose conversation isn't ambient) can't start here by itself then: its inputs are disabled, as ME2's
+// spawners are (a bDisabled input stops the op; BioSeqAct_StartConversation is native latent, SFXGame.txt #19525, so there is no
+// script event to skip); the host's run of it starts it here (ClientApplyOpStarts releases it for that run). Ambient talks
+// (squad banter while driving) stay local. Off again: every held talk is let go (an impulse that came meanwhile is gone; the
+// host's own run starts the talk).
+void PortScenes::ConvHoldTick(bool on, double now) {
+#if ME_GAME == 1
+    EngineBridge& eb = EngineBridge::Get();
+    SoloMuteTick(now);
+    if (on != m_convHoldOn) {
+        m_convHoldOn = on;
+        int held = 0;
+        for (auto& o : m_ops) held += o.conv && o.held;
+        Log(on ? std::string("PortScenes: the host is in a special section: our story talks wait for the host's runs (our own Kismet can't start one)")
+               : "PortScenes: the host's special section is over: our story talks run by themselves again (" + std::to_string(held) + " let go)");
+    }
+    if (!on) {
+        bool any = false;
+        for (auto& o : m_ops) if (o.conv && o.held) { ReleaseHold(o); any = true; }
+        (void)any;
+        return;
+    }
+    if (now < m_convHoldPollMs) return;
+    m_convHoldPollMs = now + kPollMs;
+    for (auto& o : m_ops) {
+        if (!o.conv || o.prefab) continue;
+        if (!Alive(o)) { if (o.held && m_heldCount > 0) --m_heldCount; o.held = false; o.heldMask = 0; continue; }
+        if (now < o.releaseUntilMs) {   // released for the host's run: held again once that run went by
+            if (o.releaseCount >= 0 && Field<int32_t>(o.op, SeqOp_ActivateCount) > o.releaseCount) {
+                o.releaseUntilMs = 0;
+                o.releaseCount = -1;
+                if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: story talk " + eb.FullPath(o.op, 12) + " ran the host's run here; held again"); }
+            } else {
+                ReleaseHold(o);
+                m_convHoldPollMs = now;   // every tick while it waits for that run
+                continue;
+            }
+        }
+        if (PortGame::ConversationOpAmbient(o.op) == 1) continue;   // banter, barks: local
+        if (m_holdLateMs > 0 && !o.held) {
+            if (o.holdSeenMs <= 0) o.holdSeenMs = now;
+            if (now - o.holdSeenMs < m_holdLateMs) continue;
+        }
+        auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+        for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i) {
+            uint32_t& f = Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags);
+            if (f & SeqInputLink_bDisabled) continue;          // the level's own, or ours already
+            f |= SeqInputLink_bDisabled;
+            o.heldMask |= 1u << i;
+        }
+        // v0.21.279 (me1-qa 003375: Kirrahe's StartConversation_2 was held 0.5 s after JUG20_08 loaded here, yet conversation 690 started
+        // 2.1 s later, our own: the level's chain had reached its Play input before our first scan of the new level, and the op, active,
+        // waited for its preload; it plays once m_bPreLoading clears if m_bPlayRequested is set): a held talk caught preloading with a
+        // play request of our own has that request taken back (the host's run asks again: ForceActivateInput on Play)
+        if ((Field<uint32_t>(o.op, SeqOp_Flags) & 0x1u) != 0) {
+            uint32_t& sf = Field<uint32_t>(o.op, StartConversation_Flags124);
+            const bool pre = (sf & StartConversation_bPreLoading) != 0, asked = (sf & StartConversation_bPlayRequested) != 0;
+            // v0.21.314 (me1-qa 003733: the host's start of the talk we had ended did nothing here for 4.7 s): the request stays set while
+            // the op's talk runs, and its update returns at once without it (exe 0xc96b02), so the op could never finish. A talk of this op
+            // that has started (m_bKismetInitiated) keeps its request; it is ended below
+            UObject* own = Field<UObject*>(o.op, StartConversation_Conv);
+            const bool started = own && eb.IsLiveObject(own) && Field<UObject*>(own, Conversation_KismetStart) == o.op &&
+                                 (Field<uint32_t>(own, Conversation_Flags2C0) & Conversation_bKismetInitiated) != 0;
+            const bool play = asked && !started;
+            // v0.21.280 (me1-qa 003378: "preloading 0, play asked 1", and 690 started here 2.0 s later): any play request of ours on a
+            // held talk is taken back, preloaded or not (the op waits on its stage / speakers with the request set)
+            if (play) {
+                sf &= ~StartConversation_bPlayRequested;
+                if (++o.playClears == 2 && m_holdLogs < kMaxHoldLogs) {   // asked again after our first clear: the op (or its chain) asks each time
+                    ++m_holdLogs;
+                    Log("PortScenes: story talk " + eb.FullPath(o.op, 12) + " asked to play again here after we took the request back (taken back again)");
+                }
+            }
+            if (!o.activeLogged && m_holdLogs < kMaxHoldLogs) {
+                o.activeLogged = true;
+                ++m_holdLogs;
+                Log("PortScenes: story talk " + eb.FullPath(o.op, 12) + " was already running here when held (preloading " + (pre ? "1" : "0") +
+                    ", play asked " + (asked ? "1" : "0") + (play ? "): our play request taken back" : started ? "): its talk plays here already" : "): no play request of ours"));
+            }
+        }
+        if (!o.held) {
+            o.held = true;
+            ++m_heldCount;
+            if (!o.holdLogged && m_holdLogs < kMaxHoldLogs) {
+                o.holdLogged = true;
+                ++m_holdLogs;
+                Log("PortScenes: story talk " + eb.FullPath(o.op, 12) + ": our own start held while the host is in its special section; the host's run starts it here");
+            }
+        }
+    }
+    // v0.21.311 (me1-qa 003707: Kirrahe's talk was past its play request when we took that back; we sat in it alone for 22 s, and a
+    // talk running here keeps the host's own from starting): a held talk that runs here while the host is in none is ended, but only on
+    // a wheel that has waited 1 s with no pick (an end on a line still playing crashed ME1, v0.21.52)
+    PortGame::ConvState c;
+    UObject* by = nullptr;
+    if (PortGame::ReadConversation(c) && c.active && !c.ended && !c.ambient && c.conv && !PortTalk::Get().HostTalkActive()) {
+        UObject* ks = Field<UObject*>(c.conv, Conversation_KismetStart);
+        for (const auto& o : m_ops) if (ks && o.op == ks && o.conv && o.held) { by = ks; break; }
+    }
+    if (!by || c.replies.size() < 2 || c.selected >= 0) { m_soloWheelMs = 0; return; }
+    if (m_soloWheelMs <= 0) { m_soloWheelMs = now; return; }
+    if (now - m_soloWheelMs < 1000.0) return;
+    m_soloWheelMs = now + 4000.0;   // a refused end is tried again in 5 s
+    std::string how;
+    const bool ok = eb.IsLiveObject(c.conv) && PortGame::EndStaleConversation(c.conv, how);
+    if (ok) {   // v0.21.314 (003733): the op finishes on its next update; what the level runs after the talk waits for the host's run
+        SoloMute(by, now);
+        PortGame::EndOrphanModeSoon();   // the letterbox and talk camera stayed 3 s more
+    }
+    if (m_soloEnds < 10) {
+        ++m_soloEnds;
+        Log("PortScenes: story talk " + eb.FullPath(by, 12) + " (resref " + std::to_string(c.resRef) + ", entry " + std::to_string(c.entry) +
+            ") ran here alone while the host is in its special section: " + (ok ? "ended (" : "ending it FAILED (") + how + "); the host's run starts it here");
     }
 #else
     (void)on; (void)now;
@@ -423,6 +688,7 @@ void PortScenes::Report(Op& o) {
     const double now = EngineBridge::NowMs();
     o.lastRunMs = now;
     NetManager& net = NetManager::Get();
+    if (!net.IsHost() || net.ConnectedClientCount() == 0) o.sendBase = c - o.runsSent;   // v0.21.153: runs with no one to tell are no backlog
     if (net.IsHost() && net.ConnectedClientCount() > 0) {
         // The fallback when the Activated hook didn't see it: cutscenes and conversations by their count.
         auto sent = m_lastSentMs.find(o.op);
@@ -433,6 +699,20 @@ void PortScenes::Report(Op& o) {
         // v0.19.85 (000789: no movie was ever sent; OnOpActivated dropped movie ops): the fallback by activate count, as for
         // cutscenes (BioSeqAct_MovieBink.Activated, SFXGame.txt #16385, is what turns on game mode 8)
         else if (!recent && o.movie) HostSendOp(o.op, kKindOp, kOpInputUnknown, now);
+        // v0.21.113 (me2-qa 002784: Omega 202Warzone's RespawnFactory_1 ran twice on the host 1.3 s apart, OpNet 'host 2', and
+        // only the first reached the Activated hook, so the client never ran the second and the host's second vorcha had no copy
+        // there): a respawn factory's run seen only by its count is sent too, as input 0 ('Spawn Pawn'). Its other input, 'Abort
+        // Spawn', is linked from nothing in any ME2 level (the 104 level dumps with a BioSeqAct_RespawnFactory, 13 Dec).
+        // v0.21.153 (me2-qa 003322, N7Spdr1: the host ran RespawnFactory_0 and _5 again ~0.2 s after their first sends; HostSendOp's
+        // 300 ms 'one start per activation' and the 1.5 s 'recent' here both took the second for the first, so the client never ran
+        // it and every later spawn there was one ordinal behind): a respawn factory's runs are counted, not timed. Runs since it was
+        // found (ActivateCount) beyond the starts sent go out now, past the 300 ms window
+        else if (o.factory && c - o.sendBase > o.runsSent && EngineBridge::Get().IsA(o.op, "BioSeqAct_RespawnFactory")) {
+            const int unsent = c - o.sendBase - o.runsSent;
+            Log("PortScenes: " + EngineBridge::Get().FullPath(o.op, 12) + " ran " + std::to_string(unsent) + " more time(s) than we sent (count " +
+                std::to_string(c) + (recent ? ", the last send was moments ago" : ", not seen by the Activated hook") + "); its start sent by the count");
+            for (int k = 0; k < unsent && k < 4; ++k) HostSendOp(o.op, kKindOp, 0, now, true);
+        }
 #endif
         if (o.interp && (Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) {
             HostSendBindings(o.op);
@@ -444,13 +724,14 @@ void PortScenes::Report(Op& o) {
     if (net.IsClient() && (o.interp || o.attach)) GuardPossessed(o);
 }
 
-void PortScenes::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now) {
+void PortScenes::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now, bool force) {
     EngineBridge& eb = EngineBridge::Get();
     auto last = m_lastSentMs.find(op);
 #if ME_GAME == 2
     // v0.19.82 (ME3 v0.18.25 e16: a start on another input right after one was dropped): one start per activation and input
-    if (last != m_lastSentMs.end() && now - last->second < 300.0 && m_lastSentInput[op] == input) return;
+    if (!force && last != m_lastSentMs.end() && now - last->second < 300.0 && m_lastSentInput[op] == input) return;
 #else
+    (void)force;
     if (last != m_lastSentMs.end() && now - last->second < 300.0) return;   // one start per activation
 #endif
     // v0.19.8 (WORKLIST_2026-10-26c E3.4, run 000337: Tuchanka's crater ambient sent and started on the client every
@@ -462,6 +743,9 @@ void PortScenes::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now
     }
     m_lastSentMs[op] = now;
     m_lastSentInput[op] = input;
+#if ME_GAME == 2
+    if (Op* so = FindOp(op); so && so->factory) ++so->runsSent;   // v0.21.153
+#endif
     KismetOpStartPacket p{};
     p.kind = static_cast<KismetOpKind>(kind);
     p.inputIndex = input;
@@ -471,6 +755,23 @@ void PortScenes::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double now
     p.pathHash = Fnv1a32(p.path);
     NetManager::Get().Broadcast(CH_WORLD, p, true);
     ++m_sent;
+#if ME_GAME == 1
+    if (kind == kKindConv) {   // v0.21.289: every player watches a mission's talk; those in our world now have it
+        uint8_t present = 0;
+        FVector at;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s)
+            if (NetManager::Get().IsSlotReady(s) && PortSquad::Get().RecentPosition(s, at, 3000.0)) present |= static_cast<uint8_t>(1u << s);
+        NoteLiveTalk(op, input, 0xFE, present, now);
+    }
+    if (kind == kKindMatinee) {   // v0.21.290: a cutscene every player watches; those in our world now have it
+        uint8_t present = 0;
+        FVector at;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s)
+            if (NetManager::Get().IsSlotReady(s) && PortSquad::Get().RecentPosition(s, at, 3000.0)) present |= static_cast<uint8_t>(1u << s);
+        m_liveScene = LiveScene{};
+        m_liveScene.op = op; m_liveScene.atMs = now; m_liveScene.gotMask = present;
+    }
+#endif
     if (m_logs < kMaxLogsPerMap) {
         ++m_logs;
         Log(std::string("PortScenes: told clients the host started ") + eb.Name(eb.ClassOf(op)) + " " + path + " (input " +
@@ -498,6 +799,11 @@ void PortScenes::HostSendBindings(UObject* interp) {
         CopyToField(b.actorPath, eb.FullPath(a, 12));
         if (eb.IsA(a, "Actor") && !(Field<uint32_t>(a, Actor_HiddenFlags) & Actor_bHidden)) b.flags |= kOpBindHostShown;   // v0.19.82
         if (eb.IsA(a, "Actor")) { const FVector at = eb.Location(static_cast<AActor*>(a)); b.posX = at.X; b.posY = at.Y; b.posZ = at.Z; }
+#if ME_GAME == 1
+        // v0.21.294 (me1-qa 003579, ME1 protocol 522): which squadmate the actor is (its hench_ tag), so a client binds its own copy of
+        // that squadmate whatever its name or place there
+        if (eb.IsA(a, "BioPawn")) b.reserved[0] = PortGame::Identify(static_cast<APawn*>(a));
+#endif
         NetManager::Get().Broadcast(CH_WORLD, b, true);
         ++sent;
     }
@@ -519,7 +825,11 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
     const std::string group = SafeString(p.groupName);
     for (Bind& b : list)
         if (b.group == group) { b.actorPath = SafeString(p.actorPath); b.actorClass = SafeString(p.actorClass); b.pos = FVector(p.posX, p.posY, p.posZ); b.applied = false;
-                                b.hostShown = (p.flags & kOpBindHostShown) != 0; return; }
+                                b.hostShown = (p.flags & kOpBindHostShown) != 0;
+#if ME_GAME == 1
+                                b.squadId = p.reserved[0];
+#endif
+                                return; }
     if (list.size() >= 32) return;
     Bind b;
     b.group = group;
@@ -527,6 +837,9 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
     b.actorClass = SafeString(p.actorClass);
     b.pos = FVector(p.posX, p.posY, p.posZ);
     b.hostShown = (p.flags & kOpBindHostShown) != 0;
+#if ME_GAME == 1
+    b.squadId = p.reserved[0];   // v0.21.294
+#endif
     list.push_back(b);
     if (m_binds.size() > 256) m_binds.clear();
 }
@@ -575,7 +888,10 @@ static bool OutputsReach(EngineBridge& eb, UObject* from, UObject* target, int d
             UObject* to = Field<UObject*>(links.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
             if (!to || !eb.IsLiveObject(to)) continue;
             if (to == target) return true;
-            if (depth > 0 && eb.IsA(to, "SeqAct_Switch") && OutputsReach(eb, to, target, depth - 1)) return true;
+            // v0.21.150 (me2-qa 003315, BioD_N7Spdr1_100 Combat: SpawnLocation_0 -> SeqCond_CompareBool_3 -> Switch_1 / SeqAct_SetBool_0 ->
+            // RespawnFactory_0/3/5): flow-only ops in between (a switch, a condition, a variable set, a gate) are followed too
+            if (depth > 0 && (eb.IsA(to, "SeqAct_Switch") || eb.IsA(to, "SequenceCondition") || eb.IsA(to, "SeqAct_SetSequenceVariable") ||
+                              eb.IsA(to, "SeqAct_Gate")) && OutputsReach(eb, to, target, depth - 1)) return true;
         }
     }
     return false;
@@ -602,7 +918,7 @@ static std::string PrimeRespawnFactory(EngineBridge& eb, UObject* op) {
     std::string from;
     for (int i = 0; locCls && seq && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, locCls) || Field<UObject*>(o, SeqObj_ParentSequence) != seq || !OutputsReach(eb, o, op, 1)) continue;
+        if (!o || !eb.IsA(o, locCls) || Field<UObject*>(o, SeqObj_ParentSequence) != seq || !OutputsReach(eb, o, op, 3)) continue;
         from += (from.empty() ? "" : ", ") + eb.NameWithNumber(o);
         auto& lvl = Field<TArray<uint8_t>>(o, SeqOp_VariableLinks);
         for (int j = 0; lvl.Data && j < lvl.Count && j < 16; ++j) {
@@ -622,18 +938,75 @@ static std::string PrimeRespawnFactory(EngineBridge& eb, UObject* op) {
     r.aoSpawnPoints.Count = static_cast<int32_t>(points.size());
     r.aoSpawnPoints.Max = static_cast<int32_t>(points.size());
     const bool ok = eb.Call(data, "RequestSpawn", "SFXCombatStateData", &r);
+    // v0.21.114 (me2-qa 002794: the host's 2nd and 3rd runs of 202Warzone's RespawnFactory_13 were started here, counted, and made
+    // no pawn, while the host's made one each): the host already spawned, so this run must too. The factory's own spawn tests can
+    // refuse here what the host's world allowed: bTestSpawnVisibility (a point our player sees) and bCheckSpawnCollision (our copy
+    // of the pawn from its last run, still there). Both off for this run, put back 3 s later; the result is logged then.
+    const uint32_t af = Field<uint32_t>(op, ActorFactory_Flags16C), aif = Field<uint32_t>(op, AIFactory_Flags18C);
+    char state[160];
+    std::snprintf(state, sizeof state, "; before: active %d, spawning %d, spawned %d, visibility test %d, collision test %d",
+                  (Field<uint32_t>(op, SeqOp_Flags) & 0x1u) ? 1 : 0, (af & ActorFactory_bIsSpawning) ? 1 : 0, Field<int32_t>(op, ActorFactory_SpawnedCount),
+                  (aif & AIFactory_bTestSpawnVisibility) ? 1 : 0, (af & ActorFactory_bCheckSpawnCollision) ? 1 : 0);
+    Field<uint32_t>(op, ActorFactory_Flags16C) = af & ~ActorFactory_bCheckSpawnCollision;
+    Field<uint32_t>(op, AIFactory_Flags18C) = aif & ~AIFactory_bTestSpawnVisibility;
+    if (s_factoryWatch.size() < 16) s_factoryWatch.push_back(FactoryWatch{ op, af & ActorFactory_bCheckSpawnCollision, aif & AIFactory_bTestSpawnVisibility, EngineBridge::NowMs() + 3000.0 });
     return "; its combat data's spawn request " + std::string(ok ? "set to " : "could NOT be set to ") + std::to_string(points.size()) + " spawn point(s) of " + from +
-           " (our own chain didn't run)";
+           " (our own chain didn't run)" + state + "; its spawn tests off for 3 s";
+}
+// v0.21.114: 3 s after a host-started respawn factory run, its result here, and its own spawn tests back as they were
+static void FactoryWatchTick(EngineBridge& eb, double now) {
+    for (size_t i = 0; i < s_factoryWatch.size();) {
+        FactoryWatch& w = s_factoryWatch[i];
+        if (now < w.untilMs) { ++i; continue; }
+        if (w.op && eb.IsLiveObject(w.op)) {
+            Field<uint32_t>(w.op, ActorFactory_Flags16C) |= w.collision;
+            Field<uint32_t>(w.op, AIFactory_Flags18C) |= w.visibility;
+            Log("PortScenes: the host's run of " + eb.FullPath(w.op, 12) + " here: spawned " + std::to_string(Field<int32_t>(w.op, ActorFactory_SpawnedCount)) +
+                ", active " + ((Field<uint32_t>(w.op, SeqOp_Flags) & 0x1u) ? "1" : "0") + ", spawning " + ((Field<uint32_t>(w.op, ActorFactory_Flags16C) & ActorFactory_bIsSpawning) ? "1" : "0") +
+                "; its spawn tests back on");
+        }
+        s_factoryWatch.erase(s_factoryWatch.begin() + i);
+    }
 }
 #endif
 
 void PortScenes::ClientApplyOpStarts(double now) {
     if (m_starts.empty()) { m_hubHoldMs = 0; return; }
     EngineBridge& eb = EngineBridge::Get();
-    const bool hub = !eb.InMission();
+    const bool hubWorld = !eb.InMission();
+#if ME_GAME == 2
+    // v0.21.183 (me2-qa 003480, BioP_PtyMtL: the host's Hock.SeqAct_ToggleHidden_0, Toggle_0/_1 and ForceField.SeqAct_ToggleHidden_1
+    // were kept here for good, 'still due', 'host ran it 1 times, here 0'): the party map stores its squad, so InMission is false
+    // while the tick keeps the world a mission (v0.21.144), and every non-talk start waited as a hub's. Such a world's ops start as
+    // a mission's; its talks keep the hub path (the arrival talk's watch, v0.21.176, 003450)
+    const bool keptMission = hubWorld && m_missionWorld && eb.InGame();
+#else
+    const bool keptMission = false;
+#endif
     std::vector<PendingStart> keep;
     for (PendingStart& ps : m_starts) {
+        const bool hub = hubWorld && (ps.kind == kKindConv || !keptMission);
         const char* kind = ps.kind == kKindConv ? "conversation op" : ps.kind == kKindOp ? "op" : "cutscene";
+#if ME_GAME == 1
+        // v0.21.289 (ME1, DECISIONS bc8cb9c4; the 19 Dec session's talk 916 in the Normandy's cargo bay: the host sent it to Alex, whose
+        // game didn't have BIOA_NOR10_11_DS1 (another deck), so it waited for that level for 3 minutes and never played): a talk the host
+        // sent us that is still running there has its level loaded and shown here; one the host has ended by now isn't started late
+        const bool hostTalks = PortTalk::Get().HostTalkActive();
+        if (ps.kind == kKindConv && now - ps.arrivedMs > 5000.0 && !hostTalks) {
+            Log("PortScenes: the host's conversation op " + ps.path + ": the host's talk ended before it could start here (" +
+                std::to_string(static_cast<int>((now - ps.arrivedMs) / 1000.0)) + " s after it came); not started");
+            continue;
+        }
+        if (ps.kind == kKindConv && hostTalks && now - ps.arrivedMs < 60000.0 && now - ps.levelAskMs > 1000.0) {
+            const size_t dot = ps.path.find('.');
+            const std::string pkg = dot == std::string::npos ? std::string() : ps.path.substr(0, dot);
+            const int st = pkg.empty() ? -1 : eb.StreamingLevelState(pkg);
+            if (st == 0 || st == 1) {
+                ps.levelAskMs = now;
+                PortSquad::Get().ShowLevel(pkg, "the host's talk " + ps.path + " runs there and is due here", now);
+            }
+        }
+#endif
         // v0.19.9 (D1): in a hub the host sends only its talks with our squadmate; anything else waits as before (a mission's)
         if (hub && ps.kind != kKindConv) { keep.push_back(ps); continue; }
         if (!ps.op) {                                   // among the ops we watch (same path on both machines)
@@ -648,12 +1021,51 @@ void PortScenes::ClientApplyOpStarts(double now) {
             }
             ps.countAtArrival = Field<int32_t>(ps.op, SeqOp_ActivateCount);
             if (Op* o = FindOp(ps.op)) ps.ranJustBefore = o->lastRunMs > 0 && ps.arrivedMs - o->lastRunMs < 3000.0;
+#if ME_GAME == 2
+            // v0.21.156 (me2-qa 003332, N7Spdr2: the host's 3rd run of cargo_fight RespawnFactory_1 arrived 1.7 s after we had started its
+            // 2nd here and was dropped with no line, so every later spawn there was one ordinal behind): a spawner held here never runs
+            // by itself; its last run was a host run we started, not ours, so a host start soon after it is a new run
+            // v0.21.158 (me2-qa 003338, N7Spdr2: cargo_fight RespawnFactory_1 isn't held there, its starts wait for our own trigger, so
+            // everHeld stayed off and the host's 3rd run, 1.9 s after our start of its 2nd, was 'taken as ours ... ran just before'): the
+            // last run here also counts as the host's when it came within 3 s after one of our starts of a host run
+            if (Op* o = FindOp(ps.op); o && o->factory && ps.ranJustBefore &&
+                (o->everHeld || (o->hostStartMs > 0 && o->lastRunMs >= o->hostStartMs && o->lastRunMs - o->hostStartMs < 3000.0))) {
+                ps.ranJustBefore = false;
+                if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host's next run of spawner " + ps.path + " came " +
+                    std::to_string(static_cast<int>(ps.arrivedMs - o->lastRunMs)) + " ms after its last run here (the host's, started by us): kept"); }
+            }
+#endif
         }
         if (eb.IsPendingKill(ps.op)) { Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + " was unloaded here"); continue; }
-        if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) continue;   // ours ran it
+        if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) {   // ours ran it
+#if ME_GAME == 2
+            if (Op* fo = FindOp(ps.op); fo && fo->factory && m_holdLogs < kMaxHoldLogs) {   // v0.21.156: never silent for a spawner
+                ++m_holdLogs;
+                Log("PortScenes: the host's run of spawner " + ps.path + " taken as ours here (count " + std::to_string(Field<int32_t>(ps.op, SeqOp_ActivateCount)) +
+                    ", " + std::to_string(ps.countAtArrival) + " at its arrival" + (ps.ranJustBefore ? ", ran just before" : "") + "): not started");
+            }
+#endif
+            continue;
+        }
         Op* heldOp = FindOp(ps.op);   // v0.21.99 (ME2): a held spawner can't run here by itself: start the host's run at once
         const bool heldSpawner = heldOp && heldOp->held;
         if (!heldSpawner && now - ps.arrivedMs < (hub ? kHubStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
+#if ME_GAME == 2
+        // v0.21.195 (me2-qa 003676, Exp1Lvl1 400Office: the host ran Fourth_Wave.RespawnFactory_3 twice 0.16 s apart and made two pawns;
+        // we started both runs 15 ms apart and made one, so the host's BioPawn_15 was never seen here; RespawnFactory_1 too): a run sets
+        // SpawnedCount to 0 and starts the spawn over (SFXSeqAct_AIFactory.Activated, SFXGame.txt), so a second start before the first
+        // one's pawn is out replaces it. The next host run waits until the last one we started is over (kSpawnRunCapMs at most)
+        if (heldOp && heldOp->factory && heldOp->hostStartMs > 0 && now - heldOp->hostStartMs < kSpawnRunCapMs &&
+            (now - heldOp->hostStartMs < kSpawnRunGapMs || (Field<uint32_t>(ps.op, SeqOp_Flags) & 0x1u) ||
+             (Field<uint32_t>(ps.op, ActorFactory_Flags16C) & ActorFactory_bIsSpawning))) {
+            if (!ps.spawnWaitLogged) {
+                ps.spawnWaitLogged = true;
+                if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host's next run of spawner " + ps.path + " waits: the last one we started is still spawning"); }
+            }
+            keep.push_back(ps);
+            continue;
+        }
+#endif
 #if ME_GAME == 1
         // v0.21.205 (E2442-1, 002442/002464: a wall instead of the talk in 3 of 6): the host lends our squadmate 1.5 s into its talk, as
         // long as we wait to start ours, so either came first; started while we still played the squadmate, the talk's camera stayed wrong.
@@ -681,7 +1093,8 @@ void PortScenes::ClientApplyOpStarts(double now) {
             continue;
         }
 #endif
-#if ME_GAME == 2
+        // ME1 v0.21.300 (me1-qa 003609, Eden Prime's river ambush: our copy of its cutscene ran 2.3 s behind the host's, so we started the
+        // host's SeqAct_ToggleHidden_1 at 1.5 s and our cutscene ran it again as it ended: the ambush's sequence ran twice here): ME1 too
         // v0.19.137 (000979-000989, every arrival run: part2's SeqAct_Toggle_0 'host 1, here 2'): the host's op is fed here by our
         // own copy of a matinee that still plays (our copy started ~1.6 s after the host's, so the host's Completed came first and
         // we replayed it 1.5 s later, then our matinee ran it again). Wait for our matinee (30 s cap); dropped above if it runs it.
@@ -696,6 +1109,7 @@ void PortScenes::ClientApplyOpStarts(double now) {
                 continue;
             }
         }
+#if ME_GAME == 2
         // v0.19.91 (000812/000813: a host movie we started while our own copy of the matinee before it still played stayed
         // queued, alone, and never ran; in every pass our own chain started it or ours came after): our chain goes first. A host
         // movie waits 4 s and while a cutscene of ours plays (up to 30 s), and is dropped above if our chain runs it meanwhile.
@@ -745,7 +1159,12 @@ void PortScenes::ClientApplyOpStarts(double now) {
             const std::string pkg = dot == std::string::npos ? ps.path : ps.path.substr(0, dot);
             const int st = eb.StreamingLevelState(pkg);
             if (st == 0 || st == 1) {
-                if (now - ps.arrivedMs < kOpStartTtlMs) { keep.push_back(ps); continue; }
+#if ME_GAME == 1
+                const double ttl = (ps.kind == kKindConv && PortTalk::Get().HostTalkActive()) ? 60000.0 : kOpStartTtlMs;   // v0.21.289
+#else
+                const double ttl = kOpStartTtlMs;
+#endif
+                if (now - ps.arrivedMs < ttl) { keep.push_back(ps); continue; }
                 Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + ": not started here, its level " + pkg + " is " +
                     (st == 1 ? "loaded, not shown" : "not loaded") + " here (we are too far from it)");
                 continue;
@@ -805,14 +1224,95 @@ void PortScenes::ClientApplyOpStarts(double now) {
 #if ME_GAME == 2
         if (heldSpawner) {   // v0.21.99: the host ran this spawner: let it run here once
             heldOp->releaseUntilMs = now + kHostSpawnReleaseMs;
+            heldOp->releaseCount = Field<int32_t>(heldOp->op, SeqOp_ActivateCount);   // v0.21.146
+            m_holdPollMs = 0;
             ReleaseHold(*heldOp);
             if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host ran spawner " + ps.path + ": started here"); }
         }
         if (NetManager::Get().IsClient() && startOp == ps.op && startInput == 0) via += PrimeRespawnFactory(eb, startOp);   // v0.21.102 (n18)
 #endif
+#if ME_GAME == 1
+        if (heldSpawner && heldOp->conv) {   // v0.21.277: a story talk held while the host is in the Mako: let the host's run through
+            heldOp->releaseUntilMs = now + 3000.0;
+            heldOp->releaseCount = Field<int32_t>(heldOp->op, SeqOp_ActivateCount);
+            m_convHoldPollMs = 0;
+            ReleaseHold(*heldOp);
+            via += "; our hold on it let go for this run";
+        }
+#endif
+#if ME_GAME == 1
+        // v0.21.290 (ME1, DECISIONS bc8cb9c4, the cutscene half): a host cutscene that starts here late (we came into the host's world
+        // while it played: the host sent where it is; or it started here 4 s or more after the host's) plays from the host's position,
+        // through SeqAct_Interp.ForceStartPosition (put back by SeekWatchTick); one the host is about to finish isn't started here
+        float seekTo = -1.0f;
+        std::string seekHow;
+        if (isInterp && ps.kind != kKindConv && startOp == ps.op && startInput == 0 && !(Field<uint32_t>(ps.op, Interp_Flags) & (Interp_bLooping | Interp_bIsPlaying))) {
+            float rate = Field<float>(ps.op, Interp_PlayRate);
+            if (!(rate > 0.01f && rate < 10.0f)) rate = 1.0f;
+            auto sk = m_seeks.find(ps.hash);
+            if (sk != m_seeks.end() && now - sk->second.atMs < 30000.0) {
+                seekTo = sk->second.pos + static_cast<float>((now - sk->second.atMs) / 1000.0) * sk->second.rate;
+                seekHow = "the host's position";
+                m_seeks.erase(sk);
+            } else if (now - ps.arrivedMs > 4000.0) {
+                seekTo = static_cast<float>((now - ps.arrivedMs) / 1000.0) * rate;
+                seekHow = "the time since the host's start";
+            }
+            UObject* data = InterpDataOf(ps.op);   // v0.21.294 (003579: "of 0.0"): InterpData is set only once it has played
+            const float len = data && eb.IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f;
+            if (seekTo >= 0.0f && len > 0.0f && seekTo > len - 1.0f) {
+                char b[96];
+                snprintf(b, sizeof b, " (at %.1f of %.1f s by %s)", seekTo, len, seekHow.c_str());
+                Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + " is nearly over on the host" + b + ": not started here");
+                continue;
+            }
+            if (seekTo >= 1.5f) {
+                SeekWatch w;
+                w.op = ps.op; w.want = seekTo; w.startMs = now; w.path = eb.FullPath(ps.op, 4);
+                uint32_t& fl = Field<uint32_t>(ps.op, Interp_Flags);
+                w.forceFlagWas = fl & Interp_bForceStartPos;
+                w.forceWas = Field<float>(ps.op, Interp_ForceStartPosition);
+                Field<float>(ps.op, Interp_ForceStartPosition) = seekTo;
+                fl |= Interp_bForceStartPos;
+                if (m_seekWatch.size() < 8) m_seekWatch.push_back(w);
+                char b[96];
+                snprintf(b, sizeof b, "; it starts at %.1f s of %.1f (%s)", seekTo, len, seekHow.c_str());
+                via += b;
+            }
+        }
+#endif
+#if ME_GAME == 1
+        // v0.21.291 (me1-qa 003562): the host's late start (it comes with a seek) of a cutscene our copy already plays is ignored
+        if (isInterp && ps.kind != kKindConv && startOp == ps.op && startInput == 0 && (Field<uint32_t>(ps.op, Interp_Flags) & Interp_bIsPlaying)) {
+            if (auto sk = m_seeks.find(ps.hash); sk != m_seeks.end()) {
+                m_seeks.erase(sk);
+                char b[48];
+                snprintf(b, sizeof b, " (ours at %.1f s)", Field<float>(ps.op, Interp_Position));
+                Log(std::string("PortScenes: the host sent its ") + kind + " " + ps.path + " again with where it is, but our copy plays it" + b + ": left as it is");
+                continue;
+            }
+        }
+#endif
+#if ME_GAME == 1
+        if (ps.kind == kKindConv && startOp == ps.op) via += PortTalk::Get().PrimeStart(ps.op, now);   // v0.21.301
+#endif
         Parms::ForceActivateInput f{ startInput };
         const bool called = eb.Call(startOp, "ForceActivateInput", "SequenceOp", &f);
+#if ME_GAME == 2
+        if (called) if (Op* so = FindOp(startOp); so && so->factory) so->hostStartMs = now;   // v0.21.158
+#endif
         ++m_started;
+#if ME_GAME == 2
+        // v0.21.151 (me2-qa 003318, N7Spdr1: the host ran RespawnFactory_0 and _5 twice 0.4 s apart; we started the first run here,
+        // and the second, queued meanwhile, read that start as our own chain's run and was dropped): a spawner's other queued host
+        // runs don't count this start as theirs
+        if (called && heldOp && heldOp->factory) {
+            int later = 0;
+            for (PendingStart& k : m_starts)
+                if (&k != &ps && k.op == ps.op && k.countAtArrival >= 0 && k.arrivedMs >= ps.arrivedMs) { ++k.countAtArrival; ++later; }
+            if (later) via += "; " + std::to_string(later) + " more run(s) of it from the host queued here";
+        }
+#endif
 #if ME_GAME == 2
         if (called && NetManager::Get().IsClient()) DriveIfOrphaned(startOp, ps.path, now);   // v0.19.129 (O1)
 #endif
@@ -849,6 +1349,12 @@ void PortScenes::ClientApplyOpStarts(double now) {
             (inName.empty() ? "" : " (" + inName + ")") + " (its trigger didn't run here " +
             std::to_string(static_cast<int>(now - ps.arrivedMs)) + " ms after the host's start)" + via + ": " + (called ? "OK" : "FAILED") + bound);
         if (hub && called) {   // v0.19.9 (D1): the host's talk with our squadmate; v0.20.5: or near us / asked for by us
+#if ME_GAME == 1
+            if (ps.kind == kKindConv) {   // v0.21.296 (me1-qa 003594): its room stays shown while it plays (PortSquad::KeepTalkLevel)
+                const size_t dot = ps.path.find('.');
+                if (dot != std::string::npos) PortSquad::Get().KeepTalkLevel(ps.path.substr(0, dot), now + 5000.0);
+            }
+#endif
             const PortGame::SquadInfo* info = PortGame::Info(PortSquad::Get().ClaimOf(NetManager::Get().MySlot()));
             const bool lent = PortBorrow::Get().MineLent();
             const bool fresh = !m_hubWatch.active;
@@ -951,6 +1457,261 @@ void PortScenes::HostSendHubOp(UObject* op, uint8_t input, uint8_t slot) {
     ++m_sent;
 }
 
+void PortScenes::NoteClientWorld(uint8_t slot) {
+#if ME_GAME == 1
+    if (slot == 0 || slot >= kMaxPlayers) return;
+    m_clientWorldMs[slot] = EngineBridge::NowMs();
+    if (m_liveTalk.op || m_liveScene.op)
+        Log("PortScenes: " + PortSquad::Get().PlayerName(slot) + " is in a new world (its plot table ask) while our " +
+            (m_liveScene.op ? "cutscene" : "talk") + " runs: it counts as in our world for it");
+#else
+    (void)slot;
+#endif
+}
+
+#if ME_GAME == 1
+// v0.21.293 (me1-qa 003570: the client that followed the host's load into River Ambush had its Kaidan borrowed by the story, sent no
+// transforms, and was never sent the scene): a player is in our world by its transforms, or for 60 s after it told us of a new world
+// (until its next transform takes over). sinceMs: when that note came (0 when the transforms decide)
+bool PortScenes::InOurWorld(uint8_t s, double now, double& sinceMs) {
+    sinceMs = 0;
+    if (!NetManager::Get().IsSlotReady(s)) { m_clientWorldMs[s] = 0; return false; }
+    const double w = m_clientWorldMs[s];
+    if (w > 0 && now - w < 60000.0) sinceMs = w;
+    else m_clientWorldMs[s] = 0;
+    FVector at;
+    return PortSquad::Get().RecentPosition(s, at, 3000.0) || sinceMs > 0;
+}
+
+void PortScenes::NoteLiveTalk(UObject* op, uint8_t input, uint8_t forMask, uint8_t gotMask, double now) {
+    if (m_liveTalk.op != op) { m_liveTalk = LiveTalk{}; m_liveTalk.op = op; m_liveTalk.input = input; m_liveTalk.atMs = now; }
+    m_liveTalk.forMask |= forMask;
+    m_liveTalk.gotMask |= gotMask;
+}
+
+// v0.21.289 (ME1, DECISIONS bc8cb9c4; the 19 Dec session: a player who wasn't in our world when our talk started sat it out): while
+// our talk runs, a player it is for that has been in our world 2.5 s (its transforms come) without having it (it joined, or reloaded:
+// no transform for 3 s takes it away) is sent its start and our picks so far; its copy starts late there and catches up (PortTalk)
+#if ME_GAME == 1
+// v0.21.294 (me1-qa 003580: the host started Chakwas's talk 31 s before the first player joined; nothing watched it, as ops are watched
+// only while a player is connected, so the player that loaded beside the host mid-talk never got it): a non-ambient conversation
+// that runs with no live talk known is our talk from before; its StartConversation op is the active (latent) one, found once the
+// scan has it. In a hub it goes through the hub rules (as a talk that just began; later arrivals by HostLiveTalkTick), in a mission
+// it is for every player.
+void PortScenes::AdoptRunningTalk(double now) {
+    PortGame::ConvState c;
+    if (!PortGame::ReadConversation(c) || !c.active || c.ended || c.ambient) { m_adoptTriedRes = 0; return; }
+    if (m_adoptTriedRes == c.resRef && now - m_adoptTriedMs < 1000.0) return;
+    m_adoptTriedRes = c.resRef;
+    m_adoptTriedMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    for (HubTalk& t : m_hubTalks) if (eb.IsLiveObject(t.op)) return;   // HostHubTalkTick has one
+    UObject* op = nullptr;
+    for (Op& o : m_ops)
+        if (o.conv && Alive(o) && (Field<uint32_t>(o.op, SeqOp_Flags) & 0x1u) && PortGame::ConversationOpAmbient(o.op) != 1) { op = o.op; break; }
+    if (!op) return;   // not scanned yet: asked again in 1 s
+    const bool hub = !eb.InMission();
+    if (hub) {
+        if (m_hubTalks.size() < 16) { m_lastHubTalkMs = now; m_lastHubTalkSent = 0; m_hubTalks.push_back({ op, kOpInputUnknown, now, 0, 0 }); }
+    } else {
+        NoteLiveTalk(op, kOpInputUnknown, 0xFE, 0, now);
+    }
+    Log("PortScenes: our " + std::string(hub ? "hub " : "") + "talk " + eb.FullPath(op, 12) + " (resref " + std::to_string(c.resRef) + ", entry " +
+        std::to_string(c.entry) + ") was already running when a player joined" + ": its players get it as they come into our world");
+}
+#endif
+
+void PortScenes::HostLiveTalkTick(double now) {
+#if ME_GAME == 1
+    if (!m_liveTalk.op) AdoptRunningTalk(now);   // v0.21.294
+#endif
+    if (!m_liveTalk.op) return;
+    EngineBridge& eb = EngineBridge::Get();
+    PortGame::ConvState c;
+    const bool running = PortGame::ReadConversation(c) && c.active && !c.ended && !c.ambient;
+    if (!running || !eb.IsLiveObject(m_liveTalk.op) || eb.IsPendingKill(m_liveTalk.op)) {
+        if (now - m_liveTalk.atMs > 3000.0 || !eb.IsLiveObject(m_liveTalk.op)) m_liveTalk = LiveTalk{};   // 3 s for the talk to begin
+        return;
+    }
+#if ME_GAME == 1
+    // v0.21.299 (me1-qa 003606, the Normandy briefing: Meet_Captain_in_Comm_Room's StartConversation_1 and _2 were activated on Begin
+    // PreLoad; their Play came later, on ops already active, which runs no Activated, so we saw only the preload. The player near the host
+    // got "Begin PreLoad" and its copy of 206 never played; 240, from the other op, was never offered): the op that started the running
+    // talk (its m_pKismetStart) is our live talk, on Play. A talk we noted on another input goes out again on Play to every player it is for.
+    if (UObject* ks = c.conv ? Field<UObject*>(c.conv, Conversation_KismetStart) : nullptr; ks && eb.IsLiveObject(ks)) {
+        if (ks != m_liveTalk.op) {
+            const bool hub = !eb.InMission();
+            Log("PortScenes: our running talk (resref " + std::to_string(c.resRef) + ") was started by " + eb.FullPath(ks, 12) + ", not by " +
+                eb.FullPath(m_liveTalk.op, 12) + " (its Play came on an op already active): that op is our live talk now, on Play");
+            m_liveTalk = LiveTalk{};
+            m_liveTalk.op = ks; m_liveTalk.input = 0; m_liveTalk.atMs = now; m_liveTalk.hub = hub;
+            if (!hub) m_liveTalk.forMask = 0xFE;
+        } else if (m_liveTalk.input != 0 && m_liveTalk.input != kOpInputUnknown) {
+            Log("PortScenes: our live talk " + eb.FullPath(ks, 12) + " (resref " + std::to_string(c.resRef) + ") was sent on input " +
+                std::to_string(m_liveTalk.input) + "; it plays now, so its players get it again on Play");
+            m_liveTalk.input = 0;
+            m_liveTalk.gotMask = 0;
+        }
+    }
+#endif
+    NetManager& net = NetManager::Get();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        const uint8_t bit = static_cast<uint8_t>(1u << s);
+        double since = 0;
+        if (!InOurWorld(s, now, since)) {
+            if (m_liveTalk.absentMs[s] <= 0) m_liveTalk.absentMs[s] = now;
+            m_liveTalk.presentMs[s] = 0;
+            if ((m_liveTalk.gotMask & bit) && now - m_liveTalk.absentMs[s] > 3000.0) {
+                m_liveTalk.gotMask &= static_cast<uint8_t>(~bit);
+                Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " left our world during our talk (resref " + std::to_string(c.resRef) +
+                    "); it gets the talk again when it is back");
+            }
+            continue;
+        }
+        m_liveTalk.absentMs[s] = 0;
+        if (since > 0 && (m_liveTalk.gotMask & bit) && since > m_liveTalk.atMs) {   // v0.21.293: a new world since it got the talk
+            m_liveTalk.gotMask &= static_cast<uint8_t>(~bit);
+            m_liveTalk.presentMs[s] = since;
+            Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " loaded a new world during our talk (resref " + std::to_string(c.resRef) + "); it gets the talk again");
+        }
+        if (m_liveTalk.presentMs[s] <= 0) m_liveTalk.presentMs[s] = since > 0 ? since : now;
+        if ((m_liveTalk.gotMask & bit) || now - m_liveTalk.presentMs[s] < 2500.0) continue;
+        // v0.21.291 (me1-qa 003561: a hub talk the host started with nobody near was never sent to a player who came later): a hub
+        // talk's rules are asked again for a player that arrives or comes near while it runs
+        if (!(m_liveTalk.forMask & bit) && m_liveTalk.hub && now - m_liveTalk.evalMs[s] >= 1000.0) {
+            m_liveTalk.evalMs[s] = now;
+            std::string why[kMaxPlayers], nearWhy[kMaxPlayers], notWhy[kMaxPlayers];
+            HubTalk ht; ht.op = m_liveTalk.op; ht.input = m_liveTalk.input; ht.atMs = m_liveTalk.atMs; ht.askedBy = m_liveTalk.askedBy;
+            const uint8_t mask = static_cast<uint8_t>(HubTalkSlots(m_liveTalk.op, why) | HubNearSlots(ht, nearWhy, notWhy));
+            if (mask & bit) {
+                m_liveTalk.forMask |= bit;
+                Log("PortScenes: our hub talk " + eb.FullPath(m_liveTalk.op, 12) + " is for " + PortSquad::Get().PlayerName(s) + " now (" +
+                    (why[s].empty() ? nearWhy[s] : why[s]) + ")");
+            }
+        }
+        if (!(m_liveTalk.forMask & bit)) continue;
+        HostSendHubOp(m_liveTalk.op, m_liveTalk.input, s);
+#if ME_GAME == 1
+        // v0.21.300 (me1-qa 003610: "no vote ...: a hub talk of ours no player watches" 1.5 s after the late player was sent the talk)
+        if (m_liveTalk.hub && m_lastHubTalkMs > 0) m_lastHubTalkSent |= bit;
+#endif
+        const int picks = PortTalk::Get().ResendTalkTo(s, c.resRef);
+        PortTalk::Get().ReopenVoteFor(s, c.resRef, now);   // v0.21.292 (me1-qa 003565)
+        m_liveTalk.gotMask |= bit;
+        m_clientWorldMs[s] = 0;   // v0.21.293: answered
+        Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " came into our world " + std::to_string(static_cast<int>((now - m_liveTalk.atMs) / 1000.0)) +
+            " s into our talk " + eb.FullPath(m_liveTalk.op, 12) + " (resref " + std::to_string(c.resRef) + ", entry " + std::to_string(c.entry) +
+            "): sent it its start and " + std::to_string(picks) + " pick(s) so far, so its copy joins partway");
+    }
+}
+
+// v0.21.290 (ME1, DECISIONS bc8cb9c4, the cutscene half): while our cinematic matinee plays, a player that has been in our world 2.5 s
+// without having it (it joined, or reloaded: no transform for 3 s) is sent its start, its group bindings and where it is now; its
+// copy plays from there (ClientApplyOpStarts' ForceStartPosition). A matinee within 2 s of its end isn't sent.
+void PortScenes::HostLiveSceneTick(double now) {
+    if (!m_liveScene.op) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* op = m_liveScene.op;
+    if (!eb.IsLiveObject(op) || eb.IsPendingKill(op)) { m_liveScene = LiveScene{}; return; }
+    const uint32_t f = Field<uint32_t>(op, Interp_Flags);
+    if (!(f & Interp_bIsPlaying) || (f & Interp_bLooping)) {
+        if (now - m_liveScene.atMs > 3000.0) m_liveScene = LiveScene{};   // 3 s for it to begin
+        return;
+    }
+    UObject* data = Field<UObject*>(op, Interp_InterpData);
+    const float len = data && eb.IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f;
+    const float pos = Field<float>(op, Interp_Position);
+    float rate = Field<float>(op, Interp_PlayRate);
+    if (!(rate > 0.01f && rate < 10.0f)) rate = 1.0f;
+    NetManager& net = NetManager::Get();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        const uint8_t bit = static_cast<uint8_t>(1u << s);
+        double since = 0;
+        if (!InOurWorld(s, now, since)) {
+            if (m_liveScene.absentMs[s] <= 0) m_liveScene.absentMs[s] = now;
+            m_liveScene.presentMs[s] = 0;
+            if ((m_liveScene.gotMask & bit) && now - m_liveScene.absentMs[s] > 3000.0) {
+                m_liveScene.gotMask &= static_cast<uint8_t>(~bit);
+                // v0.21.291 (me1-qa 003562: logged 4 s into River Ambush while the client played it): a client in its copy of our scene
+                // sends no transform either, so this only says what we know; a copy still playing there ignores the start again
+                Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " has sent no transform for 3 s during our cutscene " + eb.FullPath(op, 4) +
+                    " (in its copy of it, or gone from our world); if it walks in our world again while it plays, it is sent it again");
+            }
+            continue;
+        }
+        m_liveScene.absentMs[s] = 0;
+        if (since > 0 && (m_liveScene.gotMask & bit) && since > m_liveScene.atMs) {   // v0.21.293: a new world since it got the scene
+            m_liveScene.gotMask &= static_cast<uint8_t>(~bit);
+            m_liveScene.presentMs[s] = since;
+            Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " loaded a new world during our cutscene " + eb.FullPath(op, 4) + "; it gets it again");
+        }
+        if (m_liveScene.presentMs[s] <= 0) m_liveScene.presentMs[s] = since > 0 ? since : now;
+        if ((m_liveScene.gotMask & bit) || now - m_liveScene.presentMs[s] < 2500.0) continue;
+        m_liveScene.gotMask |= bit;
+        m_clientWorldMs[s] = 0;   // v0.21.293: answered
+        char at2[64];
+        snprintf(at2, sizeof at2, "%.1f of %.1f s", pos, len);
+        if (len > 0.0f && pos > len - 2.0f) {
+            Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " came into our world as our cutscene " + eb.FullPath(op, 12) + " ends (" + at2 + "): not sent");
+            continue;
+        }
+        KismetOpStartPacket p{};
+        p.kind = KismetOpKind::Matinee;
+        p.inputIndex = 0;
+        p.hostActivateCount = Field<int32_t>(op, SeqOp_ActivateCount);
+        CopyToField(p.path, eb.FullPath(op, 12));
+        p.pathHash = Fnv1a32(p.path);
+        net.SendToSlot(s, CH_WORLD, p, true);
+        HostSendBindings(op);
+        KismetOpSeekPacket k{};
+        k.opPathHash = p.pathHash;
+        k.position = pos;
+        k.playRate = rate;
+        net.SendToSlot(s, CH_WORLD, k, true);
+        ++m_sent;
+        Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " came into our world during our cutscene " + eb.FullPath(op, 12) + " (" + at2 +
+            "): sent it its start, its bindings and where it is, so its copy joins partway");
+    }
+}
+
+// v0.21.290: client: our late start's ForceStartPosition is put back once the matinee plays (or 3 s on); 0.8 s into it, a copy that
+// didn't take the start position is moved there with SeqAct_Interp.SetPosition (a jump: no events or sounds on the way)
+void PortScenes::SeekWatchTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < m_seekWatch.size();) {
+        SeekWatch& w = m_seekWatch[i];
+        if (!w.op || !eb.IsLiveObject(w.op) || eb.IsPendingKill(w.op)) { m_seekWatch.erase(m_seekWatch.begin() + i); continue; }
+        uint32_t& f = Field<uint32_t>(w.op, Interp_Flags);
+        const bool playing = (f & Interp_bIsPlaying) != 0;
+        if (!w.restored && (playing || now - w.startMs > 3000.0)) {
+            f = (f & ~Interp_bForceStartPos) | w.forceFlagWas;
+            Field<float>(w.op, Interp_ForceStartPosition) = w.forceWas;
+            w.restored = true;
+        }
+        if (!w.checked && (now - w.startMs > 800.0 || (!playing && now - w.startMs > 3000.0))) {
+            w.checked = true;
+            const float pos = Field<float>(w.op, Interp_Position);
+            float rate = Field<float>(w.op, Interp_PlayRate);
+            if (!(rate > 0.01f && rate < 10.0f)) rate = 1.0f;
+            const float want = w.want + static_cast<float>((now - w.startMs) / 1000.0) * rate;
+            char b[200];
+            if (!playing) {
+                snprintf(b, sizeof b, "PortScenes: our late copy of %s isn't playing %.1f s after its start (at %.1f s)", w.path.c_str(), (now - w.startMs) / 1000.0, pos);
+            } else if (pos + 1.0f < want) {
+                Parms::InterpSetPosition sp{ want, 1u };
+                const bool ok = eb.Call(w.op, "SetPosition", "SeqAct_Interp", &sp);
+                snprintf(b, sizeof b, "PortScenes: our late copy of %s plays at %.1f s, not from %.1f s: SetPosition(%.1f, jump) %s", w.path.c_str(), pos, w.want, want, ok ? "OK" : "FAILED");
+            } else {
+                snprintf(b, sizeof b, "PortScenes: our late copy of %s plays at %.1f s (it started from %.1f s, as the host's)", w.path.c_str(), pos, w.want);
+            }
+            Log(b);
+        }
+        if (w.restored && w.checked) { m_seekWatch.erase(m_seekWatch.begin() + i); continue; }
+        ++i;
+    }
+}
+#endif
+
 int PortScenes::HostHubTalkState(double now) const {
     if (m_lastHubTalkMs <= 0 || now - m_lastHubTalkMs > 300000.0) return -2;
     if (m_lastHubTalkSent) return 1;
@@ -999,6 +1760,12 @@ void PortScenes::HostHubTalkTick(double now) {
         const uint8_t nearMask = HubNearSlots(t, nearWhy, notWhy);
         if (talking) mask |= nearMask;
         const uint8_t fresh = static_cast<uint8_t>(mask & ~t.sentMask);
+#if ME_GAME == 1
+        if (talking) {   // v0.21.291 (me1-qa 003561): our hub talk is the live one even when it went to nobody at the start
+            NoteLiveTalk(t.op, t.input, 0, 0, now);
+            if (m_liveTalk.op == t.op) { m_liveTalk.hub = true; m_liveTalk.askedBy = t.askedBy; }
+        }
+#endif
         if (fresh) {
             std::string sent, notSent;
             for (uint8_t s = 1; s < kMaxPlayers; ++s) {
@@ -1011,6 +1778,9 @@ void PortScenes::HostHubTalkTick(double now) {
                 }
             }
             t.sentMask |= fresh;
+#if ME_GAME == 1
+            NoteLiveTalk(t.op, t.input, t.sentMask, fresh, now);   // v0.21.289: the players it is for get it again after a reload
+#endif
             if (t.atMs >= m_lastHubTalkMs) m_lastHubTalkSent |= fresh;
             Log("PortScenes: the host's hub talk " + eb.FullPath(t.op, 12) + " (input " + (t.input == kOpInputUnknown ? std::string("?") : std::to_string(t.input)) +
                 "): sent to " + sent + (notSent.empty() ? "" : "; not to " + notSent) + " (" + std::to_string(static_cast<int>(now - t.atMs)) + " ms after the start)");
@@ -1075,6 +1845,12 @@ void PortScenes::ClientHubWatchTick(double now) {
     std::string back;
     if (w.shepard && w.epoch == eb.WorldEpoch() && PortSquad::Get().IsLivePawn(w.shepard) && !eb.IsPendingKill(w.shepard)) {
         const float moved = (eb.Location(w.shepard) - w.pos).Size();
+#if ME_GAME == 1
+        // v0.21.302 (the drop to Eden Prime moves us 114404 units): a story teleport took us elsewhere (a mission): we stay there
+        if (moved > 30000.0f || eb.InMission()) {
+            back = "; the story moved us on meanwhile (" + std::to_string(static_cast<int>(moved)) + " units): we stay here";
+        } else
+#endif
         if (moved > 200.0f) {
             Parms::SetLocation loc{ { w.pos.X, w.pos.Y, w.pos.Z }, 0 };
             eb.Call(w.shepard, "SetLocation", "Actor", &loc);
@@ -1103,6 +1879,9 @@ UObject* PortScenes::ResolveActor(const Bind& b, const std::vector<UObject*>& us
     const size_t dot = b.actorPath.find_last_of('.');
     const std::string leaf = dot == std::string::npos ? b.actorPath : b.actorPath.substr(dot + 1);
     UClass* cls = b.actorClass.empty() ? nullptr : eb.FindClass(b.actorClass.c_str());
+#if ME_GAME == 1
+    const bool notPlayer = b.actorClass.rfind("SFXPawn_Player", 0) != 0;   // v0.21.294: the host's actor is no player pawn
+#endif
     UObject* nearest = nullptr;
     float best = 1500.0f;
     for (int i = 0; i < objs->Count; ++i) {
@@ -1111,6 +1890,18 @@ UObject* PortScenes::ResolveActor(const Bind& b, const std::vector<UObject*>& us
         if (cls ? !eb.IsA(o, cls) : !eb.IsA(o, "Actor")) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
         if (std::find(used.begin(), used.end(), o) != used.end()) continue;
+#if ME_GAME == 1
+        // v0.21.294 (me1-qa 003579: a client that came into the host's world during the river ambush bound RedShirt_=BioPawn_10 (its
+        // Kaidan) and Kaiden_=SFXPawn_Player_3 (its Shepard, the scene's player group too): Kaidan's part was skipped, Jenkins was
+        // missing): a squadmate the host named is our copy of that squadmate; no other squadmate, and no player pawn for a non-player
+        if (eb.IsA(o, "BioPawn")) {
+            const uint8_t id = PortSquad::Get().Identify(static_cast<APawn*>(o));
+            if (b.squadId && id == b.squadId) { if (dist) *dist = 0.0f; return o; }
+            if (id) continue;
+        }
+        if (b.squadId) continue;
+        if (notPlayer && (o == eb.PlayerPawn() || eb.IsA(o, "SFXPawn_Player"))) continue;
+#endif
         if (eb.NameWithNumber(o) == leaf && eb.FullPath(o, 12) == b.actorPath) { if (dist) *dist = 0.0f; return o; }
         if (!cls) continue;
         const float d = (eb.Location(static_cast<AActor*>(o)) - b.pos).Size();
@@ -1207,11 +1998,69 @@ void PortScenes::PlayerGuardTick() {
     // transitions, conversations), so it is skipped the same way. An exact class compare: BioSeqAct_SaveCharacter is left alone.
     static const char* kSkip[PortHooks::kSkipOpClasses] = { "BioSeqAct_CauseDamage", "BioSeqAct_AOECauseDamage",
                                                               GameInfo::kGameId == 1 ? "BioSeqAct_AutoSave" : "SFXSeqAct_SaveGame",
-                                                              "SFXSeqAct_ExplodingPlaceable" };
+                                                              "SFXSeqAct_ExplodingPlaceable",
+    // v0.21.153 (me2-qa 003321, N7Mmnt4: the client's own copy of Level_Event_Countdown ran out with the host's and its BioSeqAct_KillPawn,
+    // a host-only class, ran with its script: the client failed the mission itself and reloaded on its own, an 11 s stall, its enemies
+    // hidden after): ME2's KillPawn (Activated calls Pawn.Died, SFXGame #16347) is the host's in a mission, as the damage ops; the host's
+    // kills reach us as its deaths, a failure as the host's load
+                                                              GameInfo::kGameId == 2 ? "BioSeqAct_KillPawn" : nullptr };
     const bool session = net.IsActive() && net.IsClient() && net.IsHandshaken() && eb.InGame();
     for (int i = 0; i < PortHooks::kSkipOpClasses; ++i) {
-        const bool skip = session && (i == 2 || eb.InMission());
+        const bool skip = session && kSkip[i] && (i == 2 || eb.InMission());   // v0.21.153: KillPawn not in a stored-squad drive (our own Hammerhead's kill volumes)
         PortHooks::g_skipOpClass[i].store(skip ? static_cast<const void*>(eb.FindClass(kSkip[i])) : nullptr);
+    }
+    // v0.21.169 (ME2, me2-qa 003402/003406/003407: on BioP_EndGm1 the client's own answer to the SEQ_DEBUG_SetDefaultVariables box ran
+    // its 45 BioSeqAct_PMExecuteTransition ops; the plot change restreamed the hench levels under the squadmate we play and the client
+    // crashed at +0xbe3e7a within ms, three times; 003408, the client never answering, took the host's plot through PortPlot and ran)
+    // v0.21.170 (me2-qa 003411: .169's skip never fired on BioP_EndGm1): in or out of a mission (a debug set-up is never a client's)
+    {
+        const void* dbg = GameInfo::kGameId == 2 && session ? static_cast<const void*>(eb.FindClass("BioSeqAct_PMExecuteTransition")) : nullptr;
+        static const void* s_dbgLogged = nullptr;
+        if (dbg != PortHooks::g_debugTransitionClass.load() && dbg != s_dbgLogged) {
+            s_dbgLogged = dbg;
+            Log(std::string("PortScenes: our own plot transitions in SEQ_DEBUG_* sequences are ") + (dbg ? "skipped here now (the host's plot reaches us)" : "no longer skipped"));
+        }
+        PortHooks::g_debugTransitionClass.store(dbg);
+        // v0.21.171 (me2-qa 003417: with .170's transitions skipped the client still crashed 70 ms after answering box 2: the sequence's
+        // FinishSequence fires its Out, Main_Sequence.Mark_Henchmen_Present, which the host already ran, and its hench changes let go of
+        // the level of the squadmate we play): the debug sequence's FinishSequence is skipped too
+        // SeqAct_FinishSequence is native only (no script Activated in Engine.txt), so it is stopped at its input instead: the engine
+        // queues nothing into a bDisabled input link. Per world, at 2, 6 and 15 s after it settled (the P level's ops are loaded then).
+        static uint64_t s_finEpoch = 0;
+        static int s_finPass = 0;
+        static double s_finSettledMs = 0;
+        if (!dbg || !eb.WorldSettled()) { if (eb.WorldEpoch() != s_finEpoch) s_finSettledMs = 0; }
+        else {
+            const double nowMs = EngineBridge::NowMs();
+            if (eb.WorldEpoch() != s_finEpoch) { s_finEpoch = eb.WorldEpoch(); s_finPass = 0; s_finSettledMs = nowMs; }
+            static const double kAt[3] = { 2000.0, 6000.0, 15000.0 };
+            // v0.21.182 (me2-qa 003470): .181 left the other debug ends on, and on BioP_EndGm2 (opened directly: its plot 2776 is
+            // false, so Startup runs SetupDebugLoad) the client's SEQ_DEBUG_SetDefaultVariables then ran its own ~50 debug plot
+            // transitions: its chain went on to BioD_EndGm2_410HoldTheLine's end huddle (Mission_Complete_Consiquence) and the client
+            // crashed (+0xBE3E7A, EndGm1's signature). Every debug end stays off again; arriving from EndGm1 never takes the debug
+            // path (PMCheckState 2776 True goes straight to the squad screen), so a direct open's missing squad screen on the client
+            // is a test artefact.
+            if (s_finPass < 3 && nowMs - s_finSettledMs >= kAt[s_finPass]) {
+                ++s_finPass;
+                UClass* fin = eb.FindClass("SeqAct_FinishSequence");
+                TArray<UObject*>* objs = eb.GObjects();
+                int held = 0;
+                for (int i = 0; fin && objs && objs->Data && i < objs->Count; ++i) {
+                    UObject* o = objs->Data[i];
+                    if (!o || Field<void*>(o, Object_Class) != fin || !PortHooks::IsDebugSequenceOp(o)) continue;
+                    auto& ins = Field<TArray<uint8_t>>(o, SeqOp_InputLinks);
+                    for (int k = 0; ins.Data && k < std::min(ins.Count, 8); ++k) {
+                        uint32_t& f = Field<uint32_t>(ins.Data + static_cast<size_t>(k) * SeqInputLink_Stride, SeqInputLink_Flags);
+                        if (f & SeqInputLink_bDisabled) continue;
+                        f |= SeqInputLink_bDisabled;
+                        ++held;
+                        Log("PortScenes: " + eb.FullPath(o, 12) + ": its input is off here (a debug sequence's end: what it leads to, "
+                            "e.g. Mark_Henchmen_Present, is the host's and ran there)");
+                    }
+                }
+                (void)held;
+            }
+        }
     }
 }
 
@@ -1230,6 +2079,9 @@ void PortScenes::OnSkippedOp(UObject* op) {
     EngineBridge& eb = EngineBridge::Get();
     Log(std::string("PortScenes: our own ") + eb.Name(eb.ClassOf(op)) + " " + eb.FullPath(op, 12) +
         (strstr(eb.Name(eb.ClassOf(op)), "Save") ? ": skipped here (saves are the host's; its Success output still fires)"
+         : strstr(eb.Name(eb.ClassOf(op)), "KillPawn") ? ": skipped here (the host's run kills; its deaths and a mission failure reach us from the host)"
+         : strstr(eb.Name(eb.ClassOf(op)), "Transition") ? ": skipped here (a debug sequence's plot set-up: the host ran it, its plot reaches us)"
+         : strstr(eb.Name(eb.ClassOf(op)), "FinishSequence") ? ": skipped here (a debug sequence's end: what it leads to is the host's, already run there)"
                                                      : ": skipped here (the host's run deals the damage; ours would hurt our copies and be reported to the host again)"));
 }
 
@@ -1357,6 +2209,9 @@ bool PortScenes::OurPlayingMatineeFeeds(UObject* op, uint8_t input, std::string&
         if (!o.interp || o.op == op || !Alive(o)) continue;
         if (Field<UObject*>(o.op, SeqObj_ParentSequence) != parent) continue;   // the arrival's links stay inside their sequence
         if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) continue;
+#if ME_GAME == 1
+        if (Field<uint32_t>(o.op, Interp_Flags) & Interp_bLooping) continue;   // v0.21.300: an ambient loop never completes
+#endif
         auto& outs = Field<TArray<uint8_t>>(o.op, SeqOp_OutputLinks);
         for (int i = 0; outs.Data && i < std::min(outs.Count, 16); ++i) {
             auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
@@ -1550,6 +2405,23 @@ void PortScenes::DriveIfOrphaned(UObject* op, const std::string& path, double no
 // v0.19.130: the levels of host scenes still due here (pending starts) and of host scenes we started that still play stay shown.
 // The host's streaming (whose states our triggers follow since v0.19.118) can take a level out while we are a few seconds behind
 // the host's story in it; then its ops are gone, and the scene is skipped here.
+// v0.21.131: the world's streaming level object for a package and its flags (kNoLevel: none)
+static constexpr uint32_t kNoLevel = 0xFFFFFFFFu;
+static UObject* SceneLevelObject(const std::string& pkg) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || pkg.empty()) return nullptr;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i)
+        if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), pkg.c_str()) == 0)
+            return levels.Data[i];
+    return nullptr;
+}
+static uint32_t SceneLevelFlags(const std::string& pkg) {
+    UObject* ls = SceneLevelObject(pkg);
+    return ls ? Field<uint32_t>(ls, LevelStreaming_Flags) : kNoLevel;
+}
+
 void PortScenes::SceneLevelKeepTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     std::vector<std::pair<std::string, std::string>> want;   // package, why
@@ -1617,7 +2489,39 @@ void PortScenes::SceneLevelKeepTick(double now) {
             ++m_sceneKeepLogs;
             Log("PortScenes: keeping " + pkg + " here: " + why);
         }
-        PortSquad::Get().ShowLevel(pkg, why, now);
+        const uint32_t was = SceneLevelFlags(pkg);
+        const bool against = was != kNoLevel && !((was & LevelStreaming_bShouldBeLoaded) && (was & LevelStreaming_bShouldBeVisible));
+        if (PortSquad::Get().ShowLevel(pkg, why, now) && against && !m_sceneReShown.count(pkg)) m_sceneReShown[pkg] = eb.WorldEpoch();   // v0.21.131
+    }
+    HandSceneLevelsBack(done);   // v0.21.131
+}
+
+// v0.21.131: a level a scene keep showed against our game's own streaming, with no reason left to hold it, follows the host's
+// streaming where the host has it hidden (its StateNet stream.<package> value: a = should load + 2 * should show). Without a host
+// value (ME1 reports none) or with the host showing it, the level is left to our game as before.
+void PortScenes::HandSceneLevelsBack(const std::vector<std::string>& kept) {
+    if (m_sceneReShown.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto it = m_sceneReShown.begin(); it != m_sceneReShown.end();) {
+        const std::string pkg = it->first;
+        if (it->second != eb.WorldEpoch()) { it = m_sceneReShown.erase(it); continue; }
+        if (std::find(kept.begin(), kept.end(), pkg) != kept.end()) { ++it; continue; }
+        it = m_sceneReShown.erase(it);
+        std::string lower = pkg;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        int32_t host[3] = {};
+        if (!StateNet::PeerValue(kSlotHost, "stream." + lower, StateNet::Field::Custom, host)) {
+            Log("PortScenes: " + pkg + " is no longer kept for a scene; no host streaming state for it here, left to our game");
+            continue;
+        }
+        if (host[0] & 2) { Log("PortScenes: " + pkg + " is no longer kept for a scene; the host shows it too"); continue; }
+        UObject* pc = eb.PC();
+        UObject* ls = SceneLevelObject(pkg);
+        if (!pc || !ls) continue;
+        Parms::UpdateLevelStreaming u{ Field<FNameRaw>(ls, LevelStreaming_PackageName), (host[0] & 1) ? 1u : 0u, 0u, 0u };
+        const bool called = eb.Call(pc, "ClientUpdateLevelStreamingStatus", "PlayerController", &u);
+        Log("PortScenes: " + pkg + " is no longer kept for a scene, and the host has it " + ((host[0] & 1) ? "loaded, hidden" : "out") +
+            ": the same here " + (called ? "(OK)" : "FAILED"));
     }
 }
 

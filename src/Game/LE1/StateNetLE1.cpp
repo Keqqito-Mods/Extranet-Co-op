@@ -10,6 +10,12 @@
 //   yaw.player<n>     Custom a = yaw in whole degrees 0..359                                                      (J2)
 //   pitch.player<n>   Custom a = aim pitch in whole degrees, -60..60: our own pawn's view, a copy's aim direction  (K2)
 //   credits           Custom a = the party's credits (the host's are everyone's)                                 (B.5, C.2)
+//   firing.player<n>  Custom a = firing 0/1: our own pawn a shot of its own in the last 1.5 s (the held weapon's count, as PortFx
+//                     sends them), a copy its replayed fire (ShotFxLE1, on from the first replayed shot, off 1.5 s after the last);
+//                     a hold of 5 s+ that the other screen doesn't show diverges (D.1). v0.21.262 (me1-qa 003171): not bFire, which
+//                     stays 1 through an overheat and a probe hold that fires nothing
+//   mesh.player<n>    Custom (text) = the body mesh's name (SkeletalMeshComponent.SkeletalMesh): an armour change (I.1)
+//   (v0.21.261, DECISIONS 075d5570: the coverage rows still waiting on a field)
 // StateNet compares Custom values exactly, but a copy's yaw and pitch trail its sender's. So yaw and pitch go out with a tolerance:
 // a client whose own value is within 30 (yaw) / 15 (pitch) degrees of the host's newest reports the host's (see Tolerant); only a real
 // difference diverges, and its line shows both numbers. Not while the pawn rides a vehicle, is down or a scene plays here.
@@ -23,12 +29,14 @@
 #include "Network/NetTransport.hpp"
 #include "Network/PacketDefs.hpp"
 #include "PortGame.hpp"
+#include "PortFx.hpp"
 #include "PortSquad.hpp"
 #include "PortStateNet.hpp"
 #include "StateNet.hpp"
 #include "SdkLayout.hpp"
 
 namespace ME3Coop {
+namespace ShotFxLE1 { bool IsFiring(const APawn* pawn); }   // v0.21.261
 namespace StateNetLE1 {
 using namespace Sdk;
 namespace {
@@ -62,11 +70,29 @@ UObject* PartyInventory() {
     return inv && eb.IsLiveObject(inv) && eb.IsA(inv, "BioInventory") ? inv : nullptr;
 }
 
+// v0.21.262: our own pawn's last real shot, sampled every tick from the game's own shot count (PortGame::ShotSupport, ShotFxLE1)
+double s_ownShotMs = -1e9;
+void SampleOwnShots(double now) {
+    static APawn* s_pawn = nullptr;
+    static UObject* s_weapon = nullptr;
+    static int32_t s_last = 0;
+    const PortGame::ShotSupport* ss = PortGame::GetShotSupport();
+    APawn* own = EngineBridge::Get().PlayerPawn();
+    if (NetManager::Get().IsClient()) own = PortSquad::Get().PossessedPawn();
+    if (!ss || !ss->count || !own) { s_pawn = nullptr; return; }
+    UObject* weapon = nullptr;
+    const int32_t count = ss->count(own, &weapon);
+    if (own != s_pawn || weapon != s_weapon || count < 0) { s_pawn = own; s_weapon = weapon; s_last = count < 0 ? 0 : count; return; }
+    if (count > s_last || (count < s_last && count > 0)) s_ownShotMs = now;   // a drop to 0 is FireOn's reset, not a shot
+    s_last = count;
+}
+
 void Report() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     static double s_nextMs = 0;
     const double now = EngineBridge::NowMs();
+    if (net.IsActive()) SampleOwnShots(now);
     if (now < s_nextMs || !net.IsActive()) return;
     s_nextMs = now + 1000.0;
     if (PortStateNet::SceneHere() || !eb.WorldSettled()) return;
@@ -104,6 +130,14 @@ void Report() {
             UObject* equip = Field<UObject*>(beh, PawnBehavior_Equipment);
             if (equip && eb.IsLiveObject(equip) && eb.IsA(equip, "BioEquipment"))
                 StateNet::Report("drawn." + name, StateNet::Field::Custom, (Field<uint32_t>(equip, Equipment_Flags) & Equipment_bQuickSlotActive) ? 1 : 0);
+        }
+        // v0.21.261: firing and the body mesh
+        {
+            bool firing = ShotFxLE1::IsFiring(p);
+            if (p == own) firing = now - s_ownShotMs < 1500.0;
+            StateNet::Report("firing." + name, StateNet::Field::Custom, firing ? 1 : 0);
+            UObject* skel = mesh && eb.IsLiveObject(mesh) && eb.IsA(mesh, "SkeletalMeshComponent") ? Field<UObject*>(mesh, SkelMeshComp_SkeletalMesh) : nullptr;
+            if (skel && eb.IsLiveObject(skel)) StateNet::ReportText("mesh." + name, StateNet::Field::Custom, eb.Name(skel));
         }
         // yaw and pitch, with a tolerance
         const int32_t yaw = static_cast<int32_t>(std::lround((Field<FRotator>(p, Actor_Rotation).Yaw & 0xFFFF) * 360.0 / 65536.0)) % 360;

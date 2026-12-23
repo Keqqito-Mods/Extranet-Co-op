@@ -261,6 +261,21 @@ private:
     void CatchUpConversation(double now);       // v0.18.8 (R2, T8.1): a late copy skips to the host's line
     int32_t m_trailResRef = 0;                  // the host's conversation and the entries it passed through, in order
     std::vector<int32_t> m_hostTrail;
+    std::vector<double> m_hostTrailMs;          // v0.21.109: when each trail entry came (our clock)
+    std::vector<double> m_hostTrailLeftMs;      // v0.21.110: when the host left it (to a reply line, entry -1, or the next entry); -1 = not yet
+    std::vector<double> m_hostTrailLineEndMs;   // v0.21.112: when the host's subtitle first changed on it (its own line ended); -1 = not yet
+    std::string m_hostLineText;                 // v0.21.112: the subtitle of the host's newest trail entry (its own line)
+    int32_t m_lagEntry = -1;                    // v0.21.109: our current entry and since when; the entry we skipped for lag
+    double m_lagEntryMs = 0;
+    int32_t m_lagSkipped = -1;
+    int m_lagLogs = 0;                          // v0.21.111: per-line timing lines (diagnostic), per conversation
+    std::string m_lagLineText;                  // v0.21.112: our entry's own line (subtitle), when it ended, whether we skipped it
+    double m_lagLineEndMs = -1.0;
+    bool m_lagLineSkipped = false;
+    static constexpr double kLineLagSlackMs = 1500.0;
+    static constexpr double kOwnLineSlackMs = 500.0;    // v0.21.112: an entry's own line we have played longer than the host did;
+                                                        // v0.21.113 (003336: each skip left us the whole 1 s behind; unskipped lines match within 0.1 s): 0.5 s
+    static constexpr double kLineTextSettleMs = 400.0;  // the subtitle seen in an entry's first 0.4 s is its own line
     UObject* m_catchCtrl = nullptr;
     int m_catchSkips = 0;
     double m_catchNextMs = 0;

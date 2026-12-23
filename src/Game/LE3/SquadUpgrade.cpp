@@ -122,6 +122,89 @@ static std::string ShortPowerName(const std::string& power) {
     return s;
 }
 
+uint8_t* SquadUpgrade::RecordOf(SquadmateID id) {
+    const SquadmateInfo* info = GetSquadmateInfo(id);
+    return info && info->tags[0] ? SquadLoadout::Get().EngineRecord(info->tags[0]) : nullptr;
+}
+
+int SquadUpgrade::DefaultRankCost(int cur) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_powerCdo || !eb.IsLiveObject(m_powerCdo)) {
+        UClass* cls = eb.FindClass("SFXPowerCustomAction");
+        m_powerCdo = cls ? eb.FindDefaultObject(cls) : nullptr;
+    }
+    if (!m_powerCdo) return -1;
+    auto& costs = Field<TArray<int32_t>>(m_powerCdo, PowerAction_RankCosts);
+    return costs.Data && cur >= 0 && cur < costs.Count ? costs.Data[cur] : -1;
+}
+
+static uint8_t* RecordPower(uint8_t* rec, const std::string& power) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& pows = Field<TArray<uint8_t>>(rec, HenchmanRecord_Powers);
+    const std::string want = ShortPowerName(power);
+    for (int i = 0; pows.Data && i < std::min(pows.Count, 32); ++i) {
+        uint8_t* p = pows.Data + static_cast<size_t>(i) * PowerRecord_Stride;
+        if (_stricmp(ShortPowerName(eb.FNameToString(Field<FNameRaw>(p, PowerRecord_Name))).c_str(), want.c_str()) == 0) return p;
+    }
+    return nullptr;
+}
+
+bool SquadUpgrade::RecordRankUp(uint8_t* rec, const std::string& power, int evo, std::string& why) {
+    if (!rec) { why = "no squadmate pawn or record here"; return false; }
+    uint8_t* p = RecordPower(rec, power);
+    if (!p) { why = "no such power in the squadmate's record"; return false; }
+    float& rank = Field<float>(p, PowerRecord_Rank);
+    const int cur = static_cast<int>(rank);
+    if (cur >= 6) { why = "already rank 6"; return false; }
+    const int cost = DefaultRankCost(cur);
+    if (cost < 0) { why = "no rank costs loaded here"; return false; }
+    int32_t& points = Field<int32_t>(rec, HenchmanRecord_TalentPoints);
+    if (points < cost) { why = "needs " + std::to_string(cost) + " points, has " + std::to_string(points); return false; }
+    const int next = cur + 1;
+    if (next >= 4 && (evo < 1 || evo > 2)) { why = "rank " + std::to_string(next) + " needs an evolution choice (A or B)"; return false; }
+    rank = static_cast<float>(next);
+    points -= cost;
+    if (next >= 4) {   // SFXPowerCustomActionBase.EvolvePower: EvolvedChoices[choice] = (evolutions so far) + 1
+        int32_t* ev = reinterpret_cast<int32_t*>(p);
+        int taken = 0;
+        for (int i = 0; i < 6; ++i) if (ev[i] > 0) ++taken;
+        ev[(next - 4) * 2 + evo - 1] = taken + 1;
+    }
+    // v0.21.132 (me3-qa 003539: the mission's Garrus came back at rank 1): SFXSaveGame.LoadPawnPowers (SFXGame.txt #48385)
+    // finds the index in SFXEngine.HenchmanRecords but takes the powers from the save object's own HenchmanRecords at that
+    // index (LoadHenchman, #48370, reads points and level from the engine's). So the same rank goes into the current save's
+    // record too.
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string tag = eb.FNameToString(Field<FNameRaw>(rec, HenchmanRecord_Tag));
+    int idx = -1;
+    SquadLoadout::Get().EngineRecord(tag, &idx);
+    UObject* save = eb.CurrentSaveGame();
+    uint8_t* mirror = nullptr;
+    if (save && idx >= 0) {
+        auto& recs = Field<TArray<uint8_t>>(save, SaveGame_HenchmanRecords);
+        if (recs.Data && idx < recs.Count && recs.Count <= 32) mirror = recs.Data + static_cast<size_t>(idx) * HenchmanRecord_Stride;
+    }
+    uint8_t* p2 = mirror ? RecordPower(mirror, power) : nullptr;
+    const std::string mtag = mirror ? eb.FNameToString(Field<FNameRaw>(mirror, HenchmanRecord_Tag)) : std::string();
+    if (p2) {
+        memcpy(p2, p, 6 * sizeof(int32_t));
+        Field<float>(p2, PowerRecord_Rank) = rank;
+        Field<int32_t>(mirror, HenchmanRecord_TalentPoints) = points;
+    }
+    Log("SquadUpgrade: " + tag + " " + power + " rank " + std::to_string(next) + " in the engine's record; the current save's record " +
+        (p2 ? std::string("(index ") + std::to_string(idx) + (_stricmp(mtag.c_str(), tag.c_str()) == 0 ? "" : ", tag " + mtag) + ") too"
+            : !save ? std::string("missing (no current save)") : "has no such power at index " + std::to_string(idx) + " (the mission may load the old rank)"));
+    return true;
+}
+
+void SquadUpgrade::RecordEvolved(uint8_t* rec, const std::string& power, int evolved[6]) {
+    for (int i = 0; i < 6; ++i) evolved[i] = 0;
+    uint8_t* p = rec ? RecordPower(rec, power) : nullptr;
+    if (!p) return;
+    const int32_t* ev = reinterpret_cast<const int32_t*>(p);
+    for (int c = 0; c < 6; ++c) if (ev[c] > 0) evolved[3 + c / 2] = c % 2 + 1;
+}
+
 UObject* SquadUpgrade::FindPower(APawn* pawn, const std::string& power) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* pm = pawn ? Field<UObject*>(pawn, BioPawn_PowerManager) : nullptr;
@@ -177,7 +260,11 @@ bool SquadUpgrade::RankUp(APawn* pawn, const std::string& power, int evo, std::s
 
 void SquadUpgrade::RequestRank(const std::string& power, int evo) {
     if (!NetManager::Get().IsClient() || !NetManager::Get().IsHandshaken()) return;
-    if (!SquadManager::Get().PossessedPawn()) { m_status = "Control your squadmate in a mission first."; return; }
+    if (!SquadManager::Get().PossessedPawn() && !RecordOf(SquadManager::Get().ClaimOf(NetManager::Get().MySlot()))) {
+        m_status = "Control your squadmate in a mission first.";
+        Log("SquadUpgrade: rank of " + power + " not asked: no squadmate pawn or record here");   // v0.21.131
+        return;
+    }
     SquadRankRequestPacket p{};
     p.evo = static_cast<uint8_t>(evo);
     CopyToField(p.power, power);
@@ -195,19 +282,28 @@ void SquadUpgrade::HandleRankRequest(uint8_t slot, const SquadRankRequestPacket&
     r.evo = p.evo;
     std::string why;
     APawn* comp = sm.FindCompanion(sm.ClaimOf(slot));
-    r.ok = RankUp(comp, SafeString(p.power), p.evo, why) ? 1 : 0;
-    r.pointsAfter = comp ? Field<int32_t>(comp, BioPawn_TalentPoints) : 0;
+    uint8_t* rec = nullptr;
+    if (comp && !EngineBridge::Get().IsPendingKill(comp) && EngineBridge::Get().IsA(comp, "BioPawn")) {
+        r.ok = RankUp(comp, SafeString(p.power), p.evo, why) ? 1 : 0;
+        r.pointsAfter = Field<int32_t>(comp, BioPawn_TalentPoints);
+    } else {                                   // v0.21.131: no pawn here (the launch's squad selection): its record
+        rec = RecordOf(sm.ClaimOf(slot));
+        r.ok = RecordRankUp(rec, SafeString(p.power), p.evo, why) ? 1 : 0;
+        r.pointsAfter = rec ? Field<int32_t>(rec, HenchmanRecord_TalentPoints) : 0;
+    }
     CopyToField(r.reason, why);
     NetManager::Get().SendToSlot(slot, CH_LOBBY, r, true);
     Log("SquadUpgrade: " + sm.PlayerName(slot) + " rank of " + SafeString(p.power) + (p.evo ? " (evolution " + std::to_string(p.evo) + ")" : std::string()) +
-        ": " + (r.ok ? "bought (" + std::to_string(r.pointsAfter) + " points left)" : "refused (" + why + ")"));
+        ": " + (r.ok ? "bought (" + std::to_string(r.pointsAfter) + " points left)" : "refused (" + why + ")") + (rec ? " [its save record]" : ""));
 }
 
 void SquadUpgrade::HandleRankResult(const SquadRankResultPacket& p) {
     const std::string power = SafeString(p.power);
     if (!p.ok) { m_status = "Host refused " + power + ": " + SafeString(p.reason); Log("SquadUpgrade: " + m_status); return; }
     std::string why;
-    const bool ok = RankUp(SquadManager::Get().PossessedPawn(), power, p.evo, why);   // same rank on our copy
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    const bool ok = mine ? RankUp(mine, power, p.evo, why)   // same rank on our copy
+                         : RecordRankUp(RecordOf(SquadManager::Get().ClaimOf(NetManager::Get().MySlot())), power, p.evo, why);   // v0.21.131
     m_status = power + " ranked up" + (ok ? "." : " on the host (our copy: " + why + "; it matches after the next save load).");
     Log("SquadUpgrade: host bought a rank of " + power + "; " + m_status);
 }
@@ -218,7 +314,28 @@ void SquadUpgrade::Fill(std::vector<SquadPowerRow>& powers, int& points, std::st
     points = -1;
     status = m_status;
     APawn* me = SquadManager::Get().PossessedPawn();
-    if (!me || !eb.IsA(me, "BioPawn")) return;
+    if (!me || !eb.IsA(me, "BioPawn")) {
+        // v0.21.131: no pawn (the launch's squad selection): the squadmate's save record
+        uint8_t* rec = NetManager::Get().IsClient() ? RecordOf(SquadManager::Get().ClaimOf(NetManager::Get().MySlot())) : nullptr;
+        if (!rec) return;
+        points = Field<int32_t>(rec, HenchmanRecord_TalentPoints);
+        auto& pows = Field<TArray<uint8_t>>(rec, HenchmanRecord_Powers);
+        for (int i = 0; pows.Data && i < std::min(pows.Count, 16); ++i) {
+            const uint8_t* pr = pows.Data + static_cast<size_t>(i) * PowerRecord_Stride;
+            SquadPowerRow r;
+            r.power = eb.FNameToString(Field<FNameRaw>(pr, PowerRecord_Name));
+            if (r.power.empty() || r.power == "None") continue;
+            r.label = ShortPowerName(r.power);
+            r.passive = r.power.find("Passive") != std::string::npos;
+            r.rank = static_cast<int>(Field<float>(pr, PowerRecord_Rank));
+            if (r.rank < 6) r.nextCost = DefaultRankCost(r.rank);
+            int ev[6];
+            RecordEvolved(rec, r.power, ev);
+            for (int k = 0; k < 6; ++k) if (ev[k]) r.evolved = ev[k];
+            powers.push_back(r);
+        }
+        return;
+    }
     points = Field<int32_t>(me, BioPawn_TalentPoints);
     UObject* pm = Field<UObject*>(me, BioPawn_PowerManager);
     if (!pm) return;

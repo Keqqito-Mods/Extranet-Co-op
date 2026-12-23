@@ -26,6 +26,8 @@ constexpr double kReconcileIntervalMs = 100.0;
 constexpr double kOrphanGraceMs = 3000.0;
 constexpr double kRebindAfterMs = 2000.0;     // v0.7.0: both sides unmatched this long before a proximity rebind
 constexpr float kRebindDistance = 500.0f;
+constexpr double kRebindNoClassMs = 6000.0;    // v0.21.143: the host never said what it is: position alone after this long
+constexpr size_t kHostClassChars = sizeof(EnemyInfoPacket::cls) - 1;   // v0.21.143: the packet cuts longer class names
 constexpr double kPowerHoldMs = 4000.0;       // v0.7.0 item 20: how long our damage near a cast target waits for the host
 constexpr float kPowerHoldRadius = 500.0f;
 constexpr double kAIRestoreDelayMs = 2500.0;
@@ -174,6 +176,9 @@ void CombatSync::ToggleIdLog() {
 // Client fallback (v0.7.0): a host enemy without a local pawn and a live local enemy the host doesn't
 // have, both for 2 s and within 500 units of each other, are the same spawn under two ids (a spawn
 // without a factory, or a different first-seen order). Our pawn takes the host's id.
+// v0.21.143 (me3-qa 003746, SPNov's second wave: our Trooper_5 took the id of the host's Centurion_2 192 units away, our own
+// Centurion stayed hidden and the host's Trooper got a stand-in; the same on 20 Dec, a Centurion for a Trooper): only the same
+// class. The snapshot has no class, so EnemyCensus asks the host after 1 s; with no answer after 6 s the position alone decides.
 void CombatSync::RebindOrphans(std::unordered_map<uint32_t, APawn*>& local, double now) {
     EngineBridge& eb = EngineBridge::Get();
     std::vector<uint32_t> hostOnly;
@@ -196,10 +201,23 @@ void CombatSync::RebindOrphans(std::unordered_map<uint32_t, APawn*>& local, doub
         size_t pick = hostOnly.size();
         float best = kRebindDistance;
         for (size_t i = 0; i < hostOnly.size(); ++i) {
-            const TransformSample* n = m_remote[hostOnly[i]].interp.Newest();
+            const RemoteEnemy& r = m_remote[hostOnly[i]];
+            const TransformSample* n = r.interp.Newest();
             if (!n) continue;
             const float d = (FVector(n->pos[0], n->pos[1], n->pos[2]) - at).Size();
-            if (d < best) { best = d; pick = i; }
+            if (d >= best) continue;
+            const std::string hostCls = EnemyCensus::Get().HostClassOf(hostOnly[i]);
+            if (hostCls.empty()) {
+                if (now - r.unmatchedSince < kRebindNoClassMs) continue;
+            } else if (hostCls != std::string(eb.Name(eb.ClassOf(pawn))).substr(0, kHostClassChars)) {
+                if (m_rebindClassLogs < 20 && m_rebindClassLogged.insert(lid ^ (hostOnly[i] * 31u)).second) {
+                    ++m_rebindClassLogs;
+                    Log("CombatSync: not matching " + eb.NameWithNumber(pawn) + " to host enemy " + std::to_string(hostOnly[i]) + " by position (" +
+                        std::to_string(static_cast<int>(d)) + " units): the host's is a " + hostCls);
+                }
+                continue;
+            }
+            best = d; pick = i;
         }
         if (pick == hostOnly.size()) { ++lit; continue; }
         const uint32_t hid = hostOnly[pick];
@@ -556,12 +574,23 @@ void CombatSync::SendSnapshot(double now) {
                 if (eb.Call(pawn, "GetCurrentCustomAction", "BioPawn", &g) && g.ReturnValue && g.pAction &&
                     eb.IsA(static_cast<UObject*>(g.pAction), "SFXCustomAction_DamageReaction")) {
                     m_reactSentMs[id] = now;
+                    // v0.21.121 (003477: host "StaggerImpactII, custom action 133", the client's copy slot 133 = TrooperMelee): the
+                    // replicated type isn't always the reaction that plays. The slot of the playing action's class in this pawn's
+                    // CustomActionClasses (fixed per pawn class, so the copy's table matches); the replicated type only if not found.
+                    UObject* playing = eb.ClassOf(static_cast<UObject*>(g.pAction));
+                    int slot = -1;
+                    auto& table = Field<TArray<UObject*>>(pawn, BioPawn_CustomActionClasses);
+                    for (int k = 0; table.Data && k < std::min(table.Count, 256); ++k)
+                        if (table.Data[k] == playing) { slot = k; break; }
+                    const int sent = slot > 0 ? slot : action;
                     EnemyReactionPacket r{};
                     r.netID = id;
-                    r.action = static_cast<uint8_t>(action);
+                    r.action = static_cast<uint8_t>(sent);
                     NetManager::Get().Broadcast(CH_COMBAT, r, false);
                     if (m_reactLogs++ < 15) Log("CombatSync: " + eb.NameWithNumber(pawn) + " (host enemy " + std::to_string(id) + ") reacts to a hit (" +
-                                                eb.Name(eb.ClassOf(static_cast<UObject*>(g.pAction))) + ", custom action " + std::to_string(action) + "); told the clients");
+                                                eb.Name(playing) + ", custom action " + std::to_string(sent) +
+                                                (sent != action ? " (replicated type " + std::to_string(action) + ")" : std::string()) +
+                                                (slot < 0 ? " (not in its table)" : std::string()) + "); told the clients");
                 }
             }
         }
@@ -582,6 +611,7 @@ void CombatSync::SendSnapshot(double now) {
         // didn't, so the clients' copies stayed alive on their 1-health floor
         if (eb.IsDead(pawn) || eb.IsDownOrDead(pawn)) e.flags |= EnemyFlags::Dead;
         if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;   // v0.7.0 item 20
+        if (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;       // v0.21.139 (003650)
         entries.push_back(e);
     }
     m_stats.tracked = static_cast<int>(entries.size());
@@ -889,6 +919,7 @@ void CombatSync::HandleSnapshot(const uint8_t* data, size_t size) {
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
         r.ragdoll = (e.flags & EnemyFlags::Ragdoll) != 0;
+        r.hidden = (e.flags & EnemyFlags::Hidden) != 0;   // v0.21.139
         r.lastSnapshotSeq = h.sequence;
         r.lastSeenMs = now;
     }
@@ -940,7 +971,7 @@ void CombatSync::ClientTick(double now) {
     if (reconcile) RebindOrphans(local, now);   // v0.7.0: same spawn under two ids
     PowerCastWatch(now);                        // v0.7.0 item 20: our casts -> host re-cast
 
-    int matched = 0, orphaned = 0;
+    int matched = 0, orphaned = 0, liveEnemies = 0, squadmates = 0;
     std::unordered_set<APawn*> stillPuppets;
     for (auto& [id, pawn] : local) {
         auto rit = m_remote.find(id);
@@ -1008,6 +1039,24 @@ void CombatSync::ClientTick(double now) {
         }
 
         RemoteEnemy& r = rit->second;
+        // v0.21.139 (me3-qa 003650, Rannoch's Orbital_DropOff: three host geth fought for 133 s while our copies stayed hidden,
+        // 'hidden host=0 client=1'): the game keeps a dropped enemy hidden until its own scene shows it, and our copy of that
+        // scene may never. A matched enemy hidden here (not by us) while the host's is shown is shown after 3 s (ME2's rule,
+        // PortCombat v0.21.126)
+        if (!r.dead && !r.hidden && !eb.IsDead(pawn) && !SquadManager::Get().IsPartyPawn(pawn) &&
+            (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden)) {
+            if (r.hiddenHereMs == 0) r.hiddenHereMs = now;
+            else if (now - r.hiddenHereMs > 3000.0) {
+                r.hiddenHereMs = 0;
+                Parms::SetHidden sh{ 0 };
+                eb.Call(pawn, "SetHidden", "Actor", &sh);
+                Parms::SetCollision sc{ 1, 1, 0 };
+                eb.Call(pawn, "SetCollision", "Actor", &sc);
+                if (m_shownLogs++ < 20)
+                    Log("CombatSync: showed " + eb.NameWithNumber(pawn) + " (host enemy " + std::to_string(id) +
+                        "): hidden here for 3 s, shown on the host");
+            }
+        } else r.hiddenHereMs = 0;
         ++matched;
         stillPuppets.insert(pawn);
         if (!m_puppets.count(pawn)) {
@@ -1018,6 +1067,9 @@ void CombatSync::ClientTick(double now) {
 
         const bool friendly = IsFriendly(pawn);
         const bool pet = PowerPets::IsSquadPet(pawn);   // v0.18.27: a drone/turret/decoy a player cast: no hits, no reports
+        // v0.21.82 (me3-qa 002993, Palaven: 'host enemies matched here 1' while the host had 0 live enemies; the 1 was the
+        // unclaimed Garrus the host runs): the census counts live enemies as the host's census does, squadmates apart
+        if (friendly) ++squadmates; else if (!pet && !r.dead) ++liveEnemies;
         if (friendly && !r.dead && r.killedLocally) {
             // The host revived this squadmate: bring our copy back up too.
             Parms::Resurrect rr{ 1.0f, 0, 0 };
@@ -1109,6 +1161,8 @@ void CombatSync::ClientTick(double now) {
     int unmatched = 0;
     for (auto& [id, r] : m_remote) if (!local.count(id) && !r.dead && now - r.lastSeenMs < 1500.0) ++unmatched;
     m_stats.tracked = matched;
+    m_stats.liveEnemies = liveEnemies;
+    m_stats.squadmates = squadmates;
     m_stats.orphaned = orphaned;
     m_stats.unmatched = unmatched;
     HudTargetTick(now, local);   // v0.18.10 (B2)

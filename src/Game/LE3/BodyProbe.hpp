@@ -24,6 +24,7 @@ bool OutfitLiveStart(const std::string& tag, int value, UObject* target, std::st
 class BodyProbe {
 public:
     static BodyProbe& Get();
+    bool TestGodOn() const { return m_testGod; }   // probe testgod: SquadRevive refills Shepard instead of a co-op down
 
     void ScanArchetypes();                          // log loaded pawn archetypes, pick one
     void LoadArchetype(const std::string& path);    // Object.DynamicLoadObject(path, class'Pawn')
@@ -133,10 +134,30 @@ private:
     // floor, base and collision every 0.5 s for <s> seconds (1-120)
     double m_physUntilMs = 0, m_physNextMs = 0;
     void PhysWatchTick();
+    // v0.21.76 (me3-qa 002805-002824: Citadel II's Lot 9 fight kills a level-1 Shepard and keeps saving off, so no client
+    // can join for E.3): test-only keeps, applied every tick on the host or alone, never on a client.
+    // "testgod on|off": our pawn can't drop below 1 health and is refilled; "hostiles kill|freeze|off": every combat pawn
+    // (EnemyCensus::IsCombatPawn), now and as it spawns, is killed (TakeDamage from us) or has its AI off;
+    // "savegate open|off": the Kismet save block (BioSeqAct_ToggleSave's bKismetNoSave) is cleared while open
+    bool m_testGod = false;
+    int m_hostiles = 0;                          // 0 off, 1 kill, 2 freeze
+    bool m_saveGateOpen = false, m_saveGateCleared = false;
+    int32_t m_saveGateReason = 0;
+    double m_testKeepNextMs = 0;
+    uint64_t m_hostilesEpoch = 0;
+    std::vector<APawn*> m_hostilesDone;          // frozen (or logged as killed) in this world
+    int m_hostilesKilled = 0, m_hostilesFrozen = 0;
+    void TestKeepTick();
     std::string m_loadCareer, m_loadFile;
     void StartLoad();
     APawn* m_unityWatch = nullptr;               // v0.5.0 probe: log Unity power changes on this pawn
     uint64_t m_unityWatchEpoch = 0;
+    // v0.21.87: downcopy's hold: the copy, its AI (m_bCanResurrect off meanwhile), when the hold ends, the world
+    APawn* m_downHold = nullptr;
+    UObject* m_downHoldAI = nullptr;
+    double m_downHoldUntilMs = 0;
+    uint64_t m_downHoldEpoch = 0;
+    void TickDownHold();
     FVector m_orbitCenter;
     float m_orbitRadius = 300.0f, m_orbitSpeed = 250.0f;
     double m_orbitAngle = 0, m_orbitLastMs = 0, m_orbitLogMs = 0;

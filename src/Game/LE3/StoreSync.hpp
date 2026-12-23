@@ -35,6 +35,7 @@ public:
     bool OnStoreBuy(UObject* store, int index);    // hook (game thread): false = swallow ExBuy
     std::string Banner() const;                    // client: the purchase line for the HUD ("" none)
     void ProbeStores(const std::string& args);     // storeinfo [path]: loaded stores, or one store's items and prices
+    void ProbeBuy(const std::string& args);        // v0.21.116: storebuy [index]: the open screen's items, or press Buy on one
 
 private:
     StoreSync() = default;

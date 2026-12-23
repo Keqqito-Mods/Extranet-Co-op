@@ -27,6 +27,25 @@ public:
     // chain runs (it checks the values the host's chain set ~1 s before). Each held value is dropped once our game has it too;
     // the rest is applied 3 s after the host's cinematic ended (10 s at least, 120 s at most) or at a new world.
     void HoldForLaunch();
+#if ME_GAME == 1
+    // v0.21.300 (ME1, the 19 Dec session's #7: P3's "charges remaining" didn't match): client: our own Kismet is about to run a chain
+    // that the host ran too, and such a chain may add 1 to a plot int (Eden Prime's nDemoCharges, int 59) that the host also sends
+    // as its new value. Host ints taken in the last 1.5 s are put back, and the host's ints wait 1 s, so the chain counts from the
+    // value it should; then the host's values are applied.
+    void OwnChainRuns();
+    // v0.21.302 (ME1, me1-qa 003615: a client never got its Eden Prime squad and kept a black screen): with no mission squad here yet,
+    // a host plot bool that guards a run-once chain in a mission level of this world (3549 "Pro10Loaded" guards the landing's
+    // FirstTimeOnLevel, which sets up the squad and lifts the black screen) starts the launch hold, so our own chain runs first.
+    // v0.21.304 (003619: a black screen through the whole landing-bay briefing): on the ship too while a scene runs (3495
+    // "VehicleBayTriggerDone" guards the flyover that lifts the black screen the scene before it left).
+    void HoldForLanding(const PlotDeltaPacket& p);
+    // v0.21.306 (me1-qa 003624, the landing bay's 916): the host's talk sets bools as it plays (its entry 0 sets 5123, which its own
+    // start reads); our own chain started the same talk 0.8 s later, found 5123 on and began at the next start, entry 9: a dead end,
+    // and our drop ran 17 s before the host's. In a hub the host's bools wait until our copy of its talk has begun (8 s after the
+    // talk's start at most, 15 s while our own cutscene still plays).
+    bool WaitForOurTalk(double now) const;
+    void TalkHoldTick(double now);
+#endif
 
 private:
     void HoldTick(double now);
@@ -53,6 +72,16 @@ private:
     uint64_t m_holdEpoch = 0;
     std::map<uint64_t, int32_t> m_held;   // (kind << 32 | index) -> the host's newest value
     int m_heldTotal = 0, m_heldOurs = 0;
+    bool m_holdOwnScene = false;          // v0.21.304 (ME1): the hold waits for our own cutscene and black screen too
+#if ME_GAME == 1
+    struct TookInt { int32_t index, old, value; double ms; };   // v0.21.300: host ints we applied lately, with what was there
+    std::vector<TookInt> m_tookInts;
+    std::map<int32_t, int32_t> m_lateInts;
+    double m_lateIntsUntilMs = 0;
+    void LateIntsTick(double now);
+    std::map<int32_t, int32_t> m_talkHeld;   // v0.21.306: bool index -> the host's newest value
+    double m_talkHeldSinceMs = 0;
+#endif
 };
 
 } // namespace ME3Coop

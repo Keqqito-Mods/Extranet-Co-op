@@ -27,6 +27,7 @@
 #include "Network/NetManager.hpp"
 #include "PortSquad.hpp"
 #include "PortCombat.hpp"   // v0.21.192
+#include "GrenadeLE1.hpp"   // v0.21.318
 
 namespace ME3Coop {
 namespace PortGame {   // v0.20.49 (SquadMenuLE1.cpp)
@@ -622,6 +623,23 @@ void Stage1Probe::SaveRecords(const std::string& career) {
     Log("Probe: saverecords " + (career.empty() ? std::string("(all)") : career) + ": " +
         (n < 0 ? std::string("no BioSaveGame or the call failed")
                : std::to_string(n) + " record(s)" + (n ? ": " + names + (n > 12 ? ", ..." : "") : std::string())));
+    // v0.21.239 (me1-qa 002888): the engine's scanned list (SFXEngine.Saves), the one the LE Load screen shows; read only
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* engine = eb.SfxEngine();
+    if (!engine) { Log("Probe: saverecords: no SFXEngine"); return; }
+    const auto& saves = Field<TArray<uint8_t>>(engine, SFXEngine_Saves);
+    std::string list;
+    int shown = 0, inCareer = 0;
+    for (int i = 0; saves.Data && i < saves.Count && i < 500; ++i) {
+        const uint8_t* rec = saves.Data + static_cast<size_t>(i) * SFXSaveRecord_Size;
+        const std::string fn = EngineBridge::FStringToUtf8(*reinterpret_cast<const FStringRaw*>(rec + SFXSaveRecord_Filename));
+        const std::string disp = EngineBridge::FStringToUtf8(*reinterpret_cast<const FStringRaw*>(rec + SFXSaveRecord_DisplayName));
+        if (!career.empty() && fn.find(career) == std::string::npos) continue;
+        ++inCareer;
+        if (shown < 16) { list += (shown ? "; " : "") + fn + (disp.empty() ? std::string() : " ('" + disp + "')"); ++shown; }
+    }
+    Log("Probe: saverecords " + (career.empty() ? std::string("(all)") : career) + ": SFXEngine.Saves holds " + std::to_string(saves.Count) +
+        " record(s)" + (career.empty() ? std::string() : ", " + std::to_string(inCareer) + " for this career") + (shown ? ": " + list + (inCareer > shown ? "; ..." : "") : std::string()));
 }
 
 // v0.21.182 (me1-qa's coverage row A.1, n19: the client follows a new MANUAL save): `savenew` writes the career's next numbered save,
@@ -656,6 +674,130 @@ static void SaveNewLE1() {
     const std::string cmd = std::string("nextframedefer savegame ") + stem + " DevId=-1";
     const bool ok = eb.ExecuteConsoleCommand(std::wstring(cmd.begin(), cmd.end()));
     Log(std::string("Probe: savenew: '") + cmd + "' " + (ok ? "sent" : "FAILED") + "; look for " + career + "\\" + stem + ".pcsav (highest number before: " + std::to_string(top) + ")");
+}
+
+// v0.21.246 (me1-qa, 16 Dec: 15 Dec note 4's Armatures are at Therum, BIOA_LAV00, and no ME1 test career can land there): `open <map>`
+// sends the console's open, as ME2's probe does (v0.21.97; a default Shepard, no plot state; new test saves allowed, DECISIONS 12 Dec).
+// First the career's AutoSave/QuickSave are copied to Save\ME1_CoopBackups\<career>\<file>.<time>.open.bak, then the world it settles
+// on is logged (or nothing within 60 s). Use it with no co-op session (a host's new map reaches the clients' save flow), then savenew.
+static std::string s_openMap, s_openFrom, s_openCareer;
+static uint64_t s_openEpoch = 0;
+static double s_openUntilMs = 0;
+// v0.21.248 (me1-qa 003086: after open BIOA_LAV00 the squad confirm made the game write the default Shepard over <career>_AutoSave):
+// for 30 min after an open, a change to the career's AutoSave/QuickSave is logged as a WARNING naming the backup to put back.
+// The probe never writes a save file itself; QA restores it.
+struct OpenWatched { std::wstring path, backup; FILETIME written{}; bool warned = false; };
+static std::vector<OpenWatched> s_openWatch;
+static double s_openWatchUntilMs = 0;
+static double s_openWatchNextMs = 0;
+static bool LastWrite(const std::wstring& path, FILETIME& t) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return false;
+    t = a.ftLastWriteTime;
+    return true;
+}
+static void OpenMapLE1(const std::string& map) {
+    EngineBridge& eb = EngineBridge::Get();
+    bool ok = !map.empty() && map.size() <= 64;
+    for (char c : map) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) ok = false;
+    if (!ok) { Log("Probe: open <map> (letters, digits and _ only), e.g. open BIOA_LAV00"); return; }
+    if (NetManager::Get().IsActive()) Log("Probe: open: WARNING, a co-op session is running (the other screens follow a host's map change)");
+    UObject* wi = eb.WorldInfo();
+    UObject* save = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_CurrentGame) : nullptr;
+    const std::string career = save && eb.IsLiveObject(save) ? EngineBridge::FStringToUtf8(Field<FStringRaw>(save, BioSaveGame_CharacterID)) : std::string();
+    if (!career.empty() && career.find_first_of(" \"\\/.:") == std::string::npos) {
+        const std::wstring wc(career.begin(), career.end());
+        const std::wstring dir = SaveGameDirectoryW() + L"\\" + wc;
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t stamp[32];
+        swprintf(stamp, 32, L"%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        const std::wstring backupRoot = SaveGameDirectoryW() + L"_CoopBackups";
+        const std::wstring backupDir = backupRoot + L"\\" + wc;
+        std::string copied;
+        s_openWatch.clear();
+        for (const wchar_t* f : { L"_AutoSave.pcsav", L"_QuickSave.pcsav" }) {
+            const std::wstring src = dir + L"\\" + wc + f;
+            if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            CreateDirectoryW(backupRoot.c_str(), nullptr);
+            CreateDirectoryW(backupDir.c_str(), nullptr);
+            const std::wstring dst = backupDir + L"\\" + wc + f + L"." + stamp + L".open.bak";
+            const std::wstring fw = wc + f;
+            const bool cp = CopyFileW(src.c_str(), dst.c_str(), TRUE) != 0;
+            copied += " " + std::string(fw.begin(), fw.end()) + (cp ? "" : " (COPY FAILED)");
+            OpenWatched w;
+            w.path = src;
+            w.backup = cp ? dst : std::wstring();
+            if (LastWrite(src, w.written)) s_openWatch.push_back(w);
+        }
+        const std::wstring stampW = stamp;
+        Log("Probe: open: career " + career + (copied.empty() ? ": no AutoSave/QuickSave to copy" : ": copied" + copied + " (*." + std::string(stampW.begin(), stampW.end()) + ".open.bak in Save\\ME1_CoopBackups)"));
+    } else {
+        Log("Probe: open: no current career; nothing backed up");
+    }
+    // v0.21.248 (the coordinator, after 003086: the user's 12 Dec rule is new slots only, never overwrite): the opened world gets a
+    // career of its own first, as the game's new game does (SFXGame.txt BioSFHandler_NewCharacter StartNewGameEx: CurrentGame.
+    // m_sCharacterID = CurrentGame.NewCharacterProfile(first name), SFXGame #17228 BioSaveGame.NewCharacterProfile), so its
+    // AutoSave, savenew and any save it makes go to that new career folder, never into the one loaded before. No new career, no open.
+    {
+        if (!save || !eb.IsLiveObject(save)) { Log("Probe: open refused: no BioWorldInfo.CurrentGame to give the test world a career of its own"); return; }
+        static wchar_t s_name[] = L"CoopTest";
+        Parms::NewCharacterProfile np{};
+        const int32_t n = static_cast<int32_t>(wcslen(s_name)) + 1;
+        np.sCharacterName = { s_name, n, n };
+        const bool called = eb.Call(save, "NewCharacterProfile", "BioSaveGame", &np);
+        const std::string id = called ? EngineBridge::FStringToUtf8(np.ReturnValue) : std::string();
+        bool idOk = !id.empty() && id.size() < 64 && id != career;
+        for (char c : id) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) idOk = false;
+        if (!idOk) {
+            Log("Probe: open refused: BioSaveGame.NewCharacterProfile " + std::string(called ? "gave '" + id + "'" : "call FAILED") +
+                ", no new career for the test world (the open would save into " + (career.empty() ? std::string("the current career") : career) + ")");
+            return;
+        }
+        Field<FStringRaw>(save, BioSaveGame_CharacterID) = np.ReturnValue;   // the engine's new string; the old one is left (a few bytes)
+        s_openCareer = id;
+        Log("Probe: open: the test world's career is " + id + " (new; was " + (career.empty() ? std::string("none") : career) + "): its saves go to Save\\ME1\\" + id);
+    }
+    s_openFrom = eb.MapName();
+    const bool issued = eb.ExecuteConsoleCommand(L"open " + std::wstring(map.begin(), map.end()));
+    Log("Probe: open " + map + (issued ? " issued" : " FAILED (no PlayerController?)") + " (from map " + s_openFrom + ")");
+    if (!issued) return;
+    s_openMap = map;
+    s_openEpoch = eb.WorldEpoch();
+    s_openUntilMs = EngineBridge::NowMs() + 60000.0;
+    s_openWatchUntilMs = s_openWatch.empty() ? 0 : EngineBridge::NowMs() + 30.0 * 60000.0;
+    if (!s_openWatch.empty()) Log("Probe: open: watching the career's AutoSave/QuickSave for 30 min (the squad screen's confirm can write the default Shepard over the AutoSave)");
+}
+static void OpenWatchTick(double now) {
+    if (s_openWatchUntilMs <= 0 || now < s_openWatchNextMs) return;
+    s_openWatchNextMs = now + 2000.0;
+    for (OpenWatched& w : s_openWatch) {
+        FILETIME t{};
+        if (w.warned || !LastWrite(w.path, t) || CompareFileTime(&t, &w.written) == 0) continue;
+        w.warned = true;
+        const std::string p(w.path.begin(), w.path.end()), k(w.backup.begin(), w.backup.end());
+        Log("Probe: open: WARNING, the game rewrote " + p + " after the open (a user save): put back " + (k.empty() ? std::string("(no backup was made!)") : k) +
+            " before this career is played again");
+    }
+    if (now > s_openWatchUntilMs) { s_openWatchUntilMs = 0; Log("Probe: open: the 30 min save watch ended"); }
+}
+static void OpenMapTick(double now) {
+    OpenWatchTick(now);
+    if (s_openUntilMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (eb.WorldEpoch() != s_openEpoch && eb.WorldSettled() && me) {
+        Log("Probe: open " + s_openMap + ": the world is now " + eb.MapName() + " (player pawn " + eb.NameWithNumber(me) + (eb.InMission() ? ", a mission" : "") +
+            ", game mode " + std::to_string(eb.CurrentGameMode()) + ")");
+        UObject* wi = eb.WorldInfo();
+        UObject* save = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_CurrentGame) : nullptr;
+        const std::string now_id = save && eb.IsLiveObject(save) ? EngineBridge::FStringToUtf8(Field<FStringRaw>(save, BioSaveGame_CharacterID)) : std::string();
+        Log(now_id == s_openCareer ? "Probe: open: the career is still " + now_id + " (the test one)"
+                                   : "Probe: open: WARNING, the career is now '" + now_id + "', not the test one (" + s_openCareer + "): do not confirm the squad screen or save");
+        s_openUntilMs = 0;
+    } else if (now > s_openUntilMs) {
+        Log("Probe: open " + s_openMap + (eb.WorldEpoch() == s_openEpoch ? ": no new world 60 s later" : ": a new world (map " + eb.MapName() + ") but no player pawn 60 s later"));
+        s_openUntilMs = 0;
+    }
 }
 
 // BioSaveGame.LoadMostRecentSaveRecord(character): ME1's own "continue" for one career folder (e.g. John04).
@@ -2129,10 +2271,74 @@ void Stage1Probe::Mako(const std::string& args) {
     std::string what;
     in >> what;
     what = Lower(what);
-    if (what == "enter") {   // mako enter [name]: our controller gets in (BioPlayerController.BioEnterVehicle, native)
-        std::string name = "BioVehicleWheeled_0", how;
+    // v0.21.284 (me1-qa 003451/003463: no 'Get into Vehicle' selection at the Ilos landing, so the real Use did nothing):
+    // mako use [name] does what SFXGameModeDefault.TryEnterVehicle does once the vehicle is the selection target (SFXGame.txt
+    // #26460): within the behaviour's use range, TriggerEventClass(BioSeqEvt_VehicleEnter, our pawn), else BioEnterVehicle. It logs the
+    // selection target, the range test, the use range and whether our pawn is in its combat action state first (the selection's gates).
+    if (what == "use") {
+        std::string name, how;
         in >> name;
-        AActor* v = FindActor(name, &how);
+        APawn* me = eb.PlayerPawn();
+        AActor* v = nullptr;
+        if (name.empty()) {
+            float best = 1e30f;
+            for (APawn* p : eb.CollectPawns()) {
+                if (!p || !eb.IsA(p, "BioVehicleWheeled")) continue;
+                const float d = me ? (eb.Location(p) - eb.Location(me)).Size() : 0.0f;
+                if (!v || d < best) { v = p; best = d; }
+            }
+        } else v = FindActor(name, &how);
+        if (!v || !me || !eb.IsA(v, "BioVehicleBase")) { Log("Probe: mako use [name]: no vehicle here (or no pawn)"); return; }
+        UObject* pc = eb.PC();
+        UObject* sel = pc ? Field<UObject*>(pc, BioPC_PlayerSelection) : nullptr;
+        AActor* tgt = (sel && eb.IsLiveObject(sel)) ? Field<AActor*>(sel, PlayerSelection_CurrentTarget) : nullptr;
+        UObject* beh = Field<UObject*>(v, Vehicle_Behavior);
+        const FVector at = eb.Location(me);
+        Parms::IsWithinUseRange r{ at.X, at.Y, at.Z, 0 };
+        Parms::FloatReturn range{ -1.0f };
+        Parms::BoolReturn combat{ 0 };
+        const bool rOk = beh && eb.IsLiveObject(beh) && eb.Call(beh, "IsWithinUseRange", "BioActorBehavior", &r);
+        if (beh && eb.IsLiveObject(beh)) eb.Call(beh, "GetUseRange", "BioActorBehavior", &range);
+        const bool cOk = eb.IsA(me, "BioPawn") && eb.Call(me, "IsInCombatActionState", "BioPawn", &combat);
+        char head[300];
+        snprintf(head, sizeof head, "Probe: mako use %s: %.0f units away, use range %.0f, within %s; our selection target %s; our pawn in its combat action state %s",
+                 eb.NameWithNumber(v).c_str(), (eb.Location(v) - at).Size(), range.ReturnValue, rOk ? (r.ReturnValue ? "yes" : "NO") : "?",
+                 tgt ? eb.NameWithNumber(tgt).c_str() : "none", cOk ? (combat.ReturnValue ? "YES" : "no") : "?");
+        Log(head);
+        UClass* evt = eb.FindClass("BioSeqEvt_VehicleEnter");
+        Parms::TriggerEventClass t{};
+        t.InEventClass = evt;
+        t.InInstigator = me;
+        t.ActivateIndex = -1;
+        const bool tOk = evt && eb.Call(v, "TriggerEventClass", "Actor", &t);
+        std::string res = std::string("TriggerEventClass(BioSeqEvt_VehicleEnter) ") + (tOk ? (t.ReturnValue ? "fired" : "fired nothing") : "NOT called");
+        if (!(tOk && t.ReturnValue)) {
+            Parms::EnterVehicle p{ v, 0 };
+            const bool ok = pc && eb.Call(pc, "BioEnterVehicle", "BioPlayerController", &p);
+            res += std::string(", BioEnterVehicle ") + (ok ? (p.ReturnValue ? "in" : "refused (false)") : "NOT called");
+        }
+        Log("Probe: mako use " + eb.NameWithNumber(v) + ": " + res);
+        return;
+    }
+    if (what == "enter") {   // mako enter [name]: our controller gets in (BioPlayerController.BioEnterVehicle, native)
+        std::string name, how;
+        in >> name;
+        AActor* v = nullptr;
+        if (name.empty()) {   // v0.21.237 (me1-qa n63: Rayingri's Mako is BioVehicleWheeled_1): the wheeled vehicle nearest our pawn
+            APawn* me = eb.PlayerPawn();
+            float best = 1e30f;
+            int count = 0;
+            for (APawn* p : eb.CollectPawns()) {
+                if (!p || !eb.IsA(p, "BioVehicleWheeled")) continue;
+                ++count;
+                const float d = me ? (eb.Location(p) - eb.Location(me)).Size() : 0.0f;
+                if (!v || d < best) { v = p; best = d; }
+            }
+            name = v ? eb.NameWithNumber(v) : std::string("(any BioVehicleWheeled)");
+            how = name + " (the nearest of " + std::to_string(count) + " wheeled vehicle(s))";
+        } else {
+            v = FindActor(name, &how);
+        }
         if (!v || !eb.IsA(v, "BioVehicleBase")) { Log("Probe: mako enter [name]: no vehicle called '" + name + "' here"); return; }
         UObject* pc = eb.PC();
         Parms::EnterVehicle p{ v, 0 };
@@ -2174,6 +2380,13 @@ void Stage1Probe::Mako(const std::string& args) {
                      *reinterpret_cast<const int32_t*>(w + VehWeaponInfo_TurretIndex), *reinterpret_cast<const float*>(w + VehWeaponInfo_YawHalfDeg),
                      *reinterpret_cast<const float*>(w + VehWeaponInfo_PitchHalfDeg));
             line += b;
+        }
+        {   // v0.21.275 (me1-qa 003349): the Mako's health and shields too
+            float h, hm, sh;
+            char v[120];
+            if (MakoGunnerLE1::ReadVehicleVitals(beh, h, hm, sh)) snprintf(v, sizeof v, " health %.0f of %.0f, shields %.0f", h, hm, sh);
+            else snprintf(v, sizeof v, " health unread");
+            line += v;
         }
         Log(line);
         return;
@@ -2314,6 +2527,8 @@ void Stage1Probe::Mako(const std::string& args) {
     //                                beside the Mako (dist units to its right, default 400)
     //   mako squadenter              BioVehicleBehaviorBase.SquadEnter(the driver's squad) again (Q4)
     //   mako kill <tag|name>         lethal TakeDamage on that pawn, instigated by the Mako (Q3; needs invulnerability off)
+    // v0.21.269 (me1-qa 003275): a bare "mako kill" (no name) is the vehicle kill below, "mako destroy"; with a name it stays Q3's pawn kill.
+    if (what == "kill") { const std::streampos p = in.tellg(); std::string a; in >> a; if (a.empty()) what = "destroy"; else { in.clear(); in.seekg(p); } }
     if (what == "squad" || what == "out" || what == "squadenter" || what == "kill") {
         UObject* beh = nullptr;
         AActor* veh = MakoVehicle(&beh);
@@ -2382,6 +2597,56 @@ void Stage1Probe::Mako(const std::string& args) {
         }
         return;
     }
+    // v0.21.268 (me1-qa coverage: Mako death and respawn): mako hp <percent> sets our Mako's health (BioEpicPawnBehavior.SetCurrentHealth);
+    // mako destroy (or a bare mako kill, .269) deals twice its maximum through TakeDamage (EngineBridge::ApplyDamage, the game's death path). Both turn mako god off.
+    if (what == "hp" || what == "destroy") {
+        UObject* beh = nullptr;
+        AActor* veh = MakoVehicle(&beh);
+        if (!veh || !beh || !eb.IsA(beh, "BioEpicPawnBehavior")) { Log("Probe: mako " + what + ": we drive no Mako now"); return; }
+        if (m_makoGod) { m_makoGod = false; Field<uint32_t>(veh, Actor_CollideFlags) |= Actor_bCanBeDamaged; Log("Probe: mako " + what + ": mako god turned off"); }
+        Parms::FloatReturn mx{ -1.0f }, hp{ -1.0f };
+        eb.Call(beh, "GetMaxHealth", "BioEpicPawnBehavior", &mx);
+        eb.Call(beh, "GetCurrentHealth", "BioEpicPawnBehavior", &hp);
+        bool ok = false;
+        if (what == "hp") {
+            double pct = 50; in >> pct;
+            pct = std::max(1.0, std::min(pct, 100.0));
+            Parms::FloatParm v{ static_cast<float>(mx.ReturnValue * pct / 100.0) };
+            ok = mx.ReturnValue > 0.0f && eb.Call(beh, "SetCurrentHealth", "BioEpicPawnBehavior", &v);
+        } else {
+            // v0.21.270 (me1-qa 003280: one hit of 9000 took 2250 -> 250): BioActorBehavior.ProxyTakeDamage sends a hit to the Mako's
+            // shield first and scales the rest by m_fDamageVulnerability (SFXGame.txt #1477, BioVehicleBehaviorBase #24567), so hit
+            // again, up to 8 times, until its health is gone; each hit logged with the shields.
+            Field<uint32_t>(veh, Actor_CollideFlags) |= Actor_bCanBeDamaged;
+            APawn* vp = reinterpret_cast<APawn*>(veh);
+            auto shields = [&]() -> float {   // m_oShield is BioActorBehavior's (the vehicle isn't a BioPawn, so not eb.GetShields)
+                UObject* sh = Field<UObject*>(beh, Behavior_Shield);
+                UObject* at = sh && eb.IsLiveObject(sh) ? Field<UObject*>(sh, Shield_Attributes) : nullptr;
+                return at && eb.IsLiveObject(at) && eb.IsA(at, "BioAttributesShield") ? Field<float>(at, ShieldAttr_DamageCapacity) : -1.0f;
+            };
+            for (int i = 1; i <= 8; ++i) {
+                Parms::FloatReturn h0{ -1.0f }, h1{ -1.0f };
+                eb.Call(beh, "GetCurrentHealth", "BioEpicPawnBehavior", &h0);
+                if (i > 1 && h0.ReturnValue <= 0.0f) break;
+                const float sh0 = shields();
+                ok = eb.ApplyDamage(vp, std::max(mx.ReturnValue, 1.0f) * 2.0f, nullptr, "BioDamageType");
+                eb.Call(beh, "GetCurrentHealth", "BioEpicPawnBehavior", &h1);
+                char step[200];
+                snprintf(step, sizeof step, "Probe: mako destroy hit %d: health %.0f -> %.0f, shields %.0f -> %.0f%s", i, h0.ReturnValue, h1.ReturnValue, sh0,
+                         shields(), ok ? "" : " (TakeDamage FAILED)");
+                Log(step);
+                if (!ok || h1.ReturnValue <= 0.0f || !eb.IsLiveObject(veh)) break;
+            }
+            if (!eb.IsLiveObject(veh)) { Log("Probe: mako destroy: the Mako is gone"); return; }
+        }
+        Parms::FloatReturn after{ -1.0f };
+        eb.Call(beh, "GetCurrentHealth", "BioEpicPawnBehavior", &after);
+        char line[200];
+        snprintf(line, sizeof line, "Probe: mako %s %s: health %.0f -> %.0f of %.0f%s", what.c_str(), eb.NameWithNumber(veh).c_str(), hp.ReturnValue,
+                 after.ReturnValue, mx.ReturnValue, ok ? "" : " (call FAILED)");
+        Log(line);
+        return;
+    }
     if (what == "god") {   // v0.21.38 (me1-qa 001483/001485: X57's turrets killed the Mako): mako god on|off, our Mako's health kept full
         std::string v; in >> v;
         UObject* beh = nullptr;
@@ -2405,7 +2670,7 @@ void Stage1Probe::Mako(const std::string& args) {
             std::to_string(static_cast<int>(secs * 1000)) + " ms");
         return;
     }
-    Log("Probe: mako enter [name] | info | seat [info|toggle|mute <s>|look <yaw> [pitch]] | tp <tag|name>|<x y z> [dist] | aim <x y z>|ahead <dist> [yaw deg]|<tag|name> [s] [turret] [ctl] | aim off | steer camera|vehicle | fire cannon|gun [s]");
+    Log("Probe: mako enter [name] | info | hp <percent> | destroy | kill <tag|name> | god on|off | seat [info|toggle|mute <s>|look <yaw> [pitch]] | tp <tag|name>|<x y z> [dist] | aim <x y z>|ahead <dist> [yaw deg]|<tag|name> [s] [turret] [ctl] | aim off | steer camera|vehicle | fire cannon|gun [s]");
 }
 
 void Stage1Probe::MakoTick(double now) {
@@ -2840,6 +3105,79 @@ void Stage1Probe::Protect(const std::string& args, bool invulnerable) {
 
 // v0.20.0 (Track 3 item 10): a squadmate's unspent talent points (BioAttributesPawnParty.m_TalentPoints) and its talents as
 // the co-op squad menu reads them (PortGame::RankRows). `n` sets the points first: a test aid for saves with none to spend.
+// v0.21.268 (me1-qa coverage: a client level-up): grantxp <n> gives the squad XP the game's own way, BioPawnBehavior.GiveXP (the
+// cheat manager's GiveXP: our pawn's behavior, or the Mako driver's; it calls BioPlayerSquad.GrantExperience(n, 3)). Run on the host.
+void Stage1Probe::GrantXP(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int n = std::atoi(args.c_str());
+    if (n <= 0 || n > 10000000) { Log("Probe: grantxp <n>: n from 1 to 10000000"); return; }
+    APawn* p = eb.PlayerPawn();
+    if (p && eb.IsA(p, "BioVehicleBase")) p = Field<APawn*>(p, Vehicle_Driver);
+    UObject* beh = (p && eb.IsA(p, "BioPawn")) ? Field<UObject*>(p, BioPawn_Behavior) : nullptr;
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioPawnBehavior")) { Log("Probe: grantxp: our pawn has no BioPawnBehavior"); return; }
+    Parms::IntReturn before{ -1 }, after{ -1 }, lvl0{ -1 }, lvl1{ -1 };
+    eb.Call(beh, "GetXP", "BioPawnBehavior", &before);
+    eb.Call(beh, "GetXPLevel", "BioPawnBehavior", &lvl0);
+    Parms::GiveXP g{ n };
+    const bool ok = eb.Call(beh, "GiveXP", "BioPawnBehavior", &g);
+    eb.Call(beh, "GetXP", "BioPawnBehavior", &after);
+    eb.Call(beh, "GetXPLevel", "BioPawnBehavior", &lvl1);
+    Log("Probe: grantxp " + std::to_string(n) + " via " + eb.NameWithNumber(p) + ": XP " + std::to_string(before.ReturnValue) + " -> " +
+        std::to_string(after.ReturnValue) + ", level " + std::to_string(lvl0.ReturnValue) + " -> " + std::to_string(lvl1.ReturnValue) + (ok ? "" : " (call FAILED)"));
+}
+
+// v0.21.268 (me1-qa 003270: the watcher's click only highlights a Mission Computer item): gui show <Name> opens a sub-menu the way the
+// pause menu does (MassEffectGuiManager.ShowSubMenuGui: Codex, Journal, Map, Options, ... the panel tag, case as in the game);
+// gui hide <Tag> (HideGuiByTag); gui event <handler class> <command> calls HandleEvent(command, no arguments) on the live handler of
+// that class (the Flash button's event; codes in E:\ME LE 1 Dump\SFXGame.txt per handler, e.g. BioSFHandler_SharedIGG 1 = back).
+void Stage1Probe::Gui(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string what, name;
+    in >> what >> name;
+    UObject* pc = eb.PC();
+    Parms::ObjectReturn r{ nullptr };
+    UObject* mgr = (pc && eb.Call(pc, "GetScaleFormManager", "PlayerController", &r)) ? static_cast<UObject*>(r.ReturnValue) : nullptr;
+    if (!mgr || !eb.IsLiveObject(mgr) || !eb.IsA(mgr, "MassEffectGuiManager")) { Log("Probe: gui: no MassEffectGuiManager"); return; }
+    what = Lower(what);
+    if ((what == "show" || what == "hide") && !name.empty()) {
+        Sdk::FNameRaw fn{};
+        if (!eb.FindName(name.c_str(), fn)) { Log("Probe: gui " + what + ": the name '" + name + "' is not in the name pools (case counts)"); return; }
+        if (what == "show") {
+            Parms::ShowSubMenuGui s{};
+            s.GuiName = fn;
+            const bool ok = eb.Call(mgr, "ShowSubMenuGui", "MassEffectGuiManager", &s);
+            UObject* panel = static_cast<UObject*>(s.ReturnValue);
+            Log("Probe: gui show " + name + ": " + (ok ? (panel && eb.IsLiveObject(panel) ? "panel " + eb.NameWithNumber(panel) : std::string("no panel made")) : std::string("call FAILED")));
+        } else {
+            Parms::HideGuiByTag h{ fn };
+            Log("Probe: gui hide " + name + (eb.Call(mgr, "HideGuiByTag", "MassEffectGuiManager", &h) ? ": called" : ": call FAILED"));
+        }
+        return;
+    }
+    if (what == "event" && !name.empty()) {
+        int cmd = -1; in >> cmd;
+        UClass* cls = eb.FindClass(name.c_str());
+        if (!cls || cmd < 0 || cmd > 255) { Log("Probe: gui event <handler class> <0-255>: no class '" + name + "' or a bad command"); return; }
+        TArray<UObject*>* objs = eb.GObjects();
+        UObject* h = nullptr;
+        int found = 0;
+        for (int32_t i = 0; objs && objs->Data && i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            ++found;
+            h = o;   // the newest (highest slot) instance
+        }
+        if (!h) { Log("Probe: gui event: no live " + name); return; }
+        Parms::HudHandleEvent e{};
+        e.nCommand = static_cast<uint8_t>(cmd);
+        const bool ok = eb.Call(h, "HandleEvent", name.c_str(), &e);
+        Log("Probe: gui event " + std::to_string(cmd) + " on " + eb.NameWithNumber(h) + " (" + std::to_string(found) + " live " + name + ")" + (ok ? ": called" : ": call FAILED"));
+        return;
+    }
+    Log("Probe: gui show <Name> | hide <Tag> | event <handler class> <command>");
+}
+
 void Stage1Probe::TalentPoints(const std::string& args) {
     EngineBridge& eb = EngineBridge::Get();
     std::istringstream in(args);
@@ -2862,6 +3200,41 @@ void Stage1Probe::TalentPoints(const std::string& args) {
     Log(line);
 }
 
+// v0.21.288 (me1-qa, people session #2: the pickup prompt stays on a container the host emptied): what our selection holds now.
+// The game's use prompt follows m_oCurrentSelectionTarget; the in-range list is what it chose from.
+static void UseTargetProbe() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UObject* sel = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_PlayerSelection) : nullptr;
+    if (!sel || !eb.IsLiveObject(sel)) { Log("Probe: usetarget: no BioPlayerSelection on our PC"); return; }
+    APawn* me = eb.PlayerPawn();
+    auto named = [&](AActor* a) -> std::string {
+        if (!a || !eb.IsLiveObject(a)) return a ? "(not live)" : "none";
+        char d[48] = "";
+        if (me) snprintf(d, sizeof d, ", %.0f units", (eb.Location(a) - eb.Location(me)).Size());
+        return eb.NameWithNumber(a) + " (" + eb.Name(eb.ClassOf(a)) + d + ((Field<uint32_t>(a, Actor_HiddenFlags) & Actor_bHidden) ? ", hidden" : "") + ")";
+    };
+    AActor* cur = Field<AActor*>(sel, PlayerSelection_CurrentTarget);
+    AActor* last = Field<AActor*>(sel, PlayerSelection_LastTarget);
+    const uint32_t f = Field<uint32_t>(sel, PlayerSelection_Flags);
+    char head[160];
+    snprintf(head, sizeof head, "; mode %u, %.1f s since it changed, obstructed %s, combat target %s, selection failed %s",
+             Field<uint8_t>(sel, PlayerSelection_Mode), Field<float>(sel, PlayerSelection_TimeSinceChange),
+             (f & 1) ? "yes" : "no", (f & 2) ? "yes" : "no", (f & 8) ? "yes" : "no");
+    Log("Probe: usetarget: current " + named(cur) + ", last " + named(last) + head);
+    const TArray<uint8_t>& in = Field<TArray<uint8_t>>(sel, PlayerSelection_InRange);
+    const int n = (in.Data && in.Count > 0 && in.Count < 256) ? in.Count : 0;
+    std::string list;
+    for (int i = 0; i < n && i < 10; ++i) {
+        const uint8_t* e = in.Data + static_cast<size_t>(i) * BioSelection_Size;
+        AActor* a = *reinterpret_cast<AActor* const*>(e);
+        char r[48];
+        snprintf(r, sizeof r, " angle %.2f range %.0f", *reinterpret_cast<const float*>(e + 8), *reinterpret_cast<const float*>(e + 12));
+        list += (i ? "; " : "") + named(a) + r;
+    }
+    Log("Probe: usetarget: " + std::to_string(n) + " in range" + (n ? ": " + list : std::string()));
+}
+
 void Stage1Probe::Run(const std::string& line) {
     EngineBridge& eb = EngineBridge::Get();
     const size_t sp = line.find(' ');
@@ -2873,7 +3246,7 @@ void Stage1Probe::Run(const std::string& line) {
     if (cmd == "help") {
         Log("Probe (ME1): globals | threads [s] | nativeinfo <Owner.Function> | mode | dumppawns | dumpsquad | streaming [filter] | "
             "hp [tag] | sethp|setsh <tag> <percent> | tp [units] | pausewatch [on|off] | convinfo | functrace <s> [filter] | convwatch [on|off] | saveinfo | "
-            "loadrecent <career> | saverecords [career] | quit | v0.16.5: findname <s> | aioff <tag> | aion <tag> | nopause [on|off] | powers [tag] | "
+            "loadrecent <career> | saverecords [career] | open <map> (v0.21.246) | quit | v0.16.5: findname <s> | aioff <tag> | aion <tag> | nopause [on|off] | powers [tag] | "
             "cast <tag> <power|any> [target|nearest|none] | plot <id|scan> | keybinds [filter|=key] | v0.16.6: aiinfo <tag> | aipause <tag> | "
             "aiunpause <tag> | aiswap <tag> | airestore <tag> | watchpawn <tag> [s] | v0.16.7: possess <tag> | handback | leader <tag|shepard> | "
             "v0.16.8: goto <nearest|tag|name|path|factory|hub:<filter>> [units] | fight | targetable <tag> on|off | cast ... [order|ai] | invulnerable <tag> on|off | min1 <tag> on|off | "
@@ -2985,6 +3358,76 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "castaim") {   // v0.21.190 (E2269-3): `castaim on|off`: our own cast pointed at its order's target
         if (arg == "on" || arg == "off") PortGame::SetOwnCastAimLE1(arg == "on");
         else Log("Probe: castaim on|off");
+    }
+    else if (cmd == "grenade") {   // v0.21.307 (me1-qa's coverage row): `grenade` throws one as the pawn we play, a second one sets it off (the game's
+        // own key: SFXGameModeDefault.UseGrenade, SFXGame.txt #26519); `grenade info` only logs. The exec does nothing for a squadmate
+        // (its cast to SFXPawn_Player), so one we play gets its last step, AcquireActive(BioActiveGrenade), here
+        if (!arg.empty() && Lower(arg) != "info") { GrenadeLE1::Probe(arg); return; }   // v0.21.318
+        EngineBridge& eb = EngineBridge::Get();
+        APawn* me = PortSquad::Get().PossessedPawn();
+        if (!me) me = eb.PlayerPawn();
+        UObject* beh = me && eb.IsLiveObject(me) && eb.IsA(me, "BioPawn") ? Field<UObject*>(me, BioPawn_Behavior) : nullptr;
+        if (!beh || !eb.IsLiveObject(beh)) { Log("Probe: grenade: no BioPawn of ours"); return; }
+        auto state = [&]() {
+            Parms::ObjectReturn get{ nullptr };
+            eb.Call(beh, "GetInventory", "BioPawnBehavior", &get);
+            UObject* inv = static_cast<UObject*>(get.ReturnValue);
+            Parms::BoolReturn combat{ 0 };
+            eb.Call(me, "IsInCombatActionState", "BioPawn", &combat);
+            int flying = 0;
+            UClass* cls = eb.FindClass("BioGrenadeProjectileFrisbee");
+            TArray<UObject*>* objs = eb.GObjects();
+            for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
+                UObject* o = objs->Data[i];
+                if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) ++flying;
+            }
+            return (inv && eb.IsA(inv, "BioInventory") ? std::to_string(Field<int32_t>(inv, Inventory_Grenades)) : std::string("?")) + " grenades, combat stance " +
+                   (combat.ReturnValue ? "yes" : "no") + ", throw state " + std::to_string(Field<uint8_t>(me, BioPawn_GrenadeThrowState)) + ", " +
+                   std::to_string(flying) + " in the world";
+        };
+        const std::string before = state();
+        if (Lower(arg) == "info") { Log("Probe: grenade info: " + eb.NameWithNumber(me) + ": " + before); return; }
+        if (!arg.empty()) { Log("Probe: grenade [info]"); return; }
+        std::string how;
+        if (eb.IsA(me, "SFXPawn_Player")) {
+            UObject* pc = eb.PC();
+            UObject* mgr = pc && eb.IsA(pc, "BioPlayerController") ? Field<UObject*>(pc, BioPC_GameModeManager) : nullptr;
+            TArray<UObject*>* modes = mgr && eb.IsLiveObject(mgr) ? &Field<TArray<UObject*>>(mgr, GameModeManager_GameModes) : nullptr;
+            UObject* def = modes && modes->Data && modes->Count > 0 ? modes->Data[0] : nullptr;
+            if (!def || !eb.IsLiveObject(def) || !eb.IsA(def, "SFXGameModeDefault")) { Log("Probe: grenade: no SFXGameModeDefault object"); return; }
+            alignas(8) uint8_t frame[64] = {};   // the exec function's local (MyBP)
+            how = std::string("SFXGameModeDefault.UseGrenade ") + (eb.Call(def, "UseGrenade", "SFXGameModeDefault", frame) ? "called" : "FAILED") +
+                  " (with the weapon away it only draws it: ask again)";
+        } else {
+            UClass* cls = eb.FindClass("BioActiveGrenade");
+            if (!cls) { Log("Probe: grenade: no BioActiveGrenade class here"); return; }
+            Parms::AcquireActive a{ cls, 1u, nullptr };
+            const bool ok = eb.Call(beh, "AcquireActive", "BioActorBehavior", &a);
+            how = std::string("AcquireActive(BioActiveGrenade) ") + (!ok ? "FAILED" : a.ReturnValue ? "gave " + eb.NameWithNumber(static_cast<UObject*>(a.ReturnValue)) : "gave None");
+        }
+        Log("Probe: grenade: " + eb.NameWithNumber(me) + ": " + how + "; before: " + before + "; now: " + state());
+    }
+    else if (cmd == "streamstate") {   // v0.21.318 (me1-qa 003763): `streamstate <name> on|off`: one of our own state names set wrong, no retouch
+        EngineBridge& eb = EngineBridge::Get();
+        const PortGame::StreamStateSupport* ss = PortGame::GetStreamStateSupport();
+        UObject* wi = eb.WorldInfo();
+        const size_t sp = arg.rfind(' ');
+        const std::string name = Lower(arg.substr(0, sp)), to = sp == std::string::npos ? std::string() : Lower(arg.substr(sp + 1));
+        if (!ss || !wi || !eb.IsA(wi, "BioWorldInfo") || (to != "on" && to != "off")) { Log("Probe: streamstate <name> on|off"); return; }
+        auto& states = Field<TArray<uint8_t>>(wi, ss->worldStates);
+        std::string have;
+        for (int i = 0; states.Data && i < states.Count && i < 256; ++i) {
+            uint8_t* e = states.Data + static_cast<size_t>(i) * ss->entrySize;
+            const std::string n = eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + ss->entryName));
+            uint32_t& flags = *reinterpret_cast<uint32_t*>(e + ss->entryFlags);
+            have += " " + n + ((flags & 1u) ? "(on)" : "(off)");
+            if (Lower(n) != name) continue;
+            const bool was = (flags & 1u) != 0;
+            flags = to == "on" ? (flags | 1u) : (flags & ~1u);
+            Log("Probe: streamstate: " + n + " " + (was ? "on" : "off") + " -> " + to + " here only");
+            return;
+        }
+        Log("Probe: streamstate: no '" + name + "' in our list:" + (have.empty() ? std::string(" none") : have));
     }
     else if (cmd == "holstermode") {   // v0.21.173: `holstermode game|ours`: a copy's put-away left to the game's holster select, or ours
         if (arg != "game" && arg != "ours") Log("Probe: holstermode game|ours");
@@ -3125,8 +3568,10 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "loadrecent") LoadRecent(arg);
     else if (cmd == "saverecords") SaveRecords(arg);
     else if (cmd == "savenew") SaveNewLE1();   // v0.21.182
+    else if (cmd == "open") OpenMapLE1(arg);   // v0.21.246
     else if (cmd == "goto") Goto(arg);
     else if (cmd == "face") Face(arg);
+    else if (cmd == "usetarget") UseTargetProbe();   // v0.21.288
     else if (cmd == "fire") Fire(arg);
     else if (cmd == "shepcopy") ShepCopy(arg);
     else if (cmd == "station") Station(arg);
@@ -3219,6 +3664,8 @@ void Stage1Probe::Run(const std::string& line) {
             "8 acceleration 0, 16 PHYS_Walking at each move, 32 move start time counted, 64 moving through dips < 300 ms, 128 desired max speed = speed / GroundSpeed, 256 start snapshot = speed, 512 PHYS_None while moving, 2048 log what the tick left, 4096 a copy's DesiredRotation and AI controller yaw = the yaw we set, 8192 a copy's aim direction = the yaw we set, 16384 a copy's CombatTwitches held on idle, 32768 a copy's BlendByAim nodes held on yaw 0)");
     }
     else if (cmd == "talentpoints") TalentPoints(arg);   // v0.20.0 (Track 3 item 10)
+    else if (cmd == "grantxp") GrantXP(arg);   // v0.21.268
+    else if (cmd == "gui") Gui(arg);   // v0.21.268
     else if (cmd == "quit") {
         Log("Probe: quit: console command 'exit'");
         eb.ExecuteConsoleCommand(L"exit");
@@ -3230,6 +3677,7 @@ void Stage1Probe::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
     ShepHoldTick(now);   // v0.21.210
+    OpenMapTick(now);    // v0.21.246
     if (m_stormUntilMs > 0) {   // v0.21.32: probe storm
         UObject* pc = eb.PC();
         APawn* me = eb.PlayerPawn();

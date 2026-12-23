@@ -267,6 +267,9 @@ void FillSnapshot(GameSnapshot& s) {
     s.myVitals = squad.MyVitals();
     s.myDowned = squad.MyVitals().downed != 0;
     s.hostDowned = squad.HostDowned();
+    // v0.21.106 (me3-qa 003298, Kill_Laser's KillPawn on Tuchanka's road): the game's own failure screen came up while the co-op
+    // revive ran, and our 'SHEPARD DOWN' banner sat on top of it. Once the mission has failed no revive can help: no banner.
+    if (s.hostDowned && CutsceneWatch::Get().MissionFailedShown()) s.hostDowned = false;
     s.medigelReady = squad.MedigelReady();
     s.reviverDistance = squad.ReviverDistance();
     s.bleedOutSeconds = squad.BleedOutSeconds();

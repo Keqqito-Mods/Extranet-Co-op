@@ -13,6 +13,42 @@
 #include "PortSquad.hpp"
 
 namespace ME3Coop {
+namespace {
+struct EnemyFireCounts {
+    int packets = 0, entries = 0, shots = 0, replayed = 0, noPawn = 0, pawns = 0, noCount = 0; double sinceMs = 0;
+    double lastPacketMs = 0;     // v0.21.298: a client's last enemy-fire packet
+    std::string noCountWho;      // v0.21.298: host: up to 8 of the pawns whose held weapon gave no shot count (class, weapon, hidden)
+    int noCountListed = 0;
+#if ME_GAME == 1
+    std::unordered_map<uint32_t, double> noCountAskMs;   // v0.21.300: per pawn, when we last asked whether it fights
+    std::string noCountFight;    // hostile and shown with no weapon in hand: their fire (if any) isn't sent
+#endif
+};
+EnemyFireCounts s_efc;
+
+#if ME_GAME == 1
+// v0.21.300 (me1-qa 003609: the no-count list held npch_ambushdrone_1/_3, hostile geth drones that own a ranged weapon item): whether
+// such a pawn ever fights while its held weapon reads none; asked every 2 s per pawn
+// next build (me1-qa 003613: the scripted drones read IsInCombat 0 in every sample while they fired): every hostile, living pawn that
+// is shown counts, in combat or not; the ones the game says are in combat are marked
+void NoteNoCountFight(APawn* pawn, uint32_t id, double now) {
+    double& asked = s_efc.noCountAskMs[id];
+    if (now - asked < 2000.0) return;
+    asked = now;
+    EngineBridge& eb = EngineBridge::Get();
+    AController* c = eb.ControllerOf(pawn);
+    APawn* me = PortSquad::Get().LocalShepard();
+    if (!c || !me || s_efc.noCountFight.size() > 400) return;
+    Sdk::Parms::IsInCombat ic{};
+    const bool fights = eb.Call(c, "IsInCombat", "Controller", &ic) && ic.ReturnValue;
+    if (eb.IsDead(pawn) || (Field<uint32_t>(pawn, Sdk::Actor_HiddenFlags) & Sdk::Actor_bHidden)) return;
+    Sdk::Parms::IsHostile h{ pawn, 0 };
+    if (!eb.Call(me, "IsHostile", "Pawn", &h) || !h.ReturnValue) return;
+    const std::string n = eb.NameWithNumber(pawn) + " " + eb.FNameToString(eb.TagOf(pawn)) + (fights ? " (in combat)" : "");
+    if (s_efc.noCountFight.find(n) == std::string::npos) s_efc.noCountFight += (s_efc.noCountFight.empty() ? "" : ", ") + n;
+}
+#endif
+}
 
 namespace PortGame {
 static const HitFeelSupport*& HitFeelSlot() { static const HitFeelSupport* s = nullptr; return s; }
@@ -67,11 +103,16 @@ void PortFx::Initialize() {
     net.RegisterHandler(PacketType::EnemyFire, [this](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient() || !GameState::Get().Settings().showRemoteFiring.load()) return;
         EnemyFirePacket p; memcpy(&p, d, sizeof(p));
+        ++s_efc.packets;
+        s_efc.lastPacketMs = EngineBridge::NowMs();
+        EnemyFireCountTick(false);
         for (uint8_t i = 0; i < p.count && i < kMaxEnemyFire; ++i) {
             const EnemyFireEntry& e = p.entries[i];
             if (!std::isfinite(e.hitX) || !std::isfinite(e.hitY) || !std::isfinite(e.hitZ)) continue;
             APawn* pawn = PortCombat::Get().PawnByNetId(e.netID);
-            if (pawn && PortSquad::Get().IsLivePawn(pawn)) Replay(pawn, std::min<int>(e.shots, 8), FVector(e.hitX, e.hitY, e.hitZ));
+            ++s_efc.entries;
+            if (pawn && PortSquad::Get().IsLivePawn(pawn)) { Replay(pawn, std::min<int>(e.shots, 8), FVector(e.hitX, e.hitY, e.hitZ)); ++s_efc.replayed; s_efc.shots += e.shots; }
+            else ++s_efc.noPawn;
             // v0.19.115 (O6): a shot that lands by our squadmate names who is shooting at us, for the hit feedback
             APawn* own = PortSquad::Get().PossessedPawn();
             if (pawn && own && PortSquad::Get().IsLivePawn(own)) {
@@ -177,6 +218,7 @@ void PortFx::Tick() {
     StopIdle(now);
     SendOwnShots(now);
     if (net.IsHost()) HostEnemyFire(now);
+    else EnemyFireCountTick(false, true);   // v0.21.298
 }
 
 // Our own pawn's shots (host: Shepard; client: the squadmate we control).
@@ -235,6 +277,39 @@ void PortFx::SendOwnShots(double now) {
     }
 }
 
+// v0.21.287 (ME1 people session 19 Dec, #6: the clients didn't see the enemies before Eden Prime's tram fire, and no log said
+// whether the host sent their shots): every 60 s with any traffic, the host's enemy-fire packets, entries, shots and the pawns it
+// looked at (and those whose held weapon gave no shot count); on a client the entries, those replayed and those with no live pawn
+void PortFx::EnemyFireCountTick(bool host, bool idle) {
+    const double now = EngineBridge::NowMs();
+    if (idle) {   // v0.21.298: a client's counts once the fire has stopped for 10 s, before the 60 s are up
+        if (s_efc.sinceMs <= 0 || !(s_efc.packets || s_efc.entries) || now - s_efc.lastPacketMs < 10000.0) return;
+        Log("PortFx: enemy fire (" + std::to_string(static_cast<int>((now - s_efc.sinceMs) / 1000.0)) + " s, none for 10 s): " + std::to_string(s_efc.packets) +
+            " packets, " + std::to_string(s_efc.entries) + " entries, " + std::to_string(s_efc.replayed) + " replayed (" + std::to_string(s_efc.shots) +
+            " shots), " + std::to_string(s_efc.noPawn) + " with no live pawn here");
+        s_efc = EnemyFireCounts{};
+        return;
+    }
+    if (s_efc.sinceMs <= 0) { s_efc.sinceMs = now; return; }
+    if (now - s_efc.sinceMs < 60000.0) return;
+    if (s_efc.packets || s_efc.entries) {
+        if (host)
+            Log("PortFx: enemy fire (60 s): " + std::to_string(s_efc.packets) + " packets, " + std::to_string(s_efc.entries) + " entries, " +
+                std::to_string(s_efc.shots) + " shots sent; " + std::to_string(s_efc.pawns) + " enemy looks, " + std::to_string(s_efc.noCount) +
+                " with no shot count from the held weapon" +
+                (s_efc.noCountWho.empty() ? std::string() : " (" + s_efc.noCountWho + ")")
+#if ME_GAME == 1
+                + "; hostile and shown with no weapon in hand: " + (s_efc.noCountFight.empty() ? std::string("none") : s_efc.noCountFight)
+#endif
+                );
+        else
+            Log("PortFx: enemy fire (60 s): " + std::to_string(s_efc.packets) + " packets, " + std::to_string(s_efc.entries) + " entries, " +
+                std::to_string(s_efc.replayed) + " replayed (" + std::to_string(s_efc.shots) + " shots), " + std::to_string(s_efc.noPawn) + " with no live pawn here");
+    }
+    s_efc = EnemyFireCounts{};
+    s_efc.sinceMs = now;
+}
+
 // The host's enemies' shots since the last check (enemies are AI-less puppets on clients, so they never fire there).
 void PortFx::HostEnemyFire(double now) {
     if (now - m_lastEnemyMs < kEnemyIntervalMs || NetManager::Get().ConnectedClientCount() == 0) return;
@@ -251,7 +326,24 @@ void PortFx::HostEnemyFire(double now) {
         if (ss && ss->count) {   // v0.21.12 (ME1): the held weapon's own count; a new weapon is a new baseline, a drop counts from 0
             UObject* weapon = nullptr;
             const int32_t wc = ss->count(pawn, &weapon);
-            if (wc < 0) continue;
+            ++s_efc.pawns;
+            if (wc < 0) {
+                ++s_efc.noCount;
+#if ME_GAME == 1
+                NoteNoCountFight(pawn, id, now);
+#endif
+                if (s_efc.noCountListed < 8) {   // v0.21.298 (003603: 41% of the looks): who they are
+                    const std::string n = eb.NameWithNumber(pawn);
+                    if (s_efc.noCountWho.find(n + " ") == std::string::npos) {
+                        UObject* held = Field<UObject*>(pawn, Pawn_Weapon);
+                        ++s_efc.noCountListed;
+                        s_efc.noCountWho += (s_efc.noCountWho.empty() ? "" : "; ") + n + " " + eb.Name(eb.ClassOf(pawn)) + " " + eb.FNameToString(eb.TagOf(pawn)) + ", held " +
+                            (held && eb.IsLiveObject(held) ? eb.Name(eb.ClassOf(held)) : "none") +
+                            ((Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden) ? ", hidden" : "");
+                    }
+                }
+                continue;
+            }
             counts[id] = wc;
             weapons[id] = weapon;
             auto it = m_enemyCounts.find(id);
@@ -279,7 +371,13 @@ void PortFx::HostEnemyFire(double now) {
     }
     m_enemyCounts.swap(counts);
     m_enemyWeapons.swap(weapons);
-    if (p.count) NetManager::Get().Broadcast(CH_COMBAT, p, false);
+    if (p.count) {
+        NetManager::Get().Broadcast(CH_COMBAT, p, false);
+        ++s_efc.packets;
+        s_efc.entries += p.count;
+        for (uint8_t i = 0; i < p.count; ++i) s_efc.shots += p.entries[i].shots;
+    }
+    EnemyFireCountTick(true);
 }
 
 } // namespace ME3Coop

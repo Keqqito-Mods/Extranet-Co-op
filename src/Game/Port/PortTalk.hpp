@@ -42,6 +42,14 @@ public:
     bool StaleHostTalkHere() const { return m_staleSinceMs > 0; }
     // v0.21.230 (ME1; me1-qa 002720): the conversation the host's state names (client): our copy of it plays when resRef matches
     bool HostTalkIs(int32_t resRef) const { return resRef != 0 && m_state.active && m_state.conversationResRef == resRef; }
+    bool HostTalkActive() const { return m_state.active != 0; }   // v0.21.289 (client)
+    double HostTalkForMs(double now) const { return m_state.active && m_hostTalkSinceMs > 0 ? now - m_hostTalkSinceMs : -1.0; }   // v0.21.306 (client)
+    // v0.21.289 (ME1, DECISIONS bc8cb9c4): host: our picks in the running talk `resRef` sent again to one player whose copy starts
+    // late (PortScenes::HostLiveTalkTick); returns how many
+    int ResendTalkTo(uint8_t slot, int32_t resRef);
+    // v0.21.292 (me1-qa 003565): host: a player that came back into our talk while our wheel waits after a vote that closed with no
+    // result gets that vote opened again, once per wheel; returns whether it was
+    bool ReopenVoteFor(uint8_t slot, int32_t resRef, double now);
     void HandleVote(uint8_t slot, const DialogueVotePacket& p);   // host (also the probe's injected votes)
     bool OpenVote(int32_t& resRef, int32_t& entry) const;          // host: the wheel being voted on now
     // v0.20.8 (ME1 WORKLIST_2026-10-31 item 1, a test tool): a real client votes for reply n (1-based) on the host's open
@@ -60,6 +68,34 @@ private:
     bool SendMyVote(int index, const char* how);   // client: index 0-based, on m_state's open vote
     struct Pending { DialogueChoicePacket p; double atMs; bool seen = false; };   // seen: that conversation plays here
     std::deque<Pending> m_pending;
+    std::vector<DialogueChoicePacket> m_history;   // v0.21.287: the host's picks in its current talk (catch-up for a wheel left waiting)
+    int32_t m_historyResRef = 0, m_wheelWaitResRef = 0, m_wheelWaitEntry = -1;
+    double m_wheelWaitMs = 0;
+    // v0.21.289 (ME1, DECISIONS bc8cb9c4): host: the picks sent in our running talk; client: our copy of the host's talk that started
+    // late (its lines before the host's are skipped, its wheels answered from the host's picks) and since when the host's talk runs
+    std::vector<DialogueChoicePacket> m_hostPicks;
+    int32_t m_hostPicksResRef = 0;
+    UObject* m_lateConv = nullptr; UObject* m_lateSeenConv = nullptr;
+    int32_t m_lateSeenRes = 0, m_lateWheelEntry = -1, m_hostTalkSinceRes = 0;
+    int m_lateSkips = 0, m_lateWheels = 0;
+    // v0.21.300 (ME1): the newest host pick we had when the host came to its current entry; an older pick for that entry is of an earlier
+    // visit (DropOldPicks)
+    int32_t m_seqSeen = -1, m_seqAtHostEntry = -1;
+    void DropOldPicks(int32_t resRef, int32_t entry);
+public:
+    // ME1 v0.21.301: before our copy of the host's talk is started by `op`: it begins at the host's line (what was done, or empty)
+    std::string PrimeStart(UObject* op, double now);
+private:
+    struct StartPrime { UObject* conv = nullptr; int32_t resRef = 0, entry = -1, oldStart = -1, oldFunc = -1, oldParam = -1; uint32_t oldFire = 0; void* startData = nullptr; void* entryData = nullptr; double atMs = 0; };
+    StartPrime m_prime;
+    void PrimeRestore(const char* why);
+    void PrimeTick(double now);
+    int32_t m_lateLoggedEntry = -1;   // v0.21.299: the wheel entry last logged by LateCopyTick
+    double m_lateNextMs = 0, m_lateWheelMs = 0, m_lateSinceMs = 0, m_hostTalkSinceMs = 0;
+    void LateCopyTick(double now);
+    UObject* m_quickConv = nullptr;   // v0.21.295 (ME1): our copy of the host's talk that just started, read again if it ends within 3 s
+    double m_quickSinceMs = 0;
+    std::string m_quickStart;
     double m_dropPicksUntilMs = 0;   // v0.20.51: after our squadmate was given back, the host's late picks aren't played
 public:
     void DropHostPicks(const char* why);   // client (v0.20.51): our squadmate is ours again: no host pick answers our wheel for 5 s
@@ -74,6 +110,7 @@ private:
     uint32_t m_swallowedSeen = 0;
     // v0.20.57 (ME1): the wheel we decided on (hid or kept) since the game last filled it; the conversation last logged
     const void* m_wheelDecidedOn = nullptr;
+    UObject* m_wheelHiddenOn = nullptr;   // v0.21.287 (ME1): the handler whose filled wheel we hid, until our wheel is ours again
     int32_t m_wheelLoggedResRef = 0;
     double m_swallowLogMs = 0;
     int m_applied = 0;
@@ -115,6 +152,7 @@ private:
     int32_t m_hostCopyResRef = 0;
     uint64_t m_hostCopyEpoch = 0;
     double m_hostCopyLeftMs = 0;   // v0.21.36 (ME2 and ME1, me2-qa 001940)
+    bool m_hostCopyHeldLogged = false;   // ME2 v0.21.135 (003190): held while a cutscene plays
     int32_t m_hostCurResRef = 0, m_hostPrevResRef = 0;
     double m_hostPrevEndMs = 0;   // v0.21.34 (ME2, me2-qa 001925/001932)
     UObject* m_orphanConv = nullptr;
@@ -126,15 +164,28 @@ private:
     // once it has stood still (same entry, same pick) for kStaleStillMs.
     int32_t m_staleEntry = -2, m_staleSelected = -2;
     double m_staleMovedMs = 0;
+    UObject* m_staleSkipConv = nullptr;   // v0.21.180 (ME2): the stale copy SkipNode was tried on, and how often
+    int m_staleSkips = 0;
     UObject* m_catchConv = nullptr;
     int m_catchSkips = 0;
     double m_catchNextMs = 0, m_catchSinceMs = 0;
     bool m_catchLongLogged = false;
     std::string m_catchLastHow;
     void CatchUpTick(double now);
+    // ME2 v0.21.133 (me2-qa 003169: Jack's loyalty, the host played Jacob's variant of a line, the client Miranda's): a line of our
+    // copy of the host's conversation that never shows in the host's path is logged (COOP_EXPECT N3169.talkline), at most 5 a talk
+    void EntryCompareTick(double now);
+    UObject* m_cmpConv = nullptr;
+    int32_t m_cmpEntry = -1;
+    double m_cmpSinceMs = 0;
+    bool m_cmpChecked = false;
+    std::string m_cmpSpeaker;
+    int m_cmpLogs = 0;
     int32_t m_voteResRef = 0, m_voteEntry = -1;
     double m_voteStartMs = 0;
     bool m_voteDone = false;
+    bool m_voteNoResult = false; int32_t m_voteReopenRes = 0, m_voteReopenEntry = -1;   // v0.21.292
+    UObject* m_wheelUpConv = nullptr; int32_t m_wheelUpEntry = -1; double m_wheelUpMs = 0;   // v0.21.293: when our wheel came up
     bool m_voteUnwatched = false;   // v0.20.31 (ME1): this wheel's hub talk went to no player: no vote
     bool m_voteDeciding = false;    // v0.20.32 (ME1): a hub wheel waits for PortScenes to decide who watches
     std::string m_voteLines;        // v0.20.32: the wheel's lines for the late open line

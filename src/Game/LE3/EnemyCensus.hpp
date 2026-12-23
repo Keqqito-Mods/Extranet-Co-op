@@ -38,6 +38,7 @@ public:
     void Initialize();                         // packet handlers
     void Tick();                               // game thread
     void OnSessionEnded();
+    std::string HostClassOf(uint32_t id) const;   // v0.21.143: the class the host answered for this id ("" = no answer yet)
     int StandInCount() const { return static_cast<int>(m_standIns.size()); }
     APawn* StandInFor(uint32_t id) const { auto it = m_standIns.find(id); return it == m_standIns.end() ? nullptr : it->second; }   // v0.17.0
     std::unordered_map<std::string, double> m_spawnerStartedMs;   // v0.18.15 (L5): host spawners we started here
@@ -49,6 +50,9 @@ public:
     // Shared: one line on a spawner's state and what feeds it (also used by the probe).
     static std::string SpawnerTrace(UObject* factory);
     static UObject* SpawnerOf(APawn* pawn);    // the pawn's SFXSeqAct_AIFactory2, or nullptr
+
+    // v0.21.76: public for BodyProbe's "hostiles" test keep: a non-party BioPawn run by SFXAI_Core (no squad pet)
+    static bool IsCombatPawn(APawn* pawn);
 
 private:
     EnemyCensus() = default;
@@ -62,7 +66,6 @@ private:
     // v0.18.43 (H10): our own unmatched pawn from the host enemy's spawner takes its id (true: done)
     bool AdoptOwnSpawn(uint32_t id, const FVector& at, APawn* standIn);
     void StandInUpkeep(double now);
-    static bool IsCombatPawn(APawn* pawn);
 
     uint64_t m_epoch = 0;
     double m_nextCensusMs = 0;
@@ -73,6 +76,7 @@ private:
     double m_nextAskMs = 0;
     std::unordered_set<uint32_t> m_asked;                   // ids asked about on this map
     std::unordered_map<uint32_t, EnemyInfoPacket> m_info;   // the host's answers
+    std::unordered_set<uint32_t> m_diagnosed;               // v0.21.143: ids Diagnose has run for on this map
     std::unordered_set<std::string> m_clientTraced;         // spawner paths diagnosed on this map
     std::unordered_map<uint32_t, APawn*> m_standIns;        // host id -> our stand-in
     std::unordered_set<uint32_t> m_standInFailed;           // don't retry these on this map

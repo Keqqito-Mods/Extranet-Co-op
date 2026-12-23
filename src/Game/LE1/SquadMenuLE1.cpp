@@ -1129,6 +1129,8 @@ void ItemPicturesProbeLE1(APawn* pawn) {
 // BioPawn.SetHeadGearVisiblePreference (SFXGame.txt #5728, the character record's ToggleHelmet calls it).
 namespace {
 std::string s_lookSentArmor;
+bool s_lookSentCrew = false;
+bool s_lookCrew = true;           // client: the host's Shepard wears the crew outfit (v0.21.307)
 int s_lookSentHelmet = -1;
 double s_lookSentMs = 0, s_lookCheckMs = 0;
 std::string s_lookArmor;          // client: the host's last look
@@ -1150,6 +1152,15 @@ std::string ArmorKeyOf(APawn* pawn) {
     std::vector<UObject*> eq;
     EquippedIn(pawn, 3, eq);
     return eq.empty() ? std::string() : ItemKey(eq.front());
+}
+
+// v0.21.307 (me1-qa 003666, Virmire's camp: a hub where Shepard wears armour): the crew outfit is Kismet's "Armor Override" on the pawn
+// (BioPawnBehavior.ForceArmorOverride, SFXGame.txt #5049; BIOA_NOR10_01_DSG FlyInCutscene "Put the player back in his armor"), read by
+// IsArmorOverridden (#5047). 1 / 0, -1 unknown
+int CrewOutfitOf(APawn* pawn) {
+    UObject* beh = Behavior(pawn);
+    Parms::BoolReturn r{ 0 };
+    return beh && EngineBridge::Get().Call(beh, "IsArmorOverridden", "BioPawnBehavior", &r) ? (r.ReturnValue ? 1 : 0) : -1;
 }
 
 int HelmetOf(APawn* pawn) {
@@ -1184,6 +1195,34 @@ bool EnsureArmor(APawn* pawn, const std::string& key) {
     eb.Call(inv, "Add", "BioInventory", &a);
     Log("PortGame (ME1): the host's look: made armour " + key + " in our inventory (it had none)");
     return true;
+}
+
+// v0.21.307: the hub body lacks equip flags its character has ("it can't use <key>", 001337; v0.21.308, me1-qa 003684: some, not all):
+// it takes our own Shepard's too, the same character
+void ReadyHubBody(APawn* body, APawn* shepard) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (CrewOutfitOf(body) == 1) {
+        Parms::BoolParm off{ 0u };
+        const bool ok = eb.Call(Behavior(body), "ForceArmorOverride", "BioPawnBehavior", &off);
+        Log("PortGame (ME1): the host's body " + eb.NameWithNumber(body) + " out of the crew outfit, as the host's Shepard" + (ok ? "" : " (call FAILED)") +
+            ", now " + std::to_string(CrewOutfitOf(body)));
+    }
+    const uint32_t had = EquipFlags(body), f = shepard && shepard != body ? EquipFlags(shepard) : 0;
+    char seen[160];
+    snprintf(seen, sizeof seen, ": equip flags 0x%x, race %d; our Shepard's 0x%x, race %d", had, PawnRace(body), f, shepard ? PawnRace(shepard) : -1);
+    Log("PortGame (ME1): the host's body " + eb.NameWithNumber(body) + seen);
+    if ((f & ~had) || (!had && !f)) {
+        UObject* beh = Behavior(body);
+        UObject* attr = beh ? Field<UObject*>(beh, PawnBehavior_PawnAttributes) : nullptr;
+        if (f && attr && eb.IsLiveObject(attr) && eb.IsA(attr, "BioAttributesPawn")) {
+            Field<uint32_t>(attr, AttrPawn_EquipFlags) = had | f;
+            char b[80];
+            snprintf(b, sizeof b, " takes our Shepard's equip flags too, now 0x%x", EquipFlags(body));
+            Log("PortGame (ME1): the host's body " + eb.NameWithNumber(body) + b);
+        } else {
+            LookNote("the host's body lacks equip flags, and " + std::string(f ? "no attributes to put ours in" : "our Shepard has none either"));
+        }
+    }
 }
 
 void ApplyLook(APawn* pawn, const char* what) {
@@ -1229,8 +1268,11 @@ void ShepLookTick() {
             memcpy(&p, d, sizeof(p));
             const std::string armor = SafeString(p.armor);
             const int helmet = (p.flags & kShepLookHelmet) ? 1 : 0;
-            if (!s_lookHave || armor != s_lookArmor || helmet != s_lookHelmet)
-                Log("PortGame (ME1): the host's Shepard wears " + (armor.empty() ? std::string("no armour") : armor) + ", helmet " + (helmet ? "shown" : "hidden"));
+            const bool crew = (p.flags & kShepLookCrew) != 0;
+            if (!s_lookHave || armor != s_lookArmor || helmet != s_lookHelmet || crew != s_lookCrew)
+                Log("PortGame (ME1): the host's Shepard wears " + (armor.empty() ? std::string("no armour") : armor) + ", helmet " + (helmet ? "shown" : "hidden") +
+                    (crew ? ", the crew outfit over it" : ""));
+            s_lookCrew = crew;
             s_lookArmor = armor;
             s_lookHelmet = helmet;
             s_lookHave = true;
@@ -1248,15 +1290,19 @@ void ShepLookTick() {
         const std::string armor = ArmorKeyOf(shep);
         const int helmet = HelmetOf(shep);
         if (helmet < 0) return;
-        if (armor == s_lookSentArmor && helmet == s_lookSentHelmet && now - s_lookSentMs < 5000.0) return;
-        if (armor != s_lookSentArmor || helmet != s_lookSentHelmet)
-            Log("PortGame (ME1): our Shepard wears " + (armor.empty() ? std::string("no armour") : armor) + ", helmet " + (helmet ? "shown" : "hidden") + "; sent to the clients");
+        const bool crew = CrewOutfitOf(shep) == 1;
+        if (armor == s_lookSentArmor && helmet == s_lookSentHelmet && crew == s_lookSentCrew && now - s_lookSentMs < 5000.0) return;
+        if (armor != s_lookSentArmor || helmet != s_lookSentHelmet || crew != s_lookSentCrew)
+            Log("PortGame (ME1): our Shepard wears " + (armor.empty() ? std::string("no armour") : armor) + ", helmet " + (helmet ? "shown" : "hidden") +
+                (crew ? ", the crew outfit over it" : "") + "; sent to the clients");
         s_lookSentArmor = armor;
         s_lookSentHelmet = helmet;
+        s_lookSentCrew = crew;
         s_lookSentMs = now;
         ShepardLookPacket p{};
         CopyToField(p.armor, armor);
         if (helmet) p.flags |= kShepLookHelmet;
+        if (crew) p.flags |= kShepLookCrew;
         net.Broadcast(CH_WORLD, p, true);
         return;
     }
@@ -1265,8 +1311,39 @@ void ShepLookTick() {
     static uint64_t s_lookEpoch = 0;   // a pawn at an old pawn's address after a load is a new pawn
     if (s_lookDone.size() > 32 || eb.WorldEpoch() != s_lookEpoch) { s_lookEpoch = eb.WorldEpoch(); s_lookDone.clear(); s_lookTries.clear(); }
     if (APawn* m = PortSquad::Get().ShepardMirror()) ApplyLook(m, "our copy of the host's Shepard");
-    // v0.21.5 (me1-qa 001337 E213-2: "it can't use <key>" on the host's body): in ME1's hubs Shepard wears the crew outfit
-    // whatever the armour (the host's own does too), so the hub body keeps its look; only the mission copy takes the armour
+    // v0.21.5 (me1-qa 001337 E213-2: "it can't use <key>" on the host's body): on the Normandy Shepard wears the crew outfit whatever
+    // the armour, so the hub body keeps its look there. v0.21.307 (me1-qa 003666): in a hub where the host's Shepard shows its armour
+    // (Virmire's camp) the body takes it. A body that took armour goes back under the crew outfit when the host's does.
+    // v0.21.309 (me1-qa 003690, the Citadel: the client's own Shepard, seen when it has no squadmate and in the host's talks, stood in
+    // armour while the host's wore the crew outfit): our own Shepard's override follows the host's
+    if (APawn* own = PortSquad::Get().LocalShepard(); own && eb.WorldSettled()) {
+        static uint64_t s_ownEpoch = 0;
+        static int s_ownTries = 0;
+        if (s_ownEpoch != eb.WorldEpoch()) { s_ownEpoch = eb.WorldEpoch(); s_ownTries = 0; }
+        const int has = CrewOutfitOf(own);
+        if (has >= 0 && (has == 1) != s_lookCrew && s_ownTries < 20) {
+            ++s_ownTries;
+            Parms::BoolParm on{ s_lookCrew ? 1u : 0u };
+            const bool ok = eb.Call(Behavior(own), "ForceArmorOverride", "BioPawnBehavior", &on);
+            Log("PortGame (ME1): our own Shepard " + eb.NameWithNumber(own) + (s_lookCrew ? " into" : " out of") + " the crew outfit, as the host's" +
+                (ok ? "" : " (call FAILED)") + ", now " + std::to_string(CrewOutfitOf(own)));
+        }
+    }
+    if (APawn* hb = PortGame::HostBody()) {
+        static APawn* s_armoured = nullptr;
+        static uint64_t s_armouredEpoch = 0;
+        if (s_armouredEpoch != eb.WorldEpoch()) { s_armouredEpoch = eb.WorldEpoch(); s_armoured = nullptr; }
+        if (!s_lookCrew) {
+            if (s_armoured != hb) { ReadyHubBody(hb, PortSquad::Get().LocalShepard()); s_armoured = hb; }
+            ApplyLook(hb, "the host's body");
+        } else if (s_armoured == hb) {
+            s_armoured = nullptr;
+            s_lookDone.erase(hb);
+            Parms::BoolParm on{ 1u };
+            const bool ok = Behavior(hb) && eb.Call(Behavior(hb), "ForceArmorOverride", "BioPawnBehavior", &on);
+            Log("PortGame (ME1): the host's body " + eb.NameWithNumber(hb) + " back in the crew outfit, as the host's Shepard" + (ok ? "" : " (call FAILED)"));
+        }
+    }
 }
 
 // probes (Stage1Probe `gear`, `mods`)

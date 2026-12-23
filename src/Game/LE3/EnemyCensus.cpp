@@ -11,6 +11,7 @@
 #include "Util/Validation.hpp"
 #include "CombatSync.hpp"
 #include "ExtraEnemies.hpp"
+#include "PlotSync.hpp"
 #include "PowerPets.hpp"
 #include "GameState.hpp"
 #include "SquadManager.hpp"
@@ -22,7 +23,8 @@ using namespace Sdk;
 
 namespace {
 constexpr double kCensusEveryMs = 5000.0;
-constexpr double kAskAfterMs = 3000.0;       // unmatched this long: ask the host what it is
+constexpr double kAskAfterMs = 1000.0;       // unmatched this long: ask the host what it is (v0.21.143: was 3 s; RebindOrphans needs the class at 2 s)
+constexpr double kMissingAfterMs = 3000.0;   // unmatched this long: diagnose its spawner, make a stand-in
 constexpr double kAskEveryMs = 1000.0;
 constexpr int kMaxStandInsPerMap = 30;
 constexpr int kMaxLogsPerMap = 250;
@@ -50,6 +52,7 @@ void EnemyCensus::Initialize() {
 void EnemyCensus::OnSessionEnded() {
     m_asked.clear();
     m_info.clear();
+    m_diagnosed.clear();
     m_clientTraced.clear();
     m_spawnerStartedMs.clear();
     m_hostTraced.clear();
@@ -135,6 +138,7 @@ void EnemyCensus::Tick() {
         m_epoch = eb.WorldEpoch();
         m_asked.clear();
         m_info.clear();
+        m_diagnosed.clear();
         m_clientTraced.clear();
         m_spawnerStartedMs.clear();
         m_hostTraced.clear();
@@ -236,7 +240,12 @@ void EnemyCensus::ClientTick(double now) {
             if (it != m_info.end() && (it->second.flags & EnemyInfoFlags::Pet)) PowerPets::Get().ClientEnsure(it->second);
         }
         for (const auto& u : cs.UnmatchedHostEnemies(kAskAfterMs)) {
-            if (m_info.count(u.id)) { TrySpawnStandIn(u.id, now); continue; }
+            if (auto it = m_info.find(u.id); it != m_info.end()) {
+                if (now - u.sinceMs < kMissingAfterMs) continue;     // v0.21.143: known early, but still time for our own copy
+                if (!(it->second.flags & EnemyInfoFlags::Pet) && m_diagnosed.insert(u.id).second) Diagnose(it->second);
+                TrySpawnStandIn(u.id, now);
+                continue;
+            }
             if (m_asked.count(u.id) || q.count >= kMaxEnemyInfoIds) continue;
             m_asked.insert(u.id);
             q.ids[q.count++] = u.id;
@@ -253,12 +262,15 @@ void EnemyCensus::ClientTick(double now) {
             auto it = m_info.find(u.id);
             if (it == m_info.end()) ++unknown; else ++missing[SafeString(it->second.cls)];
         }
-        std::string line = "EnemyCensus: host enemies matched here " + std::to_string(st.tracked) + ", missing here " + std::to_string(st.unmatched);
+        // v0.21.82 (me3-qa 002993): live enemies only, as the host's "host has N live enemies"; the rest of the mirrored pawns apart
+        std::string line = "EnemyCensus: host enemies matched here " + std::to_string(st.liveEnemies) + ", missing here " + std::to_string(st.unmatched);
         std::string list;
         for (auto& [c, n] : missing) list += (list.empty() ? "" : ", ") + c + " x" + std::to_string(n);
         if (unknown) list += (list.empty() ? "" : ", ") + std::to_string(unknown) + " not asked yet";
         if (!list.empty()) line += " (" + list + ")";
         line += ", only ours (hidden) " + std::to_string(st.orphaned) + ", stand-ins " + std::to_string(m_standIns.size());
+        line += "; also mirrored: " + std::to_string(st.squadmates) + " host-run squadmates, " +
+                std::to_string(std::max(0, st.tracked - st.liveEnemies - st.squadmates)) + " dead or pets";
         if (line != m_lastCensus) { m_lastCensus = line; Log(line); }
     }
 }
@@ -276,8 +288,12 @@ void EnemyCensus::HandleInfo(const EnemyInfoPacket& in) {
     }
     m_info[p.netID] = p;
     if (p.flags & EnemyInfoFlags::Pet) { PowerPets::Get().ClientEnsure(p); return; }   // v0.18.27 (sent unasked too)
-    Diagnose(p);
-    TrySpawnStandIn(p.netID, EngineBridge::NowMs());
+    // v0.21.143: ClientTick diagnoses it and makes the stand-in once it has been missing for 3 s, as before
+}
+
+std::string EnemyCensus::HostClassOf(uint32_t id) const {
+    auto it = m_info.find(id);
+    return it == m_info.end() ? std::string() : SafeString(it->second.cls);
 }
 
 // Why our copy of the host's enemy didn't spawn: our copy of its spawner (or of the placed pawn).
@@ -303,6 +319,7 @@ void EnemyCensus::Diagnose(const EnemyInfoPacket& p) {
         // only through a run-once gate on a plot bool, which PlotSync had already set from the host, so our gate said "already
         // run"): a spawner the host ran and we never did is started here (its chain follows); stand-ins wait for it 15 s
         if (Field<int32_t>(f, SeqOp_ActivateCount) == 0 && p.spawnerActivations > 0 && ours == 0) {
+            PlotSync::Get().ReleaseGates(source);   // v0.21.150: or our own gate, still open, would start this spawner a second time
             Parms::ForceActivateInput fi{ 0 };
             const bool ok = eb.Call(f, "ForceActivateInput", "SequenceOp", &fi);
             m_spawnerStartedMs[source] = EngineBridge::NowMs();

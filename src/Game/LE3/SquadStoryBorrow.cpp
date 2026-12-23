@@ -349,6 +349,70 @@ bool SquadManager::CompleteBringHere(APawn* pawn, std::string& what, bool anyPoi
     return false;
 }
 
+// v0.21.83 (15 Dec people session, report SESSION_REPORT_2026-12-15 ME3 #2: Eden Prime's vista look-at lent both claimed squadmates
+// 34-38 s): BioD_Cat001_100Landing SEQ_Vista_POI.Henchmen_interation sends the squad to SFXNav_InteractionHenchOmniTool ("Liara uses
+// omni-tool") and SFXNav_InteractionListening ("Second henchman listens") points; their Stopped outputs reach only SeqAct_Gate_1/_2 ->
+// SeqAct_SetBool_0. The host's copy of a player's squadmate has its AI off, so the op never ends, and the 20 s completion found no
+// point among the pawn's latent actions (the op is in its sequence's ActiveSequenceOps only). A point op whose outputs lead only to
+// gates, bools, logs, delays or other point ops (three links deep, 24 ops at most) is flavour: the host finishes it at once (its
+// Reached and Stopped callbacks, as the AI would), and the squadmate stays with its player.
+bool SquadManager::FinishAmbientPoint(APawn* pawn, std::string& what) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn) return false;
+    std::vector<UObject*> objs{ pawn };
+    if (AController* c = eb.ControllerOf(pawn)) objs.push_back(c);
+    auto open = [&](UObject* op) {
+        return op && eb.IsLiveObject(op) && !eb.IsPendingKill(op) && eb.IsA(op, "SFXSeqAct_HenchmanUseInteractionPoint") &&
+               !(Field<uint32_t>(op, HenchUseIP_Flags) & HenchUseIP_bDone);
+    };
+    UObject* op = nullptr;
+    for (UObject* o : objs) {
+        auto& la = Field<TArray<UObject*>>(o, Actor_LatentActions);
+        for (int i = 0; la.Data && i < la.Count && i < 16 && !op; ++i) if (open(la.Data[i])) op = la.Data[i];
+    }
+    if (!op) op = KismetSync::Get().FindActiveOpUsing(objs, [&](UObject* o) { return open(o); });
+    if (!op) return false;
+    std::vector<UObject*> frontier{ op }, seen{ op };
+    std::string blocker;
+    for (int depth = 0; depth < 3 && !frontier.empty() && blocker.empty(); ++depth) {
+        std::vector<UObject*> next;
+        for (UObject* from : frontier) {
+            auto& outs = Field<TArray<uint8_t>>(from, SeqOp_OutputLinks);
+            for (int l = 0; outs.Data && l < std::min(outs.Count, 8) && blocker.empty(); ++l) {
+                auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(l) * SeqOutputLink_Stride, SeqOutputLink_Links);
+                for (int k = 0; targets.Data && k < std::min(targets.Count, 16) && blocker.empty(); ++k) {
+                    UObject* to = Field<UObject*>(targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp);
+                    if (!to || std::find(seen.begin(), seen.end(), to) != seen.end()) continue;
+                    if (!eb.IsLiveObject(to) || seen.size() >= 24) { blocker = "(too many ops)"; break; }
+                    seen.push_back(to);
+                    const bool flavour = eb.IsA(to, "SeqAct_Gate") || eb.IsA(to, "SeqAct_SetBool") || eb.IsA(to, "SeqAct_Log") ||
+                                         eb.IsA(to, "SeqAct_Delay") || eb.IsA(to, "SFXSeqAct_HenchmanUseInteractionPoint");
+                    if (!flavour) blocker = eb.NameWithNumber(to) + " (" + eb.Name(eb.ClassOf(to)) + ")";
+                    else next.push_back(to);
+                }
+            }
+        }
+        frontier.swap(next);
+    }
+    if (!blocker.empty() || !frontier.empty()) {
+        if (m_storyClassesLogged.insert("ambient point: " + eb.NameWithNumber(op)).second)
+            Log("SquadManager: interaction point " + eb.NameWithNumber(op) + " leads to " + (blocker.empty() ? std::string("ops past three links") : blocker) +
+                "; the story may wait on it (a normal lend)");
+        return false;
+    }
+    AActor* point = Field<AActor*>(op, HenchUseIP_InteractionPoint);
+    const bool live = point && eb.IsLiveObject(point) && !eb.IsPendingKill(point);
+    UObject* parent = Field<UObject*>(op, SeqObj_ParentSequence);
+    eb.Call(op, "ReachedInteractionCallback", "SFXSeqAct_HenchmanUseInteractionPoint", nullptr);
+    uint32_t success = 1u;
+    eb.Call(op, "StoppedInteractionCallback", "SFXSeqAct_HenchmanUseInteractionPoint", &success);
+    const bool done = (Field<uint32_t>(op, HenchUseIP_Flags) & HenchUseIP_bDone) != 0;
+    what = eb.NameWithNumber(op) + " (" + (parent ? eb.Name(parent) : std::string("?")) + ") at " +
+           (live ? eb.NameWithNumber(point) + " (" + eb.Name(eb.ClassOf(point)) + ")" : std::string("no point")) +
+           ", leading only to gates/bools" + (done ? "" : "; the op isn't done");
+    return done;
+}
+
 void SquadManager::NoteWatchedSection(const char* what, UObject* op) {
     if (!NetManager::Get().IsHost()) return;
     const double now = EngineBridge::NowMs();
@@ -498,7 +562,8 @@ void SquadManager::HostStoryBorrowTick(double now) {
                     if (!l.pointForced && now - l.pointSinceMs >= kPointForceMs) {
                         l.pointForced = true;
                         std::string what;
-                        const bool done = CompleteBringHere(p, what, true);
+                        bool done = CompleteBringHere(p, what, true);
+                        if (!done) { what.clear(); done = FinishAmbientPoint(p, what); }   // v0.21.83
                         Log("SquadManager: Player " + std::to_string(s + 1) + "'s squadmate: an interaction point held it " +
                             std::to_string(static_cast<int>(kPointForceMs / 1000)) + " s; completed here: " + (what.empty() ? std::string("no open point found") : what) +
                             (done ? "" : " (not done)"));
@@ -578,6 +643,12 @@ void SquadManager::HostStoryBorrowTick(double now) {
         // v0.18.8 (R3): "bring the squad here" is done at once; the 1 s lend only moves the player's squadmate there
         if (use.find("HenchmanUseInteractionPoint") != std::string::npos) {
             std::string what;
+            if (FinishAmbientPoint(p, what)) {   // v0.21.83: flavour (Eden Prime's vista): no lend at all
+                Log("SquadManager: the story sends Player " + std::to_string(s + 1) + "'s squadmate to a flavour point: finished here, not lent (" + what + ")");
+                l.candidate.clear();
+                continue;
+            }
+            what.clear();
             if (CompleteBringHere(p, what)) {
                 Log("SquadManager: the story brings Player " + std::to_string(s + 1) + "'s squadmate to a point: done at once (" + what + ")");
                 SetLend(s, true, "brought next to the squad by the story");
@@ -672,7 +743,8 @@ void SquadManager::HandleStoryBorrow(const StoryBorrowPacket& p) {
         char line[64];
         snprintf(line, sizeof(line), ", lent %.1f s here", lentSince > 0 ? (m_givenBackMs - lentSince) / 1000.0 : 0.0);
         Log("SquadManager: the host gave " + name + " back (" + reason + line + ")");
-        GameState::Get().SetStatus("The host gave " + name + " back; taking control...");
+        // v0.21.149 (003804): not when nothing can be controlled yet: the special section's own box shows, or the claim is gone
+        if (!m_hostSpecialMode && m_squadLostNotice.empty()) GameState::Get().SetStatus("The host gave " + name + " back; taking control...");
     }
 }
 
