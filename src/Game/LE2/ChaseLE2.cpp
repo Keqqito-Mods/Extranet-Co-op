@@ -38,16 +38,25 @@ constexpr float kDrift = 0.75f;           // seconds of the matinee (about 1.5 s
 constexpr float kFarOff = 40000.0f;       // ours this far from the host's copy...
 constexpr float kFarBehind = 25000.0f;    // ...and this much farther from the target than the host's: put beside it after kFarMs
 constexpr double kFarMs = 4000.0;
+// v0.21.205 (me2-qa 003820): the level's variable the target's speed is read from. Its own loop isn't running after the level was loaded again.
+constexpr const char* kRate = CHASE_SEQ "SeqVar_Float_13";
+// The chase's levels stay loaded only inside BioD_Exp1Lvl2's BioTriggerStream_3 (x -261300..264000, y -117800..264300), and our own fail
+// volumes no longer stop us (kOff): a player about to leave is put beside the host. The floor is 100Volumes' BioTriggerVolume_12 (z 10500).
+constexpr float kMinX = -255300.0f, kMaxX = 258000.0f, kMinY = -111800.0f, kMaxY = 258300.0f, kMinZ = 11500.0f;
+bool InArea(const FVector& l) { return l.X > kMinX && l.X < kMaxX && l.Y > kMinY && l.Y < kMaxY && l.Z > kMinZ; }
 
 UObject* s_move = nullptr;
 UObject* s_target = nullptr;
+UObject* s_rate = nullptr;
+double s_backMs = 0;                      // when we may be put back into the area again
 UObject* s_off[3] = {};
 bool s_offOurs[3] = {};                   // we switched it off (the level had it on)
 uint64_t s_epoch = 0;
 double s_findMs = 0, s_sendMs = 0, s_applyMs = 0, s_startMs = 0;
 uint64_t s_seenEpoch = 0;                 // the world in which the chase ran
 bool s_asked = false;                     // the save after the chase: asked for (host), waited for (client)
-double s_noticeMs = 0;
+double s_noticeMs = 0;       // the client's waiting notice: when to show it again (0 = not up)
+double s_footMs = 0;         // since when the host's section is over in this world
 double s_pastMs = 0, s_farMs = 0, s_goodMs = 0, s_sectionMs = 0;
 bool s_waitLogged = false;
 int s_logs = 0;
@@ -71,24 +80,25 @@ void Find(double now, bool search) {
     const bool client = NetManager::Get().IsClient();
     if (!Still(s_move, kMove)) s_move = nullptr;
     if (!Still(s_target, kTarget)) s_target = nullptr;
-    bool all = s_move && s_target;
+    if (!Still(s_rate, kRate)) s_rate = nullptr;
+    bool all = s_move && s_target && s_rate;
     for (int i = 0; i < 3; ++i) {
         if (!Still(s_off[i], kOff[i])) { s_off[i] = nullptr; s_offOurs[i] = false; }
         if (client && !s_off[i]) all = false;
     }
     if (all || !search) return;
     s_findMs = now + 2000.0;
-    static const char* const kNames[5] = { "SeqAct_Interp_1", "InterpActor_48", "BioSeqAct_InterruptAmbientConversation_0", "SeqAct_ToggleHidden_0",
-                                           "SFXSeqAct_GetIsActorBeingRendered_0" };
-    const char* const paths[5] = { kMove, kTarget, kOff[0], kOff[1], kOff[2] };
-    UObject** const slots[5] = { &s_move, &s_target, &s_off[0], &s_off[1], &s_off[2] };
-    UClass* const classes[5] = { eb.FindClass("SeqAct_Interp"), eb.FindClass("InterpActor"), eb.FindClass("BioSeqAct_InterruptAmbientConversation"),
-                                 eb.FindClass("SeqAct_ToggleHidden"), eb.FindClass("SFXSeqAct_GetIsActorBeingRendered") };
+    static const char* const kNames[6] = { "SeqAct_Interp_1", "InterpActor_48", "BioSeqAct_InterruptAmbientConversation_0", "SeqAct_ToggleHidden_0",
+                                           "SFXSeqAct_GetIsActorBeingRendered_0", "SeqVar_Float_13" };
+    const char* const paths[6] = { kMove, kTarget, kOff[0], kOff[1], kOff[2], kRate };
+    UObject** const slots[6] = { &s_move, &s_target, &s_off[0], &s_off[1], &s_off[2], &s_rate };
+    UClass* const classes[6] = { eb.FindClass("SeqAct_Interp"), eb.FindClass("InterpActor"), eb.FindClass("BioSeqAct_InterruptAmbientConversation"),
+                                 eb.FindClass("SeqAct_ToggleHidden"), eb.FindClass("SFXSeqAct_GetIsActorBeingRendered"), eb.FindClass("SeqVar_Float") };
     TArray<UObject*>* objs = eb.GObjects();
     for (int i = 0; objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
         if (!o) continue;
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < 6; ++k) {
             if (*slots[k] || !classes[k] || !eb.IsA(o, classes[k])) continue;
             if (eb.NameWithNumber(o) == kNames[k] && !eb.IsPendingKill(o) && eb.FullPath(o, 12) == paths[k]) *slots[k] = o;
         }
@@ -138,6 +148,10 @@ void ClientFollow(double now) {
         if (s_logs++ < 60) { std::snprintf(b, sizeof b, "ChaseLE2: our target stood still at %.2f while the host's flies at %.2f: started %s", is, want, ok ? "OK" : "FAILED"); Log(b); }
         return;
     }
+    if (s_host.rate > 0.05f) {   // v0.21.205: the host's speed too (003820: 1.40 here against the host's 0.50, pulled back every second)
+        Field<float>(s_move, Interp_PlayRate) = s_host.rate;
+        if (s_rate && eb.IsLiveObject(s_rate)) Field<float>(s_rate, SeqVarFloat_FloatValue) = s_host.rate;
+    }
     if (std::fabs(want - is) < kDrift || want > 159.0f) return;
     Parms::InterpSetPosition sp{ want, 1u };   // a jump: no events on the way
     const bool ok = eb.Call(s_move, "SetPosition", "SeqAct_Interp", &sp);
@@ -151,6 +165,17 @@ void ClientCatchUp(double now) {
     APawn* own = HammerLE2::OwnDriven();
     APawn* host = HammerLE2::HostCopy();
     EngineBridge& eb = EngineBridge::Get();
+    if (own && host && now >= s_backMs && !InArea(eb.Location(own)) && InArea(eb.Location(host))) {   // v0.21.205: needs no target (the level may be gone)
+        s_backMs = now + 2000.0;
+        s_farMs = 0;
+        const FVector l = eb.Location(own);
+        const bool ok = HammerLE2::MoveBeside(own, host, 1200.0f);
+        char b[200];
+        std::snprintf(b, sizeof b, "ChaseLE2: our taxi was leaving the chase's area at (%.0f %.0f %.0f): put beside the host's %s", l.X, l.Y, l.Z, ok ? "OK" : "FAILED");
+        Log(b);
+        GameState::Get().SetStatus("You were leaving the car chase: your car is beside the host's again.");
+        return;
+    }
     if (!own || !host || !s_target || !eb.IsLiveObject(s_target)) { s_farMs = 0; return; }
     const FVector o = eb.Location(own), h = eb.Location(host), t = eb.Location(static_cast<AActor*>(s_target));
     if ((o - h).Size() < kFarOff || (o - t).Size() < (h - t).Size() + kFarBehind) { s_farMs = 0; return; }
@@ -173,9 +198,17 @@ void ClientCatchUp(double now) {
 void After(double now) {
     NetManager& net = NetManager::Get();
     EngineBridge& eb = EngineBridge::Get();
-    if (s_asked && net.IsClient() && s_seenEpoch == eb.WorldEpoch() && now >= s_noticeMs) {   // until our world changes: we stand at the chase's start
-        s_noticeMs = now + 2000.0;
-        PortGame::ShowNotice("HOST", "The host finished the car chase: you follow in a moment", 3000.0);
+    // Until our world changes we stand at the chase's start. v0.21.205 (me2-qa 003817): not over a scene we see ourselves, and a neutral word
+    // before the end is known (SS_Hotel comes 12-13 s after the drive; a restart gives the taxi back within about 2 s).
+    if (net.IsClient() && s_seenEpoch != 0 && s_seenEpoch == eb.WorldEpoch()) {
+        if (s_footMs <= 0) s_footMs = now;
+        const int mode = eb.CurrentGameMode();
+        if (PortGame::IsCinematicMode(mode) || PortGame::IsConversationMode(mode)) {
+            if (s_noticeMs > 0) { s_noticeMs = 0; PortGame::ShowNotice("", "", 0); }
+        } else if (now >= s_noticeMs && (s_asked || (now - s_footMs >= 4000.0 && now - s_footMs < 60000.0))) {
+            s_noticeMs = now + 2000.0;
+            PortGame::ShowNotice("HOST", s_asked ? "The host finished the car chase: you follow in a moment" : "Waiting for the host...", 3000.0);
+        }
     }
     if (s_asked || s_seenEpoch == 0 || s_seenEpoch != eb.WorldEpoch()) { s_pastMs = 0; return; }
     const bool past = net.IsClient() ? PortWorld::Get().HostStreamStateOn("SS_Hotel")
@@ -195,7 +228,8 @@ void After(double now) {
 }
 
 void Reset() {
-    s_move = s_target = nullptr;
+    s_move = s_target = s_rate = nullptr;
+    s_backMs = 0;
     for (int i = 0; i < 3; ++i) { s_off[i] = nullptr; s_offOurs[i] = false; }
     s_findMs = 0; s_seenEpoch = 0; s_asked = false; s_pastMs = s_farMs = s_goodMs = s_sectionMs = 0; s_logs = 0; s_host.atMs = 0;
     s_waitLogged = false;
@@ -216,7 +250,7 @@ void Tick(double now) {
         });
     }
     EngineBridge& eb = EngineBridge::Get();
-    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); Reset(); }
+    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_noticeMs = 0; s_footMs = 0; Reset(); }
     if (!OnMap() || !eb.WorldSettled()) return;
     if (!net.IsActive()) { SwitchOwn(false); return; }
     const bool section = PortSquad::Get().HostSpecialMode() != 0;
@@ -229,7 +263,7 @@ void Tick(double now) {
         ClientFollow(now);
         if (section) ClientCatchUp(now);
     } else if (section) HostSend(now);
-    if (!section) After(now); else s_pastMs = 0;
+    if (!section) After(now); else { s_pastMs = 0; s_footMs = 0; }
 }
 
 bool TaxiMayStart(APawn* hostCopy, double now) {

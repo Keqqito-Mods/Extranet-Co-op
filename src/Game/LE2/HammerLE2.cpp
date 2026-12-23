@@ -308,6 +308,19 @@ void RemovePuppet(uint8_t slot, const char* why) {
     h.v = nullptr;
     h.lastHealth = INT32_MIN;
 }
+// v0.21.206 (me2-qa 003829): Lair of the Shadow Broker's car chase. The level's volumes took the host's copy of a client's car for the
+// player's: the fail volumes restarted the host's chase (5 of 5), and the end volume would end it. There a copy touches nothing.
+bool ChaseMap() {
+    std::string m = EngineBridge::Get().MapName();
+    for (char& c : m) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return m == "biop_exp1lvl2";
+}
+void NoTouch(UObject* v, bool log) {
+    Parms::SetCollision sc{ 0u, 0u, 0u };
+    const bool ok = EngineBridge::Get().Call(v, "SetCollision", "Actor", &sc);
+    if (log) Log("HammerLE2: " + Nm(v) + " touches nothing here (the car chase): SetCollision " + (ok ? "ok" : "refused") + ", actors " +
+                 ((Field<uint32_t>(v, Actor_CollideFlags) & Actor_bCollideActors) ? "ON" : "off"));
+}
 void HostTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* src = nullptr;
@@ -341,6 +354,7 @@ void HostTick(double now) {
             }
             h.spawnFails = 0;
             h.v = v;
+            if (ChaseMap()) NoTouch(v, true);   // before its first move
             ++h.serial;
             if (NetManager::Get().IsHost()) {   // v0.21.110: the respawn grace (every new copy, the first one too)
                 h.graceUntilMs = now + kSplitGraceMs;
@@ -364,6 +378,7 @@ void HostTick(double now) {
             Leave(pv);
             Log("HammerLE2: the host got into Player " + std::to_string(slot + 1) + "'s Hammerhead " + Nm(pv) + ": left");
         }
+        if ((Field<uint32_t>(pv, Actor_CollideFlags) & Actor_bCollideActors) && ChaseMap()) NoTouch(pv, true);   // the game put it back on
         eb.ApplyPuppetTransform(pv, h.pos, h.rot, h.vel);
         int32_t hmax = 0;
         const int32_t hp = VehicleHealth(pv, &hmax);   // v0.21.100: the damage module's (Pawn.Health never moved)
