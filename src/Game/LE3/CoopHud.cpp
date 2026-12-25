@@ -176,6 +176,12 @@ void CoopHud::Notify(const std::string& text, bool wait, double holdMs, const ch
     while (m_noticeQueue.size() > kNoticeQueue) m_noticeQueue.pop_front();
 }
 
+void CoopHud::EndSaveWait() {
+    auto over = [](const Notice& n) { return n.wait && !n.fromStatus && n.text.find("can't save for you yet") != std::string::npos; };
+    m_noticeQueue.erase(std::remove_if(m_noticeQueue.begin(), m_noticeQueue.end(), over), m_noticeQueue.end());
+    if (m_noticeShowing && over(m_notice)) ShowNext(EngineBridge::NowMs());
+}
+
 void CoopHud::ShowNext(double now) {
     m_noticeShowing = false;
     m_notice = Notice{};
@@ -195,6 +201,9 @@ void CoopHud::StatusTick(double now) {
         const bool first = m_statusSeqSeen == 0;
         m_statusSeqSeen = seq;
         if (first) return;                                                     // what was there before we looked
+        // v0.21.156 (E3904-1): a status wait still queued behind another box is over too. "Hold on" waited behind "You have been
+        // revived.", its "Go ahead" said nothing (no "Hold on" showed), and then "Hold on" came up and stayed through the car scene
+        m_noticeQueue.erase(std::remove_if(m_noticeQueue.begin(), m_noticeQueue.end(), [](const Notice& q) { return q.fromStatus && q.wait; }), m_noticeQueue.end());
         const bool skip = !NetManager::Get().IsActive() || !EngineBridge::Get().InGame() ||
                           text.find("needed by the story") != std::string::npos;   // the story banner says it already
         // a new status replaces one that hasn't shown yet ("Hold on" then "Go ahead" 50 ms later: neither shows)

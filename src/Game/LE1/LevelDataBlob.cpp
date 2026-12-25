@@ -4,7 +4,7 @@
 
 namespace ME3Coop { namespace LevelDataBlob {
 extern const char* const kLines[] = {
-    "V\t1\tLE1\t2026-11-07\td798296",
+    "V\t1\tLE1\t2026-12-24\t39673129",
     "P\tBioSeqAct_AOECauseDamage\thost_only",
     "P\tBioSeqAct_AbilityEnable\tlocal",
     "P\tBioSeqAct_ActionStation\tlocal",
@@ -231,7 +231,7 @@ extern const char* const kLines[] = {
     "P\tSeqAct_MultiLevelStreaming\tsend_result",
     "P\tSeqAct_PlaySound\tlocal",
     "P\tSeqAct_Possess\tguard",
-    "P\tSeqAct_RandomSwitch\tlocal",
+    "P\tSeqAct_RandomSwitch\tsend_result",
     "P\tSeqAct_RangeSwitch\tlocal",
     "P\tSeqAct_SetBlockRigidBody\tlocal",
     "P\tSeqAct_SetLocation\tguard",

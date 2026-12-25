@@ -326,6 +326,7 @@ constexpr size_t BioPawn_CoverType = 0x0A55;                // uint8 CoverType
 constexpr size_t BioPawn_CoverFlags = 0x0A40;               // v0.20.138: bInCover 0x20 (ABioPawn, SDK LE1 SFXGame_classes.h)
 constexpr uint32_t BioPawn_bInCover = 0x00000020;
 constexpr uint32_t BioPawn_bInPortArms = 0x00000004;   // v0.21.287: same flag word (bPortArmsEnabled 0x1, bCanUsePortArms 0x2, bInPortArms 0x4)
+constexpr uint32_t BioPawn_bCanUsePortArms = 0x00000002;   // v0.21.333
 constexpr size_t BioPawn_CoverAction = 0x0A56;              // uint8 CoverAction
 static_assert(BioPawn_CoverState == 0xA4C && BioPawn_CoverType == 0xA55 && BioPawn_CoverAction == 0xA56, "SDK LE1 ABioPawn cover bytes");
 // v0.21.158 (D5 goto watch): what ABioPawn's native player cover test reads (SDK LE1 SFXGame_classes.h ABioPawn 0x097C-0x0994, flags 0x0A40)
@@ -378,9 +379,19 @@ constexpr size_t Actor_GeneratedEvents = 0x00E0;           // TArray<USequenceEv
 constexpr size_t Actor_HiddenFlags  = 0x0270;
 constexpr uint32_t Actor_bHidden    = 0x00000002;
 constexpr size_t Actor_CollideFlags = 0x0274;
+constexpr size_t Actor_CollisionComponent = 0x01F4;        // v0.21.337: UPrimitiveComponent* (AActor)
 constexpr uint32_t Actor_bCollideActors = 0x10000000;
 constexpr uint32_t Actor_bBlockActors   = 0x80000000;
 constexpr uint32_t Actor_bCollideWorld  = 0x20000000;      // v0.21.29: AActor.bCollideWorld in Actor_CollideFlags (Engine_classes.h LE1)
+constexpr uint32_t Actor_bTickIsDisabled = 0x00000040;     // v0.21.327: in Actor_HiddenFlags (Engine_classes.h LE1 AActor 0x0270; native SetTickIsDisabled +0x2BF850: shr 6)
+constexpr size_t Actor_Touching         = 0x00B0;          // v0.21.327: TArray<AActor*>
+// v0.21.327 (E3836-1): the streaming triggers a pawn stands in, a TMap<FName trigger, FName level> (0x48 bytes, "MapProperty" in the SDK).
+// BioTriggerStream.DoStasis (+0xB30660) adds or removes its trigger; +0xCD4CC0 then looks at the first entry: its level visible = out of
+// stasis, else (or an empty table) into it: physics none, tick disabled. Only for pawns with bCollideWorld
+constexpr size_t Pawn_StreamTriggers      = 0x0304;        // entries' data; Num at +8
+constexpr size_t Pawn_StreamTriggersBits  = 0x0314;        // allocation bits, inline (4 dwords); a pointer at +0x10 when larger
+constexpr size_t Pawn_StreamTriggersFree  = 0x0338;        // free entries among Num
+constexpr size_t StreamTriggerEntry_Size  = 0x18;          // key FName, value FName, hash next, hash index
 constexpr uint32_t Actor_bCanBeDamaged  = 0x00100000;      // v0.21.9: in Actor_CollideFlags (Engine_classes.h LE1 AActor 0x0274 [0x00100000])
 constexpr size_t Pawn_DrivenVehicle = 0x0490;              // v0.21.149: APawn.DrivenVehicle (AVehicle*, Engine_classes.h LE1)
 static_assert(Pawn_DrivenVehicle < 0x05A0, "LE1 APawn.DrivenVehicle before Health");
@@ -388,12 +399,15 @@ constexpr size_t Pawn_HealthInt = 0x05A0;                  // v0.21.9: int Healt
 constexpr size_t Pawn_HealthMaxInt = 0x05A4;               // int HealthMax
 constexpr size_t Actor_TeleportFlags = 0x0278;
 constexpr uint32_t Actor_bJustTeleported = 0x00000400;
+constexpr size_t Actor_PrePivot     = 0x012C;              // FVector (v0.21.351; LExSDK LE1 Engine_classes.h AActor.PrePivot)
 constexpr size_t Actor_Physics      = 0x027C;              // byte EPhysics
 constexpr uint8_t Physics_Walking   = 1;
 constexpr uint8_t Physics_Interpolating = 7;   // v0.21.59: EPhysics PHYS_Interpolating (a matinee moves the actor)
 constexpr uint8_t Physics_Falling   = 2;   // v0.20.102 (Engine_classes.h LE1 EPhysics PHYS_Falling = 2)
 constexpr uint8_t Physics_None      = 0;   // v0.21.287 (Engine_classes.h LE1 EPhysics PHYS_None = 0)
 constexpr uint8_t Physics_RigidBody = 10;
+constexpr size_t AttachToActor_Flags  = 0x0118;           // v0.21.341: bDetach 0x1 (USeqAct_AttachToActor, Engine_classes.h LE1)
+constexpr uint32_t AttachToActor_bDetach = 0x1u;
 constexpr size_t Pawn_FlashLocation = 0x03B8;              // FVector (APawn)
 constexpr size_t Pawn_ShotCount     = 0x0628;              // int
 constexpr size_t Pawn_WalkFlags     = 0x063C;
@@ -426,6 +440,13 @@ constexpr size_t PrimComp_CachedMaxDrawDistance = 0x0158;   // float
 constexpr size_t PrimComp_Flags168 = 0x0168;
 constexpr uint32_t PrimComp_HiddenGame = 0x00000004, PrimComp_bOwnerNoSee = 0x00000010;
 constexpr size_t PrimComp_LastRenderTime = 0x020C;          // float
+constexpr size_t PrimComp_CollideFlags = 0x016C;            // v0.21.337: CollideActors 0x2, BlockZeroExtent 0x10, BlockNonZeroExtent 0x20 (Engine_classes.h LE1)
+constexpr uint32_t PrimComp_CollideActors = 0x00000002, PrimComp_BlockZeroExtent = 0x00000010, PrimComp_BlockNonZeroExtent = 0x00000020;
+// v0.21.338 (E3963-1): the component's own transform (Engine_classes.h LE1 UPrimitiveComponent); AbsoluteTranslation/Rotation/Scale in PrimComp_CollideFlags
+constexpr size_t PrimComp_LocalToWorld = 0x00C0, PrimComp_CachedParentToWorld = 0x01A0;   // FMatrix; the origin is its 4th row (+0x30)
+constexpr size_t PrimComp_Translation = 0x01E0, PrimComp_Rotation = 0x01EC;               // FVector, FRotator
+constexpr uint32_t PrimComp_AbsoluteTranslation = 0x00100000, PrimComp_AbsoluteRotation = 0x00200000, PrimComp_AbsoluteScale = 0x00400000;
+constexpr size_t SkelComp_PhysicsWeight = 0x029C, SkelComp_SpaceBases = 0x02B0, SkelComp_RootMotionMode = 0x0664;   // float, TArray<FMatrix>, byte (USkeletalMeshComponent)
 static_assert(PrimComp_Bounds == 0x8C && PrimComp_Flags168 == 0x168 && PrimComp_LastRenderTime == 0x20C, "SDK LE1 UPrimitiveComponent");
 constexpr size_t SkelMeshComp_SkeletalMesh = 0x0254;        // USkeletalMesh* (USkeletalMeshComponent)
 constexpr size_t LightEnv_Flags = 0x00A0;                   // ULightEnvironmentComponent bitfield
@@ -463,6 +484,7 @@ constexpr size_t Light_LightingChannels = 0x0194;           // FLightingChannelC
 constexpr size_t Actor_LastRenderTime = 0x0250;             // float (AActor)
 // v0.20.43 (ME1 QA: walk or slide from the logs): the anim tree, for probe "animwatch"
 constexpr size_t SkelMeshComp_Animations = 0x026C;          // UAnimNode* (USkeletalMeshComponent), the tree's root
+constexpr size_t AnimObject_SkelComponent = 0x0060;         // USkeletalMeshComponent* (UAnimObject, before UAnimNode at 0x68)
 constexpr size_t AnimNode_NodeName = 0x00C0;                // FName (UAnimNode)
 constexpr size_t AnimNode_TotalWeight = 0x00D0;             // float NodeTotalWeight
 constexpr size_t AnimNode_Flags = 0x00E0;                   // bRelevant 0x1
@@ -504,7 +526,7 @@ constexpr size_t AnimSeq_Name = 0x00E8;                     // FName AnimSeqName
 constexpr size_t AnimSeq_Rate = 0x0110;                     // float
 constexpr size_t AnimSeq_CurrentTime = 0x0114;              // float
 constexpr size_t AnimSeq_Flags = 0x0130;                    // bPlaying 0x1, bLooping 0x2
-static_assert(SkelMeshComp_Animations == 0x26C && AnimNode_TotalWeight == 0xD0 && AnimBlend_Children == 0xE8 &&
+static_assert(AnimObject_SkelComponent == 0x60 && SkelMeshComp_Animations == 0x26C && AnimNode_TotalWeight == 0xD0 && AnimBlend_Children == 0xE8 &&
               AnimBlendChild_Anim == 0x28 && AnimSeq_Rate == 0x110 && AnimSeq_Flags == 0x130, "SDK LE1 anim nodes");
 // v0.20.46 (000702: velocity set, the tree still on Posture): ME1's Bio locomotion nodes and the behavior's move state, for probe "animtree"
 constexpr size_t BlendByAction_CurrentAnimNode = 0x04E8;    // uint8 m_eCurrentAnimNode (UBioAnimNodeBlendByAction)
@@ -632,6 +654,10 @@ constexpr uint32_t Interp_bPaused      = 0x00000002;
 constexpr uint32_t Interp_bLooping     = 0x00000020;
 constexpr size_t InterpGroupInst_Group = 0x0070;           // UInterpGroup*
 constexpr size_t InterpGroupInst_GroupActor = 0x0078;      // AActor*
+constexpr size_t InterpGroup_GroupAnimSets = 0x0078;       // TArray<UAnimSet*> (v0.21.353; LExSDK LE1 Engine_classes.h UInterpGroup)
+constexpr size_t Pawn_CylinderComponent = 0x0488;            // APawn.CylinderComponent (UCylinderComponent*)
+constexpr size_t CylinderComponent_CollisionHeight = 0x0220; // UCylinderComponent.CollisionHeight (float)
+static_assert(Pawn_CylinderComponent == 0x0488 && CylinderComponent_CollisionHeight == 0x0220, "SDK LE1 APawn.CylinderComponent, UCylinderComponent.CollisionHeight");
 constexpr size_t InterpGroup_GroupName = 0x0088;           // FName (LE2 0x78)
 constexpr size_t SeqOp_OutputLinks     = 0x0098;           // TArray<FSeqOpOutputLink> (USequenceOp)
 constexpr size_t SeqOp_ActivateCount   = 0x00CC;           // int, transient
@@ -659,6 +685,8 @@ constexpr size_t Interp_InterpData     = 0x019C;           // UInterpData* (USeq
 constexpr size_t Interp_Position       = 0x01B0;           // float
 // v0.21.290 (a player joins a running cutscene partway, DECISIONS bc8cb9c4; SDK LE1 Engine_classes.h USeqAct_Interp, UInterpData;
 // Engine_f_structs.h USeqAct_Interp_execSetPosition_Parms)
+constexpr size_t Gate_Flags            = 0x0100;           // v0.21.329: USeqAct_Gate.bOpen 0x1 (AutoCloseCount 0xF8, CurrentCloseCount 0xFC; open by default)
+constexpr uint32_t Gate_bOpen          = 0x00000001;
 constexpr size_t Interp_PlayRate       = 0x01AC;           // float
 constexpr size_t Interp_ForceStartPosition = 0x01B4;       // float: where Play starts when bForceStartPos is on
 constexpr uint32_t Interp_bForceStartPos = 0x00000800;     // in Interp_Flags (0x01D0)
@@ -1011,6 +1039,8 @@ static_assert(offsetof(TakeDamage, InstigatedBy) == 0x04 && offsetof(TakeDamage,
               offsetof(TakeDamage, DamageCauser) == 0x54 && offsetof(TakeDamage, pDamage) == 0x5C, "TakeDamage layout (LE1)");
 struct Resurrect { float PercentOfHealthRegained; uint32_t bIsInstantaneous; uint32_t ReturnValue; };   // ABioPawn_execResurrect_Parms (native final)
 static_assert(offsetof(Resurrect, ReturnValue) == 0x08, "Resurrect layout (LE1)");
+struct ShieldRegenerate { float fAmount; void* oShieldOwner; };                      // UBioShield_execRegenerate_Parms
+static_assert(offsetof(ShieldRegenerate, oShieldOwner) == 0x04, "BioShield.Regenerate layout (LE1)");
 struct FloatParm { float Value; };                                                  // BioEpicPawnBehavior.SetCurrentHealth
 struct TwoInts { int32_t A; int32_t B; };                                           // BioEpicPawnBehavior.GetHealthAndShieldsCapacities (out, out)
 struct IsAbleToSave { FStringRaw sReason; uint32_t ReturnValue; };                  // ABioWorldInfo_execIsAbleToSave_Parms
@@ -1271,6 +1301,7 @@ static_assert(offsetof(PushUseCover, ReturnValue) == 0x14, "BioAiController.Push
 struct BulletTraceEffect { FVectorRaw vHitPoint; };                      // DoBulletTraceEffect(const out Vector)
 static_assert(sizeof(BulletTraceEffect) == 0x0C, "BioWeaponRanged.DoBulletTraceEffect layout (LE1)");
 struct MuzzleFlashState { uint32_t bState; };                            // SetMuzzleFlashState(bool)
+struct WeaponRanges { float MinRange, BestRange, MaxRange; };              // v0.21.334: BioWeaponRanged.WeaponRanges(out, out, out)
 struct MuzzleLoc { FVectorRaw ReturnValue; };                            // GetMuzzleLoc()
 struct WeaponVisualEffect { uint8_t Effect; uint8_t pad[3]; uint32_t bCacheEffect; void* ReturnValue; };   // GetVisualEffect(EBioWeaponVisualEffect, bool)
 static_assert(offsetof(WeaponVisualEffect, bCacheEffect) == 0x04 && offsetof(WeaponVisualEffect, ReturnValue) == 0x08, "BioWeaponRanged.GetVisualEffect layout (LE1)");

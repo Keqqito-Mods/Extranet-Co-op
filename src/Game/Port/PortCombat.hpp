@@ -51,6 +51,9 @@ public:
     // still has one (and if it is dead), a stand-in taking a host id, and the spawner key of a pawn ("" = placed).
     struct Unmatched { uint32_t id; FVector pos; int32_t yaw; };
     std::vector<Unmatched> UnmatchedHostEnemies(double minMs) const;
+#if ME_GAME == 2
+    void OnLevelOp(UObject* op, bool after);   // v0.21.241 (F4062-1): client: a level's op that sets an enemy's shields or health is no hit of ours
+#endif
     bool HostHas(uint32_t id, bool* dead) const;
     // v0.20.103 (8 Nov session problem 9): host: a client's game has our pawn `id` in play, but our streaming took its room out
     // of the snapshot (loaded, not shown here). Keeps that room shown, as a fight room, while the player is near it. Returns
@@ -115,9 +118,24 @@ private:
     struct ToldFailed { APawn* comp; uint8_t slot; std::string label; double untilMs; };
     std::vector<ToldFailed> m_toldFailed;
     void PendingCastTick(double now);
+    struct RemoteEnemy;
+#if ME_GAME == 2
+    struct OpBefore { uint32_t id; APawn* pawn; float health, shields; };
+    std::vector<OpBefore> m_opBefore;   // v0.21.241 (OnLevelOp): the copies' numbers before a level's op that sets them
+#endif
 #if ME_GAME == 1
     void WakeCopy(APawn* pawn);                   // v0.21.7 (D10): client: a copy the host shows active, woken here
     std::unordered_map<APawn*, int> m_wakeTries;
+    void KeepAIOff(APawn* pawn, double now);      // v0.21.345 (E4018-1): client: a copy the game gave its own AI back
+    struct AIBack { double sinceMs = 0, nextMs = 0; int times = 0; };
+    std::unordered_map<APawn*, AIBack> m_aiBack;
+    int m_aiBackLogs = 0;
+    void BringMeshBack(APawn* pawn, double now);  // v0.21.339 (E3963-1): client: a copy whose mesh lies far from it
+    struct MeshBack { double farSinceMs = 0, startMs = 0, nearSinceMs = 0; int tries = 0; std::vector<std::pair<void*, bool>> flags; };
+    std::unordered_map<APawn*, MeshBack> m_meshBack;
+    void OutOfStasis(APawn* pawn, double now);    // v0.21.339 (E3963-1): client: a copy the game put to sleep here, moved or with its mesh far off
+    struct StasisSeen { double sinceMs = 0; float at[3] = { 0, 0, 0 }; int tries = 0; };
+    std::unordered_map<APawn*, StasisSeen> m_stasis;
     int m_wakeLogs = 0;
     // v0.21.169 (me1-qa 002115): client: an asked power's own look waits for the host's yes (a refusal plays nothing)
     struct OwnCastWait { std::string power; APawn* lookAt; uint64_t epoch; double untilMs; };
@@ -126,12 +144,30 @@ private:
     void PlayOwnOnYes(const std::string& power, bool success);
 #endif
 
+    void KeepSide(APawn* pawn, RemoteEnemy& r, double now);   // v0.21.347 (E4025-1): client: hostile on the host, not here; ME2 v0.21.247
+    int m_sideLogs = 0;
+#if ME_GAME == 2
+    void DropProtection(APawn* pawn, RemoteEnemy& r, double now);   // v0.21.248 (F4127-1): client: plot protected here, not on the host
+#endif
+    void KeepFloor(APawn* pawn);   // v0.21.348 (E4031-1), ME2 v0.21.239: client: the 1-health floor of a copy the host has alive
+    void KeepHidden(APawn* pawn, RemoteEnemy& r, double now);   // v0.21.350 (E4054-1): client: an enemy asleep and hidden on the host, shown here; ME2 v0.21.240
     struct RemoteEnemy {
         InterpolationBuffer interp;
         float health = -1, healthMax = -1, shields = -1, shieldsMax = -1;
+        bool min1 = false;                                    // ME1 v0.21.330: EnemyFlags::Min1Health
+        bool hostile = false;                                 // ME1 v0.21.347: EnemyFlags::Hostile
+        bool plotProtected = false;                           // ME2 v0.21.248: EnemyFlags::PlotProtected
+        double guardCheckMs = 0, guardedMs = 0; int guardTries = 0;   // ME2 v0.21.248 (DropProtection)
+        double sideCheckMs = 0, sideOffMs = 0; int sideTries = 0;   // ME1 v0.21.347 (KeepSide)
+        double shownHereMs = 0; int hideTries = 0;   // ME1 v0.21.350 (KeepHidden); ME2 v0.21.240
+        const void* foughtPawn = nullptr; bool fought = false; double foughtAskMs = 0;   // ME2 v0.21.240 (KeepHidden): our copy was an enemy while shown
         bool dead = false, ragdoll = false, hidden = false;   // hidden: v0.21.7 (the host's bHidden)
         double lastSeenMs = 0, unmatchedSince = 0;
         bool haveApplied = false, killedLocally = false;
+        bool deathPowerTried = false;   // v0.21.237 (ME2): our copy was sent into its death power once
+        bool shownAlive = false;        // v0.21.238 (ME2): shown on the host when it last said it alive
+        double downHereMs = 0; int downTries = 0;   // ME2 v0.21.210: when we laid this squadmate's copy down (DownSquadCopy)
+        double sleepSinceMs = 0, sleptDeadMs = 0; int wakeTries = 0; FVector sleepAt{}; const void* sleepPawn = nullptr;   // ME2 v0.21.228 (WakeSleeper)
         float appliedHealth = 0, appliedShields = 0;
         const void* appliedPawn = nullptr;   // v0.20.71 (ME1 QA's 000892): the pawn the applied values were set on
     };
@@ -139,12 +175,33 @@ private:
     std::unordered_map<uint32_t, bool> m_lastWordAlive;   // v0.21.284: client: the host's last snapshot entry per id, alive (this world)
     std::unordered_set<uint32_t> m_aliveOrphanLogged;     // v0.21.284: logged once each
     std::unordered_set<APawn*> m_puppets;
+    // ME1 v0.21.341 (E3994-1): client: the host's pawns kept still here from our load until the mirror takes them; those whose floor was off
+    std::unordered_set<APawn*> m_early, m_earlyFloor;
+    void HoldEarly(const std::unordered_map<uint32_t, APawn*>& local, double now);
+    void EndEarlyHold(const std::unordered_map<uint32_t, APawn*>& local, const char* why);
+public:
+    bool ReviveIfDeadOnlyHere(APawn* pawn, const char* when, bool instant);   // ME1 v0.21.341: client: true if it was dead here only and is up again
+private:
+    std::unordered_map<const void*, bool> m_hostMin1;   // ME1 v0.21.330: client: our copies' behaviors, and the host's IsMin1Health for each
+public:
+    bool HostSaysDead(APawn* pawn);   // ME1 v0.21.331: client: the host's last snapshot has this pawn dead or down
+    std::string CopyState(APawn* pawn);   // ME1 v0.21.337 (probe pawnstate): whether we hid this pawn, and what the host last said of it
+    // ME1 v0.21.330: client: the host's IsMin1Health for this behavior; false when it is none of our copies'
+    bool HostMin1Health(const void* behavior, bool& value) const {
+        auto it = m_hostMin1.find(behavior);
+        if (it == m_hostMin1.end()) return false;
+        value = it->second;
+        return true;
+    }
+private:
     std::unordered_set<APawn*> m_hidden;
     std::unordered_set<APawn*> m_preHidden;                        // v0.21.156: of m_hidden, the ones already hidden by the game then
     std::unordered_map<uint32_t, double> m_orphanSince;
     // v0.19.22 (docs/LE2/WORKLIST_2026-10-31 items 1-4)
     std::unordered_set<uint32_t> m_everMatched;                    // client: ids the host has sent for a pawn of ours
     std::unordered_map<APawn*, double> m_hiddenHereMs;            // ME2 v0.21.126: client: a matched copy hidden here, shown on the host, since
+    std::unordered_set<uint32_t> m_hostShown;                      // ME2 v0.21.225: client: ids the host has sent shown in this world
+    std::unordered_map<APawn*, double> m_shownHereMs;             // ME2 v0.21.225: client: a copy shown here, never shown on the host, since
     std::unordered_set<APawn*> m_keptLogged;                       // client: "not hidden: ..." logged once per pawn
     std::unordered_map<APawn*, std::pair<double, std::string>> m_keepCache;   // client: a keep verdict, rechecked after 2 s
     bool KeepVisible(APawn* pawn, uint32_t id, double missingMs, std::string& why);

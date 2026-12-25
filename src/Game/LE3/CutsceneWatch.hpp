@@ -35,6 +35,10 @@ public:
     // v0.21.96 (me3-qa 003200): client: KismetSync ran a host event here (fired, or its last resort); for a second the chain
     // wait counts it as a start here (StartedOpLeadingTo), so a host op start its chain leads to waits for that chain
     void NoteStartedHere(UObject* op, double now) { if (op) m_ourStartMs[op] = now; }
+    // v0.21.172 (E3984-1, me3-qa 003984: Grunt's container fall 4.7 s late here): KismetSync found that a host event it fired here ran
+    // none of its next ops. An output link has no delay of its own in ME3, so nothing of that firing can come any more: the host's
+    // starts that wait for its chain stop waiting, unless another start of ours or a waiting event leads to them.
+    void ChainWontRun(UObject* evt, double now);
     // v0.21.102 (me3-qa 003245): an op we started here in the last withinMs (a host op start applied) that root's chain leads to
     UObject* StartedHereFrom(UObject* root, double now, double withinMs);
     // v0.21.103 (me3-qa 003258/003263, Tuchanka wormsign radio): a host conversation op we started here in the last withinMs
@@ -75,7 +79,27 @@ public:
     // v0.18.8b (WORKLIST_2026-10-22c S1): an attach op of our own Kismet that kept taking the squadmate we control (the
     // Mars power tutorial: 30 rounds in 12 s before Player 3's crash) is skipped on this client from then on
     bool BlocksAttach(UObject* op) const { return m_blockedAttach.count(op) != 0; }
+    // v0.21.159: a SeqAct_SetObject whose Value link reads the target variable for one run
+    struct SceneShepard {
+        UObject* op = nullptr; UObject* var = nullptr; UObject* playerVar = nullptr; UObject* mine = nullptr; UObject* shep = nullptr;
+        int link = 0; uint64_t epoch = 0;
+    };
+    std::vector<SceneShepard> m_sceneShepards;
+    int m_sceneShepardLogs = 0;
     static int DisableInputs(UObject* op);   // v0.18.15 (L1): sets bDisabled on every input link; returns how many
+    // v0.21.160 (E3932-1): client: viewTarget is the camera of our copy of a host cutscene that started late here and still plays
+    bool LateSceneCamera(UObject* viewTarget);
+    bool AheadSceneHolds(UObject* pawn, double now);   // v0.21.170 (E3978-1): our scene ahead of the host's plays this body
+    // v0.21.161 (E3934-1): client, mission: a cutscene of this level (a matinee with a director group, not looping) plays here or
+    // ended in the last 1.5 s (the ops after it may still run); "" = of any level
+    bool SceneOfLevelRuns(const std::string& level, double now) const;
+    // v0.21.162 (E3934-1): client, mission: this level was just unloaded here. True = a cutscene of it played less than 0.7 s ago, so
+    // the ops after that cutscene may never run; squadOff = one of its BioSeqAct_SetActive ops ran before (it hides the squad for
+    // the scene). v0.21.163: gone = false: the level is put back at once; state = what its matinees say now (for the log)
+    bool SceneCutByUnload(const std::string& level, double now, bool gone, bool& squadOff, std::string& state);
+    void NoteSetActive(UObject* op);             // client, mission: before a BioSeqAct_SetActive's event
+    void GiveSceneShepard(UObject* setObject);   // v0.21.159 (E3910-2)
+    void SettleSceneShepard();                   // before the next op's event, and every tick
     static void LinkObjects(UObject* op, const char* desc, std::vector<UObject*>& out, bool& player);   // v0.18.15 (L1)
     void LightCheckTick(double now);                // v0.18.8b (22c M4): the weapon light of the squadmate we play, after the op
     // v0.18.1 (run 000060): SeqAct_Interp.InterpData is set when the matinee first plays; before that the data is the
@@ -115,6 +139,38 @@ private:
         bool dummyFire = false;        // v0.18.6 (T9): SFXSeqAct_DummyWeaponFire (scripted shots)
         bool flashlight = false;       // v0.18.8b (22c M4): SFXSeqAct_AttachWeaponFlashlight
     };
+    // v0.21.160: our latest copy of a host cutscene that started at least kLateSceneMs after the host's start came
+    struct LateScene { UObject* op = nullptr; uint32_t hash = 0; uint64_t epoch = 0; double lagMs = 0, otherSinceMs = 0; bool used = false, talk = false; };
+    LateScene m_late;
+    // v0.21.168 (E3969-1): client: runs of a mission cutscene here and starts of it from the host in this world, by path hash. They
+    // outlive the op: a level dropped and put back gives new ops with ActivateCount 0
+    struct SceneRuns { int here = 0, host = 0; double lastHereMs = 0; };
+    std::unordered_map<uint32_t, SceneRuns> m_sceneRuns;
+    static constexpr double kSceneRunsMs = 60000.0;     // older runs here don't speak for the host's start
+    // v0.21.169 (E3969-1): client: our copy of a cutscene the host hasn't started in this world yet (we are ahead of it)
+    struct AheadScene { UObject* op = nullptr; uint32_t hash = 0; uint64_t epoch = 0; double startMs = 0, holdUntilMs = 0; bool used = false; };
+    AheadScene m_ahead;
+    int m_aheadLogs = 0;
+    static constexpr double kAheadHoldMs = 600.0;       // between two shots (Report polls every 200 ms)
+    static constexpr double kAheadMaxMs = 60000.0;
+    void NoteAheadScene(Op& o, double now);
+    void EndAheadScene(const char* why, double now);
+    bool AheadSceneCamera(UObject* vt);
+    static bool SceneHasActor(UObject* interp, UObject* actor);
+    std::unordered_map<UObject*, double> m_aheadBodyUntilMs;   // v0.21.170: bodies such a scene plays, held a moment longer
+    int m_aheadBodyLogs = 0;
+    void NoteScenePlaying(Op& o, double now);   // v0.21.161
+    std::unordered_map<std::string, double> m_sceneLevelMs;   // v0.21.161: level (lower case) -> when a cutscene of it last played here
+    std::unordered_map<std::string, double> m_levelGoneMs;    // v0.21.162: its ops stay "playing" until they are collected
+    std::unordered_map<std::string, double> m_setActiveMs;    // v0.21.162: level -> its last BioSeqAct_SetActive
+    int m_lateLogs = 0;
+    int m_lateTalkLogs = 0;                                   // v0.21.162: conversation lines, counted apart (they used up the 40)
+    bool LateLog(bool talk) { return talk ? m_lateTalkLogs++ < 10 : m_lateLogs++ < 40; }
+    static constexpr double kLateSceneMs = 400.0;       // Report polls every 200 ms, so a smaller lag isn't measurable
+    static constexpr double kLateSceneMaxMs = 10000.0;  // older: the start of an earlier run
+    void NoteLateScene(Op& o, double now);
+    void EndLateScene(const char* why);
+    bool LateSceneOver();                               // v0.21.167
     void ScanSlice();
     bool Alive(const Op& o) const;
     void Report(Op& o, bool inScene);
@@ -139,6 +195,7 @@ private:
                           double streamAskedMs = 0;      // v0.18.15 (L6): we asked for its level (0 = not yet)
                           bool byPathTried = false;      // v0.18.15 (L9): looked up by its path once
                           double chainWaitUntilMs = 0;   // v0.21.90: an op we just started here leads to it; its chain gets this long
+                          UObject* chainFrom = nullptr;   // v0.21.172: that op (null after a matinee's wait); compared only
                           bool matineeWaited = false;     // v0.21.98: a matinee playing here that leads to it was waited for
                           bool talkWaited = false; };     // v0.21.105: its conversation runs here; we waited for its own node
     // v0.21.98 (me3-qa 003207, CineCrash: Convoy_pt1.SeqAct_Toggle_0 is SeqAct_Interp_1's Completed -> SetWeaponVisibility_0
@@ -280,6 +337,7 @@ private:
     static constexpr float kBackMaxFromHostUnits = 3000.0f;   // v0.18.15 (L7): farther from the host: next to the host instead
     FRotator m_savedRot;
     double m_restoreDeadlineMs = 0;
+    double m_hubFightDropped = 0;       // v0.21.178 (E4117-1), as in KismetSync
     std::vector<PendingStart> m_starts;
     // v0.18.4 (WORKLIST_2026-10-20d S3.3): client: when the host's start of an op arrived (path hash) and when we
     // started one ourselves; a cinematic that plays a second time here gets checked against them after 3 s.

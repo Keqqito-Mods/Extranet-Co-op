@@ -17,6 +17,7 @@
 #include "PortHooks.hpp"
 #include "PortKismet.hpp"
 #include "PortSquad.hpp"
+#include "PortCombat.hpp"
 #include "PortTalk.hpp"
 #include "PortWorld.hpp"
 
@@ -24,9 +25,77 @@ namespace ME3Coop {
 
 using namespace Sdk;
 
+#if ME_GAME == 2
+// v0.21.243 (me2-qa 004081: a second Vasir in sight for 2 s): the level takes the last Vasir (and wave 3's) with BioSeqAct_GetNearestObject, the
+// one nearest to or furthest from the player, which here is the squadmate we play. Between characters the host's Shepard decides: we measure
+// from our copy of him. Only 3 ops in ME2 choose between pawns (Vasir's two, the thresher maw's tentacles); picks of places stay as they are.
+// The native part (MassEffect2.exe+0xbbe2d0) writes its pick to 'Nearest' before this script event, and the next op reads it after.
+static void NearestToHostShepard(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op || !NetManager::Get().IsClient() || !eb.IsOnGameThread() || !eb.InMission()) return;
+    UClass* cls = eb.ClassOf(op);
+    if (!cls) return;
+    static uint32_t s_name = 0xFFFFFFFFu;      // the class name's index, the same for the whole run
+    const uint32_t name = Field<FNameRaw>(cls, Object_Name).Index;
+    if (s_name == 0xFFFFFFFFu && strcmp(eb.Name(cls), "BioSeqAct_GetNearestObject") == 0) s_name = name;
+    if (name != s_name) return;
+    APawn* mine = PortSquad::Get().PossessedPawn();
+    APawn* shep = PortSquad::Get().LocalShepard();
+    if (!mine || !shep || shep == mine || !eb.IsLiveObject(shep) || eb.IsPendingKill(shep)) return;
+    UClass* objVar = eb.FindClass("SeqVar_Object");
+    UClass* playerVar = eb.FindClass("SeqVar_Player");
+    if (!objVar || !playerVar) return;
+    bool fromPlayer = false;
+    std::vector<UObject*> actors, results;
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < std::min(links.Count, 16); ++l) {
+        const uint8_t* vl = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        const std::string desc = EngineBridge::FStringToUtf8(Field<FStringRaw>(vl, SeqVarLink_LinkDesc));
+        auto& vars = Field<TArray<UObject*>>(vl, SeqVarLink_LinkedVariables);
+        for (int v = 0; vars.Data && v < std::min(vars.Count, 16); ++v) {
+            UObject* var = vars.Data[v];
+            if (!var || !eb.IsLiveObject(var)) continue;
+            if (desc == "Target") { if (eb.IsA(var, playerVar)) fromPlayer = true; continue; }
+            if (desc != "Actors" && desc != "Nearest") continue;
+            if (!eb.IsA(var, objVar) || eb.IsA(var, "SeqVar_ObjectList") || eb.IsA(var, playerVar)) return;   // no plain variable: not ours
+            if (desc == "Nearest") { results.push_back(var); continue; }
+            UObject* a = Field<UObject*>(var, SeqVarObject_ObjValue);
+            if (!a) continue;                  // the native part passes over an empty one too
+            if (!eb.IsLiveObject(a) || !eb.IsA(a, "BioPawn")) return;   // a choice of places
+            APawn* p = static_cast<APawn*>(a);
+            if (PortSquad::Get().IsPlayerPawn(p) || PortGame::IsPartyPawn(p)) return;
+            actors.push_back(a);
+        }
+    }
+    if (!fromPlayer || actors.size() < 2 || results.empty()) return;
+    const bool furthest = (Field<uint32_t>(op, GetNearestObject_Flags) & 1) != 0;
+    const FVector s = eb.Location(shep);
+    UObject* pick = nullptr;
+    float best = 0;
+    for (UObject* a : actors) {
+        const FVector l = eb.Location(static_cast<APawn*>(a));
+        const float d = (l.X - s.X) * (l.X - s.X) + (l.Y - s.Y) * (l.Y - s.Y) + (l.Z - s.Z) * (l.Z - s.Z);
+        if (!pick || (furthest ? d > best : d < best)) { pick = a; best = d; }
+    }
+    UObject* own = Field<UObject*>(results[0], SeqVarObject_ObjValue);
+    for (UObject* r : results) Field<UObject*>(r, SeqVarObject_ObjValue) = pick;
+    static int s_logs = 0;
+    if (s_logs < 40 && ++s_logs)
+        Log("PortScenes: our own " + eb.FullPath(op, 12) + " takes " + eb.NameWithNumber(pick) + ", " + (furthest ? "furthest from" : "nearest to") +
+            " the host's Shepard (" + std::to_string(static_cast<int>(std::sqrt(best))) + " units); from our squadmate it was " +
+            (own && eb.IsLiveObject(own) ? eb.NameWithNumber(own) : std::string("none")) + (own == pick ? ", the same" : ", changed"));
+}
+#endif
+
 namespace PortHooks {
 std::atomic<uint32_t> g_activatedName{ 0xFFFFFFFFu };
-void OnSeqOpActivated(UObject* op) { PortScenes::Get().OnOpActivated(op); }
+void OnSeqOpActivated(UObject* op) {
+    PortScenes::Get().OnOpActivated(op);
+#if ME_GAME == 2
+    NearestToHostShepard(op);                 // v0.21.243
+    PortCombat::Get().OnLevelOp(op, false);   // v0.21.241
+#endif
+}
 std::atomic<const void*> g_guardPC{ nullptr };      // v0.19.118 (census N2)
 std::atomic<const void*> g_guardPawn{ nullptr };
 std::atomic<uint32_t> g_guardNames[kGuardNames] = { {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu}, {0xFFFFFFFFu} };
@@ -116,6 +185,11 @@ void PortScenes::Initialize() {
         KismetOpSeekPacket p; memcpy(&p, d, sizeof(p));
         if (!std::isfinite(p.position) || p.position < 0.0f || p.position > 3600.0f) return;
         if (!std::isfinite(p.playRate) || p.playRate < 0.01f || p.playRate > 10.0f) p.playRate = 1.0f;
+        if (p.position >= kSeekOver) {   // v0.21.326; v0.21.329: gates too, then hash 0
+            if (p.opPathHash == 0) { m_gatesMs = EngineBridge::NowMs(); m_gatesWanted = m_overAtHost; }   // the gates come before hash 0, the scenes after it
+            else if (m_overAtHost.size() < 1024) m_overAtHost.insert(p.opPathHash);
+            return;
+        }
         if (m_seeks.size() > 32) m_seeks.clear();
         m_seeks[p.opPathHash] = Seek{ p.position, p.playRate, EngineBridge::NowMs() };
         char b[96];
@@ -126,6 +200,9 @@ void PortScenes::Initialize() {
 }
 
 void PortScenes::OnSessionEnded() {
+#if ME_GAME == 1
+    LateSceneEnd("the session ended");   // v0.21.345
+#endif
     m_activated.clear();
     m_starts.clear();
     m_binds.clear();
@@ -138,6 +215,9 @@ void PortScenes::OnSessionEnded() {
     m_liveTalk = LiveTalk{};   // v0.21.289
 #if ME_GAME == 1
     m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+    m_overAtHost.clear();   // v0.21.326 (a scene already running fast ends as it is)
+    ResetGates();           // v0.21.329
+    for (uint8_t s = 0; s < kMaxPlayers; ++s) { m_overAskedMs[s] = 0; m_overSent[s].clear(); }
 #endif
     m_hubWatch = HubWatch{};
     m_hubHoldMs = 0;
@@ -148,6 +228,14 @@ bool PortScenes::Alive(const Op& o) const {
     TArray<UObject*>* objs = eb.GObjects();
     return objs && o.gobjIndex >= 0 && o.gobjIndex < objs->Count && objs->Data[o.gobjIndex] == o.op && !eb.IsPendingKill(o.op);
 }
+
+#if ME_GAME == 1
+static uint32_t SceneHash(UObject* op) {   // as HostLiveSceneTick's KismetOpStart: of the path as the packet holds it
+    KismetOpStartPacket p{};
+    CopyToField(p.path, EngineBridge::Get().FullPath(op, 12));
+    return Fnv1a32(p.path);
+}
+#endif
 
 void PortScenes::ScanSlice() {
     EngineBridge& eb = EngineBridge::Get();
@@ -162,12 +250,27 @@ void PortScenes::ScanSlice() {
         m_ops.swap(keep);
         m_byPtr.clear();
         for (size_t i = 0; i < m_ops.size(); ++i) m_byPtr[m_ops[i].op] = i;
+#if ME_GAME == 1
+        ++m_scanPasses;   // v0.21.329
+        for (auto it = m_gates.begin(); it != m_gates.end();) { if (GateAlive(it->first, it->second)) ++it; else it = m_gates.erase(it); }
+#endif
     }
+#if ME_GAME == 1
+    UClass* gateCls = eb.FindClass("SeqAct_Gate");
+#endif
     const int end = std::min(objs->Count, m_scanCursor + kScanSlice);
     for (int i = m_scanCursor; i < end; ++i) {
         UObject* o = objs->Data[i];
         if (!o || m_byPtr.count(o) || !eb.IsA(o, seqOp)) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+#if ME_GAME == 1
+        if (gateCls && eb.ClassOf(o) == gateCls) {   // v0.21.329
+            auto known = m_gates.find(o);
+            if (known != m_gates.end() && known->second.gobjIndex == i) continue;
+            if (eb.FullPath(o, 12).find(".TheWorld.") != std::string::npos) m_gates[o] = GateOp{ i, SceneHash(o) };
+            continue;
+        }
+#endif
         const char* cls = eb.Name(eb.ClassOf(o));
         Op op;
         op.interp = interp && eb.IsA(o, interp);
@@ -187,6 +290,10 @@ void PortScenes::ScanSlice() {
         op.gobjIndex = i;
         op.lastCount = Field<int32_t>(o, SeqOp_ActivateCount);   // baseline: only new runs count
         op.sendBase = op.lastCount;                               // v0.21.153
+#if ME_GAME == 2
+        op.seenMs = EngineBridge::NowMs();
+        op.unseenRuns = op.factory ? std::max(0, op.lastCount) : 0;
+#endif
         m_byPtr[o] = m_ops.size();
         m_ops.push_back(op);
 #if ME_GAME == 1
@@ -293,9 +400,16 @@ void PortScenes::OnOpActivated(UObject* op) {
 
 void PortScenes::Tick() {
     EngineBridge& eb = EngineBridge::Get();
+#if ME_GAME == 2
+    PlayerGroupTick();   // v0.21.215
+#endif
     PlayerGuardTick();   // v0.19.118 (census N2)
     if (eb.WorldEpoch() != m_epoch) {
         m_epoch = eb.WorldEpoch();
+#if ME_GAME == 1
+        m_lateOp = nullptr;   // v0.21.345: gone with its world
+        m_lateDriveMs = 0;
+#endif
         m_ops.clear();
         m_byPtr.clear();
         m_scanCursor = 0;
@@ -314,6 +428,11 @@ void PortScenes::Tick() {
         m_liveTalk = LiveTalk{};   // v0.21.289
 #if ME_GAME == 1
         m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+        m_worldSinceMs = EngineBridge::NowMs();   // v0.21.326
+        m_overAtHost.clear(); m_fastScenes.clear();
+        m_gates.clear(); m_scanPasses = 0;   // v0.21.329
+        ResetGates();
+        for (uint8_t s = 0; s < kMaxPlayers; ++s) { m_overAskedMs[s] = 0; m_overSent[s].clear(); }
 #endif
         m_lastHubTalkMs = 0;
         m_lastHubTalkSent = 0;
@@ -369,6 +488,8 @@ void PortScenes::Tick() {
     if (now < m_nextPollMs) return;
     m_nextPollMs = now + kPollMs;
 #if ME_GAME == 1
+    if (net.IsClient()) LateSceneTick(now);    // v0.21.345
+    if (net.IsClient()) CastFixTick(now);      // v0.21.351
     if (net.IsHost()) HostLiveTalkTick(now);   // v0.21.289
     if (net.IsHost()) HostLiveSceneTick(now);  // v0.21.290
     if (net.IsClient()) SeekWatchTick(now);    // v0.21.290
@@ -401,6 +522,9 @@ void PortScenes::Tick() {
         return;
     }
     m_hubTalks.clear();
+#if ME_GAME == 1
+    if (net.IsHost()) HostScenesOverTick(now); else if (net.IsClient()) ClientScenesOverTick(now);   // v0.21.326
+#endif
     LoopHoldTick(now);                              // v0.19.80 (ME2, ME3 v0.18.28 A2)
     RebindTick(now);                                // v0.19.82 (ME2, ME3 v0.18.24 O1)
 #if ME_GAME == 2
@@ -459,6 +583,49 @@ void PortScenes::ReleaseHold(Op& o) {   // v0.21.277: both games (ME1's held sto
     for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i)
         if (mask & (1u << i)) Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) &= ~SeqInputLink_bDisabled;
 }
+
+#if ME_GAME == 1
+void PortScenes::ProbeLateScene(double ms, const std::string& filter) {
+    LateSceneEnd("armed anew or off");
+    m_lateMs = filter.empty() ? 0 : ms;
+    m_lateFilter = filter;
+    Log("PortScenes: probe latescene: " + (m_lateMs > 0 ? "the next host cutscene matching '" + filter + "' starts here " + std::to_string(static_cast<int>(ms)) +
+        " ms after its word" : std::string("off")));
+}
+
+void PortScenes::LateSceneTick(double now) {
+    (void)now;
+    if (m_lateMs <= 0 || m_lateOp) return;
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& o : m_ops) {
+        if (!o.interp || o.held || !Alive(o)) continue;
+        const std::string path = eb.FullPath(o.op, 12);
+        if (path.find(m_lateFilter) == std::string::npos) continue;
+        auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+        for (int i = 0; ins.Data && i < std::min(ins.Count, 32); ++i) {
+            uint32_t& f = Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags);
+            if (f & SeqInputLink_bDisabled) continue;
+            f |= SeqInputLink_bDisabled;
+            o.heldMask |= 1u << i;
+        }
+        o.held = true;
+        ++m_heldCount;
+        m_lateOp = o.op;
+        Log("PortScenes: probe latescene: " + path + " is held here (run " + std::to_string(Field<int32_t>(o.op, SeqOp_ActivateCount)) + " times so far)");
+        return;
+    }
+}
+
+void PortScenes::LateSceneEnd(const char* why) {
+    m_lateDriveMs = 0;
+    if (m_lateMs <= 0 && !m_lateOp) return;
+    if (m_lateOp)
+        if (Op* o = FindOp(m_lateOp)) ReleaseHold(*o);
+    Log(std::string("PortScenes: probe latescene: ") + (m_lateOp ? "let go" : "disarmed") + " (" + why + ")");
+    m_lateOp = nullptr;
+    m_lateMs = 0;
+}
+#endif
 
 // v0.21.99 (ME2, F2697; see kOwnSpawnWindowMs; v0.21.101: plain SeqAct_ActorFactory only): on: we are a client in a mission. Every spawner of this world that isn't a prefab's
 // gets its input links disabled (only those the level left enabled; heldMask remembers ours) and is logged once ('our own runs held');
@@ -721,6 +888,10 @@ void PortScenes::Report(Op& o) {
 #endif
         }
     }
+#if ME_GAME == 1
+    if (net.IsClient() && o.interp && !o.toggle && EngineBridge::Get().InMission() && IsCinematic(o) && m_castWatch.size() < 16)   // v0.21.351
+        m_castWatch.push_back(CastWatch{ o.op, o.gobjIndex, EngineBridge::Get().WorldEpoch(), Fnv1a32(EngineBridge::Get().FullPath(o.op, 12).c_str()), now, PortSquad::Get().PossessedPawn() });
+#endif
     if (net.IsClient() && (o.interp || o.attach)) GuardPossessed(o);
 }
 
@@ -816,6 +987,9 @@ void PortScenes::HandleOpStart(const KismetOpStartPacket& p) {
     ps.kind = static_cast<uint8_t>(p.kind);
     ps.input = p.inputIndex;
     ps.arrivedMs = EngineBridge::NowMs();
+#if ME_GAME == 1
+    m_overAtHost.erase(ps.hash);   // v0.21.326: the host runs it again: it is to be seen
+#endif
     m_starts.push_back(ps);
     if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
 }
@@ -825,7 +999,7 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
     const std::string group = SafeString(p.groupName);
     for (Bind& b : list)
         if (b.group == group) { b.actorPath = SafeString(p.actorPath); b.actorClass = SafeString(p.actorClass); b.pos = FVector(p.posX, p.posY, p.posZ); b.applied = false;
-                                b.hostShown = (p.flags & kOpBindHostShown) != 0;
+                                b.hostShown = (p.flags & kOpBindHostShown) != 0; b.atMs = EngineBridge::NowMs();
 #if ME_GAME == 1
                                 b.squadId = p.reserved[0];
 #endif
@@ -840,6 +1014,7 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
 #if ME_GAME == 1
     b.squadId = p.reserved[0];   // v0.21.294
 #endif
+    b.atMs = EngineBridge::NowMs();
     list.push_back(b);
     if (m_binds.size() > 256) m_binds.clear();
 }
@@ -854,7 +1029,7 @@ void PortScenes::HandleOpBind(const KismetOpBindPacket& p) {
 // combat data through the game's own RequestSpawn. Returns a note for the log line ('' when the op isn't a respawn factory).
 // A property's offset by name (ME3's EngineBridge::PropertyOffset, which the shared header declares for ME3 only), for the
 // SFXGameContent classes the LE2 SDK doesn't have. The Offset field of a UProperty is found once from Actor.Tag and Pawn.Controller.
-static int32_t PropertyOffsetLE2(EngineBridge& eb, UClass* cls, const char* name) {
+int32_t PropertyOffsetLE2(EngineBridge& eb, UClass* cls, const char* name) {
     static int32_t s_field = -1;
     static bool s_tried = false;
     UClass* propClass = eb.FindClass("Property");
@@ -1022,6 +1197,40 @@ void PortScenes::ClientApplyOpStarts(double now) {
             ps.countAtArrival = Field<int32_t>(ps.op, SeqOp_ActivateCount);
             if (Op* o = FindOp(ps.op)) ps.ranJustBefore = o->lastRunMs > 0 && ps.arrivedMs - o->lastRunMs < 3000.0;
 #if ME_GAME == 2
+            // v0.21.213 (me2-qa 003887, Exp1Lvl3: we left the weapons screen 15 s before the host, so our landing films ran first; both were
+            // started again for the host's, and our scene ended 6 s after his): a film of ours that ran by itself in the last 3 min, or a
+            // cutscene of ours that plays right now, is the host's run
+            if (Op* o = FindOp(ps.op); o && !ps.ranJustBefore && NetManager::Get().IsClient() && (ps.input == 0 || ps.input == kOpInputUnknown)) {
+                const bool byUs = o->hostStartMs > 0 && o->lastRunMs >= o->hostStartMs && o->lastRunMs - o->hostStartMs < 3000.0;
+                const bool film = o->movie && o->lastRunMs > 0 && !byUs && ps.arrivedMs - o->lastRunMs < 180000.0;
+                const bool scene = o->interp && !o->toggle && !byUs && ps.kind == kKindMatinee && (Field<uint32_t>(o->op, Interp_Flags) & Interp_bIsPlaying) && IsCinematic(*o);
+                if (film || scene) {
+                    ps.ranJustBefore = true;
+                    Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + (film ? ": ours ran by itself " + std::to_string(static_cast<int>((ps.arrivedMs - o->lastRunMs) / 1000.0)) +
+                        " s before it" : std::string(": ours plays already")) + ": not started again");
+                }
+            }
+            // v0.21.214 (me2-qa 003896: our shuttle scene ran 1 to 10 s ahead of the host's and got the host's camera): remember its sequence
+            if (Op* o = FindOp(ps.op); o && ps.ranJustBefore && NetManager::Get().IsClient() && o->lastRunMs > 0 &&
+                (o->movie || (o->interp && !o->toggle && IsCinematic(*o)))) {
+                const bool byUs = o->hostStartMs > 0 && o->lastRunMs >= o->hostStartMs && o->lastRunMs - o->hostStartMs < 3000.0;
+                const double lead = ps.arrivedMs - o->lastRunMs;
+                UObject* seq = Field<UObject*>(o->op, SeqObj_ParentSequence);
+                if (!byUs && lead > 500.0 && seq) {
+                    if (seq != m_leadSequence || m_leadEpoch != eb.WorldEpoch())
+                        Log("PortScenes: our own " + ps.path + " began " + std::to_string(static_cast<int>(lead)) + " ms before the host's: our own camera while our cutscenes of that sequence play");
+                    m_leadSequence = seq;
+                    m_leadEpoch = eb.WorldEpoch();
+                    m_leadMs = now;
+                }
+            }
+            // v0.21.231 (me2-qa 004002, PtyMtL's RoadB: the host's start came 28 ms before our own run, in a level just streamed in; our scan
+            // first saw AIFactory_1 and _2 after that run, so it counted as the baseline and both ran twice): a spawner first seen after the
+            // host's start came, that had already run by then, ran for it; each such run stands for one of the host's
+            if (Op* o = FindOp(ps.op); o && o->factory && !ps.ranJustBefore && o->unseenRuns > 0 && o->seenMs >= ps.arrivedMs) {
+                --o->unseenRuns;
+                ps.ranJustBefore = true;
+            }
             // v0.21.156 (me2-qa 003332, N7Spdr2: the host's 3rd run of cargo_fight RespawnFactory_1 arrived 1.7 s after we had started its
             // 2nd here and was dropped with no line, so every later spawn there was one ordinal behind): a spawner held here never runs
             // by itself; its last run was a host run we started, not ours, so a host start soon after it is a new run
@@ -1037,8 +1246,16 @@ void PortScenes::ClientApplyOpStarts(double now) {
 #endif
         }
         if (eb.IsPendingKill(ps.op)) { Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + " was unloaded here"); continue; }
+#if ME_GAME == 1
+        if (m_lateOp && ps.op == m_lateOp) {   // v0.21.345 (cooptest latescene)
+            if (now - ps.arrivedMs < m_lateMs) { keep.push_back(ps); continue; }
+            LateSceneEnd("its time is up: the host's start is applied now; our lent squadmate is driven for 5 s more");
+            m_lateDriveMs = now + 5000.0;   // v0.21.346
+        }
+#endif
         if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) {   // ours ran it
 #if ME_GAME == 2
+            if (Op* to = FindOp(ps.op); to && to->toggle) to->leadTaken = Field<int32_t>(ps.op, SeqOp_ActivateCount);   // v0.21.217
             if (Op* fo = FindOp(ps.op); fo && fo->factory && m_holdLogs < kMaxHoldLogs) {   // v0.21.156: never silent for a spawner
                 ++m_holdLogs;
                 Log("PortScenes: the host's run of spawner " + ps.path + " taken as ours here (count " + std::to_string(Field<int32_t>(ps.op, SeqOp_ActivateCount)) +
@@ -1050,6 +1267,22 @@ void PortScenes::ClientApplyOpStarts(double now) {
         Op* heldOp = FindOp(ps.op);   // v0.21.99 (ME2): a held spawner can't run here by itself: start the host's run at once
         const bool heldSpawner = heldOp && heldOp->held;
         if (!heldSpawner && now - ps.arrivedMs < (hub ? kHubStartDelayMs : kOpStartDelayMs)) { keep.push_back(ps); continue; }
+#if ME_GAME == 2
+        // v0.21.217 (me2-qa 003923, Exp1Lvl3's landing: our scene ran ~10 s ahead; its SeqAct_ToggleHidden_1 had run here, was started again
+        // for the host's run and led to MovieBink_1, so that film played twice): a toggle in the sequence whose scene or film of ours leads
+        // the host's, run here by itself in the last 3 min, is the host's run. Each run of ours stands for one of the host's (leadTaken)
+        if (heldOp && heldOp->toggle && !heldOp->factory && NetManager::Get().IsClient() && m_leadSequence && m_leadEpoch == eb.WorldEpoch() &&
+            now - m_leadMs < 300000.0 && Field<UObject*>(ps.op, SeqObj_ParentSequence) == m_leadSequence) {
+            const int32_t runs = Field<int32_t>(ps.op, SeqOp_ActivateCount);
+            const bool byUs = heldOp->hostStartMs > 0 && heldOp->lastRunMs >= heldOp->hostStartMs && heldOp->lastRunMs - heldOp->hostStartMs < 3000.0;
+            if (!byUs && runs > heldOp->leadTaken && heldOp->lastRunMs > 0 && ps.arrivedMs - heldOp->lastRunMs < 180000.0) {
+                heldOp->leadTaken = runs;
+                Log(std::string("PortScenes: the host's ") + kind + " " + ps.path + ": ours ran by itself " +
+                    std::to_string(static_cast<int>((ps.arrivedMs - heldOp->lastRunMs) / 1000.0)) + " s before it in our own scene that runs ahead: not started again");
+                continue;
+            }
+        }
+#endif
 #if ME_GAME == 2
         // v0.21.195 (me2-qa 003676, Exp1Lvl1 400Office: the host ran Fourth_Wave.RespawnFactory_3 twice 0.16 s apart and made two pawns;
         // we started both runs 15 ms apart and made one, so the host's BioPawn_15 was never seen here; RespawnFactory_1 too): a run sets
@@ -1299,7 +1532,7 @@ void PortScenes::ClientApplyOpStarts(double now) {
         Parms::ForceActivateInput f{ startInput };
         const bool called = eb.Call(startOp, "ForceActivateInput", "SequenceOp", &f);
 #if ME_GAME == 2
-        if (called) if (Op* so = FindOp(startOp); so && so->factory) so->hostStartMs = now;   // v0.21.158
+        if (called) if (Op* so = FindOp(startOp); so && (so->factory || so->movie || so->interp || so->toggle)) so->hostStartMs = now;   // v0.21.158; toggles v0.21.217
 #endif
         ++m_started;
 #if ME_GAME == 2
@@ -1461,6 +1694,9 @@ void PortScenes::NoteClientWorld(uint8_t slot) {
 #if ME_GAME == 1
     if (slot == 0 || slot >= kMaxPlayers) return;
     m_clientWorldMs[slot] = EngineBridge::NowMs();
+    m_overAskedMs[slot] = EngineBridge::NowMs();   // v0.21.326
+    m_overSent[slot].clear();
+    m_gatesTold[slot] = false;   // v0.21.329
     if (m_liveTalk.op || m_liveScene.op)
         Log("PortScenes: " + PortSquad::Get().PlayerName(slot) + " is in a new world (its plot table ask) while our " +
             (m_liveScene.op ? "cutscene" : "talk") + " runs: it counts as in our world for it");
@@ -1671,6 +1907,148 @@ void PortScenes::HostLiveSceneTick(double now) {
         ++m_sent;
         Log("PortScenes: " + PortSquad::Get().PlayerName(s) + " came into our world during our cutscene " + eb.FullPath(op, 12) + " (" + at2 +
             "): sent it its start, its bindings and where it is, so its copy joins partway");
+    }
+}
+
+// v0.21.326 (me1-qa 003838, E3838-1: a client that joined the final fight had the host's replayed BioSeqEvt_TakeDamage run Saren's
+// health check in its fresh world: SeqAct_Gate_1, shut on the host since, was open there, and the Joker scene the host had seen played
+// for 30 s while the host fought). Host: to a player that came into this world 75 s or more after we did, every cinematic matinee that
+// has played to its end here. Not to one that travelled with us: a slower load still sees the arrival's scenes.
+void PortScenes::ResetGates() {
+    m_gatesMs = m_gateHoldMs = 0;
+    m_gatesDone = false;
+    m_gatesWanted.clear();
+    for (bool& t : m_gatesTold) t = false;
+}
+
+bool PortScenes::GateAlive(UObject* op, const GateOp& g) const {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    return objs && g.gobjIndex >= 0 && g.gobjIndex < objs->Count && objs->Data[g.gobjIndex] == op && !eb.IsPendingKill(op);
+}
+
+// v0.21.329 (003854): the scene ran through, but its Bink film held the player 22 s, and the replayed hits on Saren also ran the geth
+// reinforcements here (E3854-1). Both chains sit behind a SeqAct_Gate that shuts itself after its first pass; a later live hit would do
+// the same. So the damage events wait here until the host's shut gates are shut in our fresh world
+bool PortScenes::HostGatesKnown(double now) {
+    if (m_gatesDone) return true;
+    if (m_gateHoldMs <= 0) m_gateHoldMs = now;
+    if (now - m_gateHoldMs < 6000.0) return false;
+    m_gatesDone = true;
+    Log("PortScenes: the host's shut gates aren't known after 6 s; its damage events run here now");
+    return true;
+}
+
+void PortScenes::HostScenesOverTick(double now) {
+    NetManager& net = NetManager::Get();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (m_overAskedMs[s] <= 0) continue;
+        const bool late = m_overAskedMs[s] - m_worldSinceMs >= 75000.0;
+        if (net.IsSlotReady(s) && !m_gatesTold[s]) {   // v0.21.329: once per arrival: a gate that shuts later must not overtake its own event
+            m_gatesTold[s] = true;
+            KismetOpSeekPacket k{};
+            k.position = kSeekOver;
+            int shut = 0;
+            std::string names;
+            for (auto& [op, g] : m_gates) {
+                if (!late || shut >= 512 || !g.hash || !GateAlive(op, g)) continue;
+                if ((Field<uint32_t>(op, Gate_Flags) & Gate_bOpen) || Field<int32_t>(op, SeqOp_ActivateCount) < 1) continue;
+                k.opPathHash = g.hash;
+                net.SendToSlot(s, CH_WORLD, k, true);
+                if (++shut <= 6) names += (names.empty() ? "" : ", ") + EngineBridge::Get().FullPath(op, 3);
+            }
+            k.opPathHash = 0;
+            net.SendToSlot(s, CH_WORLD, k, true);
+            if (late) Log("PortScenes: told " + PortSquad::Get().PlayerName(s) + ", new in our world, that " + std::to_string(shut) + " of our " +
+                          std::to_string(m_gates.size()) + " gates are shut" + (shut ? ": " + names + (shut > 6 ? ", ..." : "") : std::string()));
+        }
+        if (!net.IsSlotReady(s) || !late || now - m_overAskedMs[s] > 10000.0) { m_overAskedMs[s] = 0; continue; }
+        std::string names;
+        int n = 0;
+        for (Op& o : m_ops) {   // for 10 s: our scan may still find some
+            if (!o.interp || !Alive(o) || Field<int32_t>(o.op, SeqOp_ActivateCount) < 1) continue;
+            if ((Field<uint32_t>(o.op, Interp_Flags) & (Interp_bIsPlaying | Interp_bLooping)) || !IsCinematic(o)) continue;
+            UObject* data = InterpDataOf(o.op);
+            const float len = data && EngineBridge::Get().IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f;
+            if (!(len > 0.0f) || Field<float>(o.op, Interp_Position) < len - 0.2f) continue;
+            const uint32_t h = SceneHash(o.op);
+            if (!m_overSent[s].insert(h).second) continue;
+            KismetOpSeekPacket k{};
+            k.opPathHash = h;
+            k.position = kSeekOver;
+            net.SendToSlot(s, CH_WORLD, k, true);
+            if (++n <= 6) names += (names.empty() ? "" : ", ") + EngineBridge::Get().FullPath(o.op, 3);
+        }
+        if (n) Log("PortScenes: told " + PortSquad::Get().PlayerName(s) + ", new in our world, that " + std::to_string(n) + " cutscene(s) are over here: " + names + (n > 6 ? ", ..." : ""));
+    }
+}
+
+// Client: one of those that our own chain starts, and the host hasn't started within a second, plays on at a rate that ends it in about
+// a second: its events and its Completed output still run, so what follows it here does too
+void PortScenes::ClientScenesOverTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < m_fastScenes.size();) {
+        FastScene& f = m_fastScenes[i];
+        if (!eb.IsLiveObject(f.op) || eb.IsPendingKill(f.op)) { m_fastScenes.erase(m_fastScenes.begin() + i); continue; }
+        const bool playing = (Field<uint32_t>(f.op, Interp_Flags) & Interp_bIsPlaying) != 0;
+        if (f.fast ? (!playing || now - f.seenMs > 8000.0) : (!playing || !m_overAtHost.count(SceneHash(f.op)))) {
+            if (f.fast) {
+                Field<float>(f.op, Interp_PlayRate) = f.rateWas;
+                Log("PortScenes: our late " + eb.FullPath(f.op, 3) + (playing ? " still plays after 8 s: normal speed again" : " is through (normal speed again)"));
+            }
+            m_fastScenes.erase(m_fastScenes.begin() + i);
+            continue;
+        }
+        if (!f.fast && now - f.seenMs >= 1000.0) {
+            UObject* data = InterpDataOf(f.op);
+            const float len = data && eb.IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f;
+            const float left = len - Field<float>(f.op, Interp_Position);
+            m_overAtHost.erase(SceneHash(f.op));   // once: a later run of it is a new one
+            if (left < 2.0f) { m_fastScenes.erase(m_fastScenes.begin() + i); continue; }
+            f.rateWas = Field<float>(f.op, Interp_PlayRate);
+            f.fast = true;
+            Field<float>(f.op, Interp_PlayRate) = std::min(60.0f, left);
+            char b[80];
+            snprintf(b, sizeof b, " (%.1f of %.1f s left): it runs through at %.0fx", left, len, std::min(60.0f, left));
+            Log("PortScenes: our own chain started " + eb.FullPath(f.op, 12) + ", which was over at the host before we came" + b);
+        }
+        ++i;
+    }
+    if (m_gatesMs > 0 && now - m_gatesMs < 60000.0 && !m_overAtHost.empty()) {   // v0.21.329: also in a level that streams in a little later
+        int shut = 0, already = 0;
+        std::string names, alreadyNames;
+        for (auto& [op, g] : m_gates) {
+            auto it = m_overAtHost.find(g.hash);
+            if (it == m_overAtHost.end() || !GateAlive(op, g)) continue;
+            m_overAtHost.erase(it);
+            m_gatesWanted.erase(g.hash);
+            uint32_t& f = Field<uint32_t>(op, Gate_Flags);
+            if (!(f & Gate_bOpen)) {
+                if (++already <= 6) alreadyNames += (alreadyNames.empty() ? "" : ", ") + eb.FullPath(op, 3);
+                continue;
+            }
+            f &= ~Gate_bOpen;
+            if (++shut <= 6) names += (names.empty() ? "" : ", ") + eb.FullPath(op, 3);
+        }
+        if (shut) Log("PortScenes: shut " + std::to_string(shut) + " gate(s) here that are shut at the host: " + names + (shut > 6 ? ", ..." : ""));
+        if (already) Log("PortScenes: " + std::to_string(already) + " gate(s) shut at the host were already shut here: " + alreadyNames + (already > 6 ? ", ..." : ""));
+    }
+    if (m_gatesMs > 0 && now - m_gatesMs >= 60000.0 && !m_gatesWanted.empty()) {
+        Log("PortScenes: " + std::to_string(m_gatesWanted.size()) + " gate(s) shut at the host weren't found here in 60 s");
+        m_gatesWanted.clear();
+    }
+    if (!m_gatesDone && m_gatesMs > 0 && m_scanPasses > 0) {
+        m_gatesDone = true;
+        Log("PortScenes: the host's gates are known here; its damage events run" + (m_gateHoldMs > 0 ? " (waited " + std::to_string(static_cast<int>(now - m_gateHoldMs)) + " ms)" : std::string()));
+    }
+    if (m_overAtHost.empty()) return;
+    for (Op& o : m_ops) {
+        if (!o.interp || o.toggle || !Alive(o)) continue;
+        if ((Field<uint32_t>(o.op, Interp_Flags) & (Interp_bIsPlaying | Interp_bLooping)) != Interp_bIsPlaying || !IsCinematic(o)) continue;
+        bool known = false;
+        for (const FastScene& f : m_fastScenes) known = known || f.op == o.op;
+        if (known || !m_overAtHost.count(SceneHash(o.op)) || m_fastScenes.size() >= 8) continue;
+        m_fastScenes.push_back({ o.op, now, 1.0f, false });
     }
 }
 
@@ -2111,6 +2489,390 @@ bool PortScenes::GuardPlayerOp(UObject* object, const void* parms) {
     return true;
 }
 
+#if ME_GAME == 1
+// v0.21.351 (E4055-1, me1-qa 004055: in Saren's end scene on Virmire the client saw Kaidan choked in Shepard's part). Two causes: our copy of the
+// scene began 1.3 s before the lend, so its PC_ group (SetObject_3 copies SeqVar_Player) got the squadmate we play; and its Kaiden_ group is the
+// Instigator of the remote event that starts it (BIOA_JUG80_07_CIN #5500), for which our replay of a host event gives Shepard. The host sends the
+// actors of its groups (KismetOpBind): once our copy of a mission's cutscene plays, the groups that hold Shepard's copy or the squadmate we play
+// get the host's actor, or none where the host's group has none. Nothing changes when they agree.
+namespace {
+struct PlaySpot { APawn* pawn = nullptr; uint64_t epoch = 0; FVector at, pivot; };   // where a pawn stood before a matinee took it
+PlaySpot s_playSpots[2];                                                               // [0] Shepard's copy, [1] the squadmate we play
+bool CastPawn(UObject* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    return p && eb.IsLiveObject(p) && !eb.IsPendingKill(p) && eb.IsA(p, "BioPawn");
+}
+bool CastInMatinee(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* b = Field<UObject*>(p, BioPawn_Behavior);
+    return b && eb.IsLiveObject(b) && eb.IsA(b, "BioPawnBehavior") && (Field<uint32_t>(b, PawnBehavior_MatineeFlags) & PawnBehavior_bInMatinee);
+}
+void CastPivot(APawn* p, const FVector& to) {
+    const FVector& is = Field<FVector>(p, Actor_PrePivot);
+    if (std::fabs(is.X - to.X) < 1.0f && std::fabs(is.Y - to.Y) < 1.0f && std::fabs(is.Z - to.Z) < 1.0f) return;
+    Field<FVector>(p, Actor_PrePivot) = to;
+    Parms::ForceUpdateComponents u{ 0u, 1u };
+    EngineBridge::Get().Call(p, "ForceUpdateComponents", "Actor", &u);
+}
+void CastPhysics(APawn* p, uint8_t to) { Parms::SetPhysics ph{ to, {} }; EngineBridge::Get().Call(p, "SetPhysics", "Actor", &ph); }
+void CastPlace(APawn* p, const FVector& at) { Parms::SetLocation l{ { at.X, at.Y, at.Z }, 0 }; EngineBridge::Get().Call(p, "SetLocation", "Actor", &l); }
+}
+
+// v0.21.353 (E4057-1, me1-qa 004064: in Virmire's Wounded scene Shepard was drawn 88 units too low on the client, out of the picture). A matinee that
+// takes a pawn sets its PrePivot.Z to minus its collision height; its end puts that back, with the pawn's anim sets (FinishAnimControl) and physics.
+// Here the scene before still played as Wounded began (the host's was over by then), so its end took all of that from Shepard under the running
+// scene. While a cutscene of ours that plays holds his copy, a PrePivot he had in it and lost is given back, and his anim control is begun again.
+namespace {
+struct CastHeld { APawn* pawn = nullptr; uint64_t epoch = 0; FVector pivot, own; bool have = false, put = false; UObject* op = nullptr; int begun = 0; };
+CastHeld s_held;
+}
+void PortScenes::CastHoldTick(APawn* shep) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!CastPawn(shep)) { s_held = CastHeld{}; return; }
+    if (s_held.pawn != shep || s_held.epoch != eb.WorldEpoch()) { s_held = CastHeld{}; s_held.pawn = shep; s_held.epoch = eb.WorldEpoch(); }
+    UObject* holder = nullptr;
+    UObject* group = nullptr;
+    bool checked = false;
+    for (const CastWatch& c : m_castWatch) {   // the one that began last counts
+        Op* o = c.epoch == eb.WorldEpoch() ? FindOp(c.op) : nullptr;
+        if (!o || o->gobjIndex != c.idx || !Alive(*o) || !(Field<uint32_t>(o->op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        auto& groups = Field<TArray<UObject*>>(o->op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) || Field<UObject*>(gi, InterpGroupInst_GroupActor) != shep) continue;
+            UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+            if (!g || !eb.IsLiveObject(g) || eb.IsA(g, "InterpGroupDirector") || Field<TArray<UObject*>>(g, InterpGroup_GroupAnimSets).Count <= 0) continue;
+            holder = o->op;
+            group = g;
+            checked = c.done;
+        }
+    }
+    const FVector pivot = Field<FVector>(shep, Actor_PrePivot);
+    if (!holder) {
+        if (s_held.put && std::fabs(pivot.Z - s_held.pivot.Z) < 1.0f) {   // ours is still there: his own again
+            CastPivot(shep, s_held.own);
+            Log("PortScenes: " + eb.NameWithNumber(shep) + " is out of our scenes: his own PrePivot is back");
+        }
+        s_held.have = s_held.put = false;
+        s_held.op = nullptr;
+        return;
+    }
+    if (holder != s_held.op) { s_held.op = holder; s_held.begun = 0; }
+    if (checked && !CastInMatinee(shep) && s_held.begun < 5) {
+        ++s_held.begun;
+        Parms::AnimControlGroup begin{ group };
+        const bool ok = eb.Call(shep, "BeginAnimControl", "BioPawn", &begin);
+        CastPhysics(shep, Physics_Interpolating);
+        if (m_castLogs < 60 && ++m_castLogs)
+            Log("PortScenes: an earlier scene's end took " + eb.NameWithNumber(shep) + " out of our " + eb.FullPath(holder, 4) + ": his anim control begun again" + (ok ? "" : " FAILED"));
+    }
+    if (std::fabs(pivot.Z) > 10.0f) { s_held.pivot = pivot; s_held.have = true; return; }
+    if (std::fabs(pivot.Z) >= 1.0f) return;
+    if (!s_held.have) {   // v0.21.356 (004072): the earlier scene's end took it before we saw it: what the matinee sets, minus his collision height
+        if (!checked || !CastInMatinee(shep)) return;
+        UObject* cyl = Field<UObject*>(shep, Pawn_CylinderComponent);
+        if (!cyl || !eb.IsLiveObject(cyl) || !eb.IsA(cyl, "CylinderComponent")) return;
+        const float height = Field<float>(cyl, CylinderComponent_CollisionHeight);
+        if (!(height > 10.0f && height < 200.0f)) return;
+        s_held.pivot = FVector(0, 0, -height);
+        s_held.have = true;
+    }
+    if (!s_held.put) s_held.own = s_playSpots[0].pawn == shep && s_playSpots[0].epoch == eb.WorldEpoch() ? s_playSpots[0].pivot : FVector(0, 0, 0);
+    s_held.put = true;
+    CastPivot(shep, s_held.pivot);
+    if (m_castLogs < 60 && ++m_castLogs)
+        Log("PortScenes: " + eb.NameWithNumber(shep) + " lost his PrePivot in our " + eb.FullPath(holder, 4) + ": " + std::to_string(static_cast<int>(s_held.pivot.Z)) + " again");
+}
+
+void PortScenes::CastFixTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    PortSquad& sq = PortSquad::Get();
+    if (!eb.InGame() || !eb.InMission()) { m_castWatch.clear(); return; }
+    APawn* shep = sq.LocalShepard();
+    CastHoldTick(shep);
+    APawn* played[2] = { shep, sq.PossessedPawn() };
+    for (int i = 0; i < 2; ++i) {
+        APawn* p = played[i];
+        if (!CastPawn(p) || CastInMatinee(p) || Field<uint8_t>(p, Actor_Physics) == Physics_Interpolating) continue;
+        s_playSpots[i] = PlaySpot{ p, eb.WorldEpoch(), eb.Location(p), Field<FVector>(p, Actor_PrePivot) };
+    }
+    for (size_t w = 0; w < m_castWatch.size();) {
+        CastWatch& c = m_castWatch[w];
+        Op* o = c.epoch == eb.WorldEpoch() ? FindOp(c.op) : nullptr;
+        if (!o || o->gobjIndex != c.idx || !Alive(*o) || !(Field<uint32_t>(o->op, Interp_Flags) & Interp_bIsPlaying) || !CastPawn(shep)) {
+            m_castWatch.erase(m_castWatch.begin() + static_cast<std::ptrdiff_t>(w));
+            continue;
+        }
+        ++w;
+        if (c.done) {   // the lend makes our PC take Shepard's copy, which may set him falling: the matinee moves him again
+            if (c.shepIn && CastInMatinee(shep) && Field<uint8_t>(shep, Actor_Physics) != Physics_Interpolating) {
+                if (c.physics++ < 3) Log("PortScenes: " + eb.NameWithNumber(shep) + " had physics " + std::to_string(Field<uint8_t>(shep, Actor_Physics)) + " in our scene: the matinee moves him again");
+                CastPhysics(shep, Physics_Interpolating);
+            }
+            continue;
+        }
+        if (now - c.startMs > 4000.0) { c.done = true; continue; }   // no cast from the host: ours stays
+        auto bit = m_binds.find(c.hash);
+        if (bit == m_binds.end()) continue;
+        std::vector<Bind>& binds = bit->second;
+        double newest = 0;
+        for (const Bind& b : binds) newest = std::max(newest, b.atMs);
+        if (newest < c.startMs - 15000.0 || now - newest < 100.0) continue;   // an earlier run's, or still coming in
+        c.done = true;
+        const std::string path = eb.FullPath(o->op, 12);
+        APawn* mine = CastPawn(c.mine) ? c.mine : nullptr;
+        struct Part { UObject* inst; UObject* group; std::string name; UObject* cur; UObject* want; bool lost; FVector at, pivot; FRotator rot; };
+        std::vector<Part> parts;
+        int fresh = 0;
+        for (const Bind& b : binds) if (b.atMs >= newest - 2000.0) ++fresh;
+        auto& groups = Field<TArray<UObject*>>(o->op, Interp_GroupInst);
+        for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+            UObject* gi = groups.Data[i];
+            if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+            UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+            UObject* cur = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+            if (!g || !eb.IsLiveObject(g) || !cur || (cur != shep && cur != mine) || eb.IsA(g, "InterpGroupDirector")) continue;
+            Part p{ gi, g, eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName)), cur, nullptr, false, eb.Location(static_cast<AActor*>(cur)), Field<FVector>(cur, Actor_PrePivot), Field<FRotator>(cur, Actor_Rotation) };
+            const Bind* b = nullptr;
+            for (const Bind& x : binds) if (x.group == p.name && x.atMs >= newest - 2000.0) b = &x;
+            if (!b) { if (fresh >= 24) p.want = cur; }   // the host sends 24 at most: a longer cast is not judged by what is missing
+            else if (b->actorClass.rfind("SFXPawn_Player", 0) == 0) p.want = shep;
+            else if (b->squadId) {
+                if (mine && sq.Identify(mine) == b->squadId) p.want = mine;
+                for (APawn* m : PortGame::SquadMembers()) if (!p.want && CastPawn(m) && sq.Identify(m) == b->squadId) p.want = m;
+                p.lost = !p.want;
+            } else {
+                p.want = ResolveActor(*b, {}, nullptr);
+                p.lost = !p.want;
+            }
+            parts.push_back(p);
+        }
+        for (Part& p : parts)   // the host's actor isn't here: ours stays, unless it plays another part
+            if (p.lost && std::none_of(parts.begin(), parts.end(), [&](const Part& q) { return &q != &p && q.want == p.cur; })) p.want = p.cur;
+        std::string changes;
+        std::vector<UObject*> touched;
+        for (const Part& p : parts) {
+            if (p.cur == p.want) continue;
+            changes += (changes.empty() ? "" : ", ") + p.name + " " + eb.NameWithNumber(p.cur) + " -> " + (p.want ? eb.NameWithNumber(p.want) : std::string("nobody"));
+            Field<UObject*>(p.inst, InterpGroupInst_GroupActor) = p.want;
+            for (UObject* a : { p.cur, p.want }) if (CastPawn(a) && std::find(touched.begin(), touched.end(), a) == touched.end()) touched.push_back(a);
+        }
+        for (UObject* a : touched) {
+            APawn* pawn = static_cast<APawn*>(a);
+            const Part* now1 = nullptr;
+            for (const Part& p : parts) if (p.want == a && (!now1 || p.cur != a)) now1 = &p;
+            if (CastInMatinee(pawn)) {
+                Parms::AnimControlGroup fin{ now1 ? now1->group : nullptr };
+                eb.Call(pawn, "FinishAnimControl", "BioPawn", &fin);
+            }
+            if (now1) {
+                Parms::AnimControlGroup begin{ now1->group };
+                if (!eb.Call(pawn, "BeginAnimControl", "BioPawn", &begin)) changes += "; BeginAnimControl FAILED on " + eb.NameWithNumber(a);
+                if (now1->cur != a) {   // v0.21.356: his direction too (004065, 004072: turned about the scene's origin, he was drawn far outside the picture)
+                    CastPlace(pawn, now1->at);
+                    Parms::SetRotation sr{ { now1->rot.Pitch, now1->rot.Yaw, now1->rot.Roll }, 0 };
+                    eb.Call(pawn, "SetRotation", "Actor", &sr);
+                    CastPivot(pawn, now1->pivot);
+                }
+                CastPhysics(pawn, Physics_Interpolating);
+            } else {   // not in the host's scene: out of ours, back where it stood
+                CastPhysics(pawn, Physics_Walking);
+                for (const PlaySpot& s : s_playSpots)
+                    if (s.pawn == pawn && s.epoch == eb.WorldEpoch()) { CastPivot(pawn, s.pivot); CastPlace(pawn, s.at); changes += "; " + eb.NameWithNumber(a) + " is back where it stood"; break; }
+            }
+        }
+        c.shepIn = !touched.empty() && std::any_of(parts.begin(), parts.end(), [&](const Part& p) { return p.want == shep; });
+        if (!parts.empty() && m_castLogs < 60 && ++m_castLogs)
+            Log("PortScenes: the cast of our " + path + " " + (changes.empty() ? "is the host's (" + std::to_string(parts.size()) + " part(s) checked)" : "set to the host's: " + changes) +
+                ", " + std::to_string(static_cast<int>(now - c.startMs)) + " ms in");
+    }
+}
+#endif
+
+#if ME_GAME == 2
+// v0.21.215 (me2-qa 003906, the shuttle on Exp1Lvl3: Shepard's close-up showed an empty wall): our copy of the scene began while we still
+// played Garrus, so its player group (HMM_PC_) got Garrus: SeqAct_SetObject_3 copies SeqVar_Player, our PC's pawn, to the group's
+// SeqVar_Object_5. Such a group goes to our copy of the host's Shepard (ME1 has the same since its v0.21.59)
+bool PortScenes::ReadsPlayer(UObject* op, const std::string& group) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* playerVar = eb.FindClass("SeqVar_Player");
+    UClass* setObject = eb.FindClass("SeqAct_SetObject");
+    if (!playerVar) return false;
+    auto linked = [&](UObject* o, const char* desc) {
+        std::vector<UObject*> out;
+        auto& links = Field<TArray<uint8_t>>(o, SeqOp_VariableLinks);
+        for (int l = 0; links.Data && l < std::min(links.Count, 48); ++l) {
+            const uint8_t* vl = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+            if (EngineBridge::FStringToUtf8(Field<FStringRaw>(vl, SeqVarLink_LinkDesc)) != desc) continue;
+            auto& vars = Field<TArray<UObject*>>(vl, SeqVarLink_LinkedVariables);
+            for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) if (vars.Data[v]) out.push_back(vars.Data[v]);
+        }
+        return out;
+    };
+    const std::vector<UObject*> mine = linked(op, group.c_str());
+    for (UObject* v : mine) if (eb.IsA(v, playerVar)) return true;
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    if (mine.empty() || !setObject || !seq || !eb.IsLiveObject(seq)) return false;
+    auto& objs = Field<TArray<UObject*>>(seq, Sequence_SequenceObjects);
+    for (int i = 0; objs.Data && i < std::min(objs.Count, 2048); ++i) {
+        UObject* s = objs.Data[i];
+        if (!s || !eb.IsLiveObject(s) || !eb.IsA(s, setObject)) continue;
+        bool target = false, player = false;
+        for (UObject* t : linked(s, "Target")) if (std::find(mine.begin(), mine.end(), t) != mine.end()) target = true;
+        if (!target) continue;
+        for (UObject* v : linked(s, "Value")) if (eb.IsA(v, playerVar)) player = true;
+        if (player) return true;
+    }
+    return false;
+}
+
+// v0.21.222 (me2-qa 003939, 003943: in the shuttle the body of our copy of the host's Shepard was drawn exactly 88 units too low, under his
+// bench): a matinee that takes a pawn for its animations sets the pawn's PrePivot.Z to minus its collision height (native
+// MassEffect2.exe+0x55e100, the write at +0x55e265), which draws the body that much higher. A pawn we put in a running matinee missed that:
+// it gets the PrePivot of the one the matinee took itself; its own comes back once no matinee holds it, unless the game has put another
+// there by then. (.221 copied the mesh's Translation, which is the same on both: -88)
+struct ScenePivot { APawn* pawn; uint64_t epoch; FVector scene, own; };
+static std::vector<ScenePivot> s_scenePivots;
+static APawn* s_pivotFrom = nullptr;   // the pawn the matinee took itself, while it keeps a part there
+static bool LivePawn(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    return p && eb.IsLiveObject(p) && !eb.IsPendingKill(p) && eb.IsA(p, "BioPawn");
+}
+static bool InMatinee(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* b = Field<UObject*>(p, BioPawn_Behavior);
+    return b && eb.IsLiveObject(b) && eb.IsA(b, "BioPawnBehavior") && (Field<uint32_t>(b, PawnBehavior_Flags33C) & 4);
+}
+static bool SamePivot(const FVector& a, const FVector& b) {
+    return std::fabs(a.X - b.X) < 1.0f && std::fabs(a.Y - b.Y) < 1.0f && std::fabs(a.Z - b.Z) < 1.0f;
+}
+static std::string PivotText(const FVector& v) {
+    return "(" + std::to_string(static_cast<int>(v.X)) + " " + std::to_string(static_cast<int>(v.Y)) + " " + std::to_string(static_cast<int>(v.Z)) + ")";
+}
+static bool SetPivot(APawn* p, const FVector& to) {
+    Field<FVector>(p, Actor_PrePivot) = to;
+    Parms::ForceUpdateComponents u{ 0u, 1u };   // its components' place only
+    return EngineBridge::Get().Call(p, "ForceUpdateComponents", "Actor", &u);
+}
+
+void PortScenes::ScenePivotTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < s_scenePivots.size();) {
+        const ScenePivot m = s_scenePivots[i];
+        const bool live = m.epoch == eb.WorldEpoch() && LivePawn(m.pawn);
+        if (live && InMatinee(m.pawn)) { ++i; continue; }
+        if (live) {
+            const FVector now = Field<FVector>(m.pawn, Actor_PrePivot);
+            const bool left = SamePivot(now, m.scene);
+            const bool ok = left && SetPivot(m.pawn, m.own);
+            Log("PortScenes: " + eb.NameWithNumber(m.pawn) + " is out of the scene: its PrePivot " + PivotText(now) +
+                (left ? " put back to " + PivotText(m.own) + (ok ? ": OK" : ": components NOT updated") : " is the game's again"));
+        }
+        s_scenePivots.erase(s_scenePivots.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
+bool PortScenes::GivePlayerGroupToShepard(Op& o, APawn* mine) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* shep = PortSquad::Get().LocalShepard();
+    if (!shep || shep == mine || !eb.IsLiveObject(shep) || eb.IsPendingKill(shep) || !eb.IsA(shep, "BioPawn")) return false;
+    UObject* inst = nullptr;
+    std::string name;
+    bool stays = false;   // our squadmate has a part of its own too
+    auto& groups = Field<TArray<UObject*>>(o.op, Interp_GroupInst);
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48); ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8)) continue;
+        UObject* actor = Field<UObject*>(gi, InterpGroupInst_GroupActor);
+        if (actor == shep) return false;                      // he has a part already
+        if (actor != mine) continue;
+        UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+        const std::string n = g && eb.IsLiveObject(g) ? eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName)) : std::string();
+        if (!inst && !n.empty() && ReadsPlayer(o.op, n)) { inst = gi; name = n; }
+        else stays = true;
+    }
+    if (!inst) return false;
+    UObject* group = Field<UObject*>(inst, InterpGroupInst_Group);
+    const FVector spot = eb.Location(shep), scene = eb.Location(mine);
+    const FVector shepPivot = Field<FVector>(shep, Actor_PrePivot);
+    const FVector scenePivot = Field<FVector>(mine, Actor_PrePivot);   // the matinee set it as it took our squadmate
+    m_copyInScene = true;   // v0.21.216: before he is moved: the move itself takes him out of his stream trigger
+    m_copyInSceneEpoch = eb.WorldEpoch();
+    Field<UObject*>(inst, InterpGroupInst_GroupActor) = shep;
+    if (!stays) {   // our squadmate isn't in the scene: its own anim sets, walking, where Shepard's copy stood
+        Parms::FinishAnimControl fin{ group };
+        eb.Call(mine, "FinishAnimControl", "BioPawn", &fin);
+        Parms::SetPhysics walk{ Physics_Walking, {} };
+        eb.Call(mine, "SetPhysics", "Actor", &walk);
+        Parms::SetLocation l{ { spot.X, spot.Y, spot.Z }, 0 };
+        eb.Call(mine, "SetLocation", "Actor", &l);
+    }
+    Parms::FinishAnimControl begin{ group };                  // the same one parameter
+    const bool begun = eb.Call(shep, "BeginAnimControl", "BioPawn", &begin);
+    Parms::SetLocation l{ { scene.X, scene.Y, scene.Z }, 0 };
+    eb.Call(shep, "SetLocation", "Actor", &l);
+    Parms::SetPhysics ph{ Physics_Interpolating, {} };
+    eb.Call(shep, "SetPhysics", "Actor", &ph);
+    m_playerGroup = PlayerGroup{ o.op, o.gobjIndex, inst, eb.WorldEpoch(), 0 };
+    std::string pivots = "; PrePivot: his " + PivotText(shepPivot) + ", the scene's " + PivotText(scenePivot);
+    s_pivotFrom = stays ? mine : nullptr;
+    if (!SamePivot(shepPivot, scenePivot)) {
+        pivots += SetPivot(shep, scenePivot) ? ", now the scene's" : ", now the scene's (components NOT updated)";
+        s_scenePivots.erase(std::remove_if(s_scenePivots.begin(), s_scenePivots.end(),
+            [&](const ScenePivot& m) { return m.pawn == shep || m.pawn == mine; }), s_scenePivots.end());
+        s_scenePivots.push_back({ shep, eb.WorldEpoch(), scenePivot, shepPivot });
+        if (!stays) s_scenePivots.push_back({ mine, eb.WorldEpoch(), scenePivot, shepPivot });   // out of the scene: as a pawn in play
+    }
+    Log("PortScenes: " + eb.FullPath(o.op, 4) + ": its player group '" + name + "' held our " + eb.NameWithNumber(mine) + "; now our copy of the host's Shepard " +
+        eb.NameWithNumber(shep) + (begun ? "" : " (BeginAnimControl FAILED)") + (stays ? "; our squadmate keeps its own part" : "; our squadmate has no part here") + pivots);
+    return true;
+}
+
+// v0.21.216 (me2-qa 003914, Exp1Lvl3's landing, 2 of 2: moving Shepard's copy into the scene took him out of BioTriggerStream_1; the
+// game counts him as a player (his Controller names ours), dropped BioD_Exp1Lvl3_100Landing at once, and the scene keep loaded it again
+// from the start: the film's count was 0, so the host's film was started a second time)
+bool PortScenes::ShepardCopyInOurScene() const {
+    return m_copyInScene && m_copyInSceneEpoch == EngineBridge::Get().WorldEpoch();
+}
+
+// The host's lend makes our PC take Shepard's copy during the scene, and that sets him falling: the matinee moves him again
+void PortScenes::PlayerGroupTick() {
+    ScenePivotTick();
+    if (!m_playerGroup.op) {
+        if (m_copyInScene && !KeepingSceneLevels()) m_copyInScene = false;
+        return;
+    }
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* shep = PortSquad::Get().LocalShepard();
+    Op* o = m_playerGroup.epoch == eb.WorldEpoch() ? FindOp(m_playerGroup.op) : nullptr;
+    if (!o || o->gobjIndex != m_playerGroup.idx || !Alive(*o) || !(Field<uint32_t>(o->op, Interp_Flags) & Interp_bIsPlaying) || !shep || !eb.IsLiveObject(shep)) {
+        m_playerGroup = PlayerGroup{};
+        return;
+    }
+    bool his = false;
+    auto& groups = Field<TArray<UObject*>>(o->op, Interp_GroupInst);
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 48) && !his; ++i)
+        his = groups.Data[i] == m_playerGroup.inst && IsValidReadPtr(m_playerGroup.inst, InterpGroupInst_GroupActor + 8) &&
+              Field<UObject*>(m_playerGroup.inst, InterpGroupInst_GroupActor) == shep;
+    if (!his) { m_playerGroup = PlayerGroup{}; return; }
+    // v0.21.222: the matinee may set the PrePivot of the one it took only after our hand-over
+    if (s_pivotFrom && s_pivotFrom != shep && LivePawn(s_pivotFrom) && InMatinee(s_pivotFrom) && InMatinee(shep)) {
+        const FVector want = Field<FVector>(s_pivotFrom, Actor_PrePivot), have = Field<FVector>(shep, Actor_PrePivot);
+        const bool known = std::any_of(s_scenePivots.begin(), s_scenePivots.end(), [&](const ScenePivot& m) { return m.pawn == shep; });
+        if (!known && !SamePivot(want, have)) {
+            const bool ok = SetPivot(shep, want);
+            s_scenePivots.push_back({ shep, eb.WorldEpoch(), want, have });
+            Log("PortScenes: " + eb.NameWithNumber(shep) + "'s PrePivot in our scene " + PivotText(have) + " set to the scene's " + PivotText(want) + (ok ? ": OK" : ": components NOT updated"));
+        }
+    }
+    const int was = Field<uint8_t>(shep, Actor_Physics);
+    if (was == Physics_Interpolating) return;
+    Parms::SetPhysics ph{ Physics_Interpolating, {} };
+    eb.Call(shep, "SetPhysics", "Actor", &ph);
+    if (m_playerGroup.fixes++ < 5) Log("PortScenes: " + eb.NameWithNumber(shep) + " had physics " + std::to_string(was) + " in our scene: the matinee moves him again");
+}
+#endif
+
 // A matinee or attach of our own Kismet that takes the squadmate we control. Director cutscenes and one-shots play (the
 // host's scenes lend it: PortBorrow); a looping route is stopped ("Stop" input); an attach to a non-pawn is undone.
 void PortScenes::GuardPossessed(Op& o) {
@@ -2130,6 +2892,9 @@ void PortScenes::GuardPossessed(Op& o) {
             if (m_guardLogs++ < 40)
                 Log(std::string("PortScenes: our ") + (IsCinematic(o) ? "cutscene " : "one-shot matinee ") + eb.FullPath(o.op, 12) +
                     " takes the squadmate we control (" + eb.NameWithNumber(mine) + "); it plays");
+#if ME_GAME == 2
+            if (IsCinematic(o)) GivePlayerGroupToShepard(o, mine);
+#endif
             return;
         }
 #if ME_GAME == 2
@@ -2148,11 +2913,16 @@ void PortScenes::GuardPossessed(Op& o) {
     } else {
         UObject* base = Field<UObject*>(mine, Actor_Base);
         if (!base || eb.IsA(base, "Pawn") || eb.IsA(base, "InterpActor") || eb.IsA(base, "Vehicle")) return;   // floors/movers are fine
+        // v0.21.229 (me2-qa 003987: 'took the squadmate we control (Jacob); detached it from BlockingVolume_4' 3 s before his fall out of
+        // the level; the op let a truck's crew go and never named him): a detach takes nobody, and one who walks stands on his floor
+        // ME1 too since v0.21.341: all 74 cases in its logs were ops that name others (props for ICE20's and STA30's people)
+        if ((Field<uint32_t>(o.op, AttachToActor_Flags) & AttachToActor_bDetach) || Field<uint8_t>(mine, Actor_Physics) == Physics_Walking) return;
+        const int hisPhys = Field<uint8_t>(mine, Actor_Physics);
         Parms::SetBase b{};
         eb.Call(mine, "SetBase", "Actor", &b);
         Parms::SetPhysics ph{ Parms::PHYS_Falling, {} };
         eb.Call(mine, "SetPhysics", "Actor", &ph);
-        what = "detached it from " + eb.NameWithNumber(base);
+        what = "detached it from " + eb.NameWithNumber(base) + ", physics " + std::to_string(hisPhys);
     }
     if (m_guardLogs++ < 40)
         Log(std::string("PortScenes: our ") + eb.Name(eb.ClassOf(o.op)) + " " + eb.FullPath(o.op, 12) + " took the squadmate we control (" +
@@ -2188,6 +2958,49 @@ int PortScenes::ReleaseFromLoops(APawn* pawn, std::string* names) {
 #endif
     return n;
 }
+
+bool PortScenes::OurSceneLeads(std::string* name, float* position) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_leadSequence || m_leadEpoch != eb.WorldEpoch() || EngineBridge::NowMs() - m_leadMs > 300000.0) return false;
+    for (auto& o : m_ops) {
+        if (!o.interp || o.toggle || !Alive(o)) continue;
+        if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying) || Field<UObject*>(o.op, SeqObj_ParentSequence) != m_leadSequence || !IsCinematic(o)) continue;
+        if (name) *name = eb.FullPath(o.op, 4);
+        if (position) *position = Field<float>(o.op, Interp_Position);
+        return true;
+    }
+    return false;
+}
+
+bool PortScenes::OurCinematicAt(std::string* name, float* position) {
+    for (auto& o : m_ops) {
+        if (!o.interp || o.toggle || !Alive(o)) continue;
+        if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying) || !IsCinematic(o)) continue;
+        if (name) *name = EngineBridge::Get().NameWithNumber(o.op);
+        if (position) *position = Field<float>(o.op, Interp_Position);
+        return true;
+    }
+    return false;
+}
+
+#if ME_GAME == 1
+// v0.21.352 (E4053-1): a cutscene of ours of level `pkg` that plays its last `withinS` seconds here
+bool PortScenes::OurSceneNearEnd(const std::string& pkg, float withinS, std::string* name) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& o : m_ops) {
+        if (!o.interp || o.toggle || !Alive(o)) continue;
+        const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+        if (!(f & Interp_bIsPlaying) || (f & Interp_bLooping) || !IsCinematic(o)) continue;
+        UObject* data = InterpDataOf(o.op);
+        if (!data || Field<float>(data, InterpData_InterpLength) - Field<float>(o.op, Interp_Position) > withinS) continue;
+        const std::string path = eb.FullPath(o.op, 12);
+        if (path.compare(0, pkg.size() + 1, pkg + ".") != 0) continue;
+        if (name) *name = path;
+        return true;
+    }
+    return false;
+}
+#endif
 
 bool PortScenes::OurCinematicPlaying(std::string* name) {
     EngineBridge& eb = EngineBridge::Get();

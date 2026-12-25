@@ -28,6 +28,7 @@ public:
     // v0.18.34 (WORKLIST_2026-10-31b, the user: everything the mod would put in the chat becomes a pop-up): a notice for our
     // own screen. wait: it stays up until something newer comes (or the status that made it changes); else holdMs.
     void Notify(const std::string& text, bool wait, double holdMs = 4000.0, const char* source = "co-op");
+    void EndSaveWait();                      // v0.21.178 (004113): client: the host saved, so its "can't save for you yet" box is over
     void Ping(const char* why);              // game thread: mark what we aim at
     void FillSnapshot(GameSnapshot& s);
     void OnSessionEnded();

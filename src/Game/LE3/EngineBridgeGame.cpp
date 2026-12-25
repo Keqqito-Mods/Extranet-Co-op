@@ -22,6 +22,7 @@
 #include "MissionIntro.hpp"
 #include "PowerPets.hpp"
 #include "SaveSync.hpp"
+#include "ShieldLayers.hpp"
 #include "SquadManager.hpp"
 #include "StoreSync.hpp"
 #include "WorldSync.hpp"
@@ -73,17 +74,78 @@ struct EngineBridge::HookState {
     // v0.18.47 (000578, W46-1): BioPawn.Tick, and the pawn whose Tick is dropped (SquadManager::FireBlockTick)
     std::atomic<UFunction*> bioPawnTickFn{ nullptr };
     std::atomic<UObject*> noFireInputPawn{ nullptr };
+    std::atomic<UObject*> noFireDownPawn{ nullptr };   // v0.21.165 (E3955-1)
+    std::atomic<uint32_t> fellOutName{ 0xFFFFFFFFu };        // v0.21.171 (E3981-1): Actor.FellOutOfWorld / OutsideWorldBounds
+    std::atomic<uint32_t> outOfBoundsName{ 0xFFFFFFFFu };
+    std::atomic<uint32_t> triggerTouchName{ 0xFFFFFFFFu };   // v0.21.173 (E4059-1): BioTriggerStream.Touch / UnTouch
+    std::atomic<uint32_t> triggerUntouchName{ 0xFFFFFFFFu };
     std::atomic<UObject*> observedPC{ nullptr };
     std::atomic<UObject*> observedCamera{ nullptr };
 };
 static EngineBridge::HookState g_hook;
+
+// v0.21.171 (E3981-1, me3-qa 003981: CRITICAL MISSION FAILURE on the client in the clone's end scene, 0.7 s after the lend put it into
+// its Shepard): SFXPawn_Player.FellOutOfWorld and OutsideWorldBounds run KillAndFreeze, which calls Died whatever the minimum-health and
+// no-damage flags say, and the player squad's Died is the game over. The dump had that body Dying by SFXDamageType_Suicide with a zero
+// hit location, KillAndFreeze's own values. On a client that body is the host's Shepard: the host's transforms place it, only the host's
+// game decides its death. Both events are native-called, so they pass here. True = refused.
+static bool RefuseShepardFallDeath(UObject* pawn, bool fell) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.IsA(pawn, "SFXPawn_Player")) return false;
+    Field<FVector>(pawn, Actor_Velocity) = FVector{ 0.0f, 0.0f, 0.0f };   // no speed gained while it waits for its place
+    static double s_lastMs = -1.0e9;
+    static int s_logs = 0, s_more = 0;
+    const double now = EngineBridge::NowMs();
+    if (s_logs >= 60 || now - s_lastMs < 2000.0) { ++s_more; return true; }
+    s_lastMs = now;
+    ++s_logs;
+    const FVector at = Field<FVector>(pawn, Actor_Location);
+    UObject* base = Field<UObject*>(pawn, Actor_Base);
+    char where[96];
+    snprintf(where, sizeof(where), "(%.0f, %.0f, %.0f), physics %d", at.X, at.Y, at.Z, static_cast<int>(Field<uint8_t>(pawn, Actor_Physics)));
+    Log("EngineBridge: our copy of the host's Shepard " + eb.NameWithNumber(pawn) + (fell ? " fell out of the world at " : " is outside the world's bounds at ") +
+        where + ", base " + (base ? eb.NameWithNumber(base) : std::string("none")) + (pawn == eb.PlayerPawn() ? ", we are in it" : ", we aren't in it") +
+        ": the game's death for that is refused here (the host's game decides)" + (s_more ? "; " + std::to_string(s_more) + " more since the last line" : std::string()));
+    s_more = 0;
+    return true;
+}
+
+// v0.21.173 (E4059-1, me3-qa 004059, 003674, 003343: the client lost 75 s of the thresher maw's scene on Tuchanka): that scene's matinee
+// (BioD_Kro002_910Maw Fight_pt2.SeqAct_Interp_8) holds Shepard at (0, 0, 0), outside the arena's BioTriggerStream_26/_22, the only ones
+// that keep the scene's own level. 10 to 27 s in, the client's levels changed to the boss road's, 910Maw and its matinee went with them.
+// UnTouch (SFXGame.txt #21515) is native-called, so it passes here, and runs the native DoUntouch. A place a scene gives the host's
+// Shepard copy isn't a player's walk: what it leaves meanwhile streams nothing out (ME2's rule, v0.21.216; there a trigger left stays its
+// tier's current one until another is touched). The levels follow the host as before. True = refused.
+static bool KeepLevelsInScene(UObject* trigger, UObject* other, bool leaves) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!other || !eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.InMission()) return false;
+    if (!eb.IsA(trigger, "BioTriggerStream") || !eb.IsA(other, "SFXPawn_Player")) return false;
+    // this game's own state: WorldSync::LocalCinematic is set on the host only. Modes: 7 conversation, 8 cutscene, 10 movie
+    const int mode = eb.CurrentGameMode();
+    UObject* pc = eb.PC();
+    const bool scene = mode == 7 || mode == 8 || mode == 10 || (pc && (Field<uint32_t>(pc, PC_Flags77C) & PC_bCinematicMode));
+    const bool refuse = leaves && scene;
+    static uint64_t s_epoch = 0;
+    static int s_logs = 0;
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_logs = 0; }
+    if (s_logs < 60) {
+        ++s_logs;
+        const FVector at = Field<FVector>(other, Actor_Location);
+        char where[64];
+        snprintf(where, sizeof(where), "(%.0f, %.0f, %.0f)", at.X, at.Y, at.Z);
+        Log("EngineBridge: our copy of the host's Shepard " + eb.NameWithNumber(other) + (leaves ? " left " : " entered ") + eb.FullPath(trigger, 12) + " at " + where +
+            (other == eb.PlayerPawn() ? ", we are in it" : ", we aren't in it") + (scene ? ", a scene plays here" : ", no scene here") + " (game mode " + std::to_string(mode) + ")" +
+            (refuse ? ": its levels stay" : ": let through"));
+    }
+    return refuse;
+}
 
 namespace EngineHook {
 void GameDetour(UObject* object, UFunction* function, void* parms, void* result) {
     if (function && object) {
         // v0.18.47 (000578, W46-1): BioPawn.Tick only runs HandleWeaponFiring, which fires the pawn's weapon while its
         // Controller's bFire is set; the host's Shepard copy here still names our PC after we possess our squadmate
-        if (object == g_hook.noFireInputPawn.load(std::memory_order_relaxed) &&
+        if ((object == g_hook.noFireInputPawn.load(std::memory_order_relaxed) || object == g_hook.noFireDownPawn.load(std::memory_order_relaxed)) &&
             function == g_hook.bioPawnTickFn.load(std::memory_order_relaxed)) return;
         const FNameRaw fname = Field<FNameRaw>(function, Object_Name);
         const bool tick = IsPlayerTick(function, fname);
@@ -110,6 +172,13 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             const bool runIt = EngineBridge::Get().OnSeqOpActivated(object);   // v0.18.0: the input's impulse is still set
             OpNet::Note(object, !runIt);                                    // v0.18.94 (census #4): counted, skipped or not
             if (!runIt) return;
+        } else if (fname.Number == 0 && (fname.Index == g_hook.fellOutName.load(std::memory_order_relaxed) ||
+                                         fname.Index == g_hook.outOfBoundsName.load(std::memory_order_relaxed))) {
+            if (RefuseShepardFallDeath(object, fname.Index == g_hook.fellOutName.load(std::memory_order_relaxed))) return;   // v0.21.171
+        } else if (parms && fname.Number == 0 && (fname.Index == g_hook.triggerTouchName.load(std::memory_order_relaxed) ||
+                                                  fname.Index == g_hook.triggerUntouchName.load(std::memory_order_relaxed))) {
+            if (KeepLevelsInScene(object, *static_cast<UObject**>(parms),
+                                  fname.Index == g_hook.triggerUntouchName.load(std::memory_order_relaxed))) return;   // v0.21.173
         } else if (parms && fname.Number == 0 && fname.Index == g_hook.onTeleportName.load(std::memory_order_relaxed)) {
             if (EngineBridge::Get().IsOnGameThread() && !KismetSync::Get().OnTeleportHandler(object, parms)) return;   // v0.18.92 (C4)
         } else if (parms && (function == g_hook.galaxyInputFn.load(std::memory_order_relaxed) ||
@@ -169,6 +238,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
 }
 void WatchTurretSpawn(UFunction* fn) { if (fn) g_hook.turretSpawnFn.store(fn); }   // v0.18.38 (L2)
 void BlockFireInput(UObject* pawn) { g_hook.noFireInputPawn.store(g_hook.bioPawnTickFn.load() ? pawn : nullptr); }   // v0.18.47
+void BlockFireInputDown(UObject* pawn) { g_hook.noFireDownPawn.store(g_hook.bioPawnTickFn.load() ? pawn : nullptr); }   // v0.21.165
 } // namespace EngineHook
 
 // Game thread, start of every tick (RefreshContext): the controller and camera the detour compares against, and
@@ -219,6 +289,24 @@ void EngineBridge::RefreshGameHooks() {
             g_hook.activatedName.store(Field<FNameRaw>(f, Object_Name).Index);
             Log("EngineBridge: watching SequenceOp.Activated (which input a Kismet op ran on)");   // v0.18.0 (X5)
         }
+    if (g_hook.fellOutName.load() == 0xFFFFFFFFu) {   // v0.21.171 (E3981-1)
+        UFunction* fell = FindFunction("FellOutOfWorld", "Actor");
+        UFunction* out = FindFunction("OutsideWorldBounds", "Actor");
+        if (fell && out) {
+            g_hook.outOfBoundsName.store(Field<FNameRaw>(out, Object_Name).Index);
+            g_hook.fellOutName.store(Field<FNameRaw>(fell, Object_Name).Index);
+            Log("EngineBridge: watching FellOutOfWorld and OutsideWorldBounds (a client's Shepard body doesn't die of them)");
+        }
+    }
+    if (g_hook.triggerUntouchName.load() == 0xFFFFFFFFu) {   // v0.21.173 (E4059-1)
+        UFunction* in = FindFunction("Touch", "BioTriggerStream");
+        UFunction* left = FindFunction("UnTouch", "BioTriggerStream");
+        if (in && left) {
+            g_hook.triggerTouchName.store(Field<FNameRaw>(in, Object_Name).Index);
+            g_hook.triggerUntouchName.store(Field<FNameRaw>(left, Object_Name).Index);
+            Log("EngineBridge: watching BioTriggerStream Touch and UnTouch (a scene's places for a client's Shepard copy stream nothing out)");
+        }
+    }
     if (g_hook.onTeleportName.load() == 0xFFFFFFFFu)  // v0.18.92 (census C4)
         if (UFunction* f = FindFunction("OnTeleport", "Actor")) g_hook.onTeleportName.store(Field<FNameRaw>(f, Object_Name).Index);
     if (g_hook.exBuyName.load() == 0xFFFFFFFFu)   // v0.14.0 (SFXGUI_Store is in SFXGame: resolvable once the index is built)
@@ -296,15 +384,23 @@ int32_t EngineBridge::PropertyOffset(UClass* cls, const char* name) {
 
 bool EngineBridge::OnSeqOpActivated(UObject* op) {
     if (!IsOnGameThread() || m_inTick || !op) return true;
+    CutsceneWatch::Get().SettleSceneShepard();   // v0.21.159: the step before this one has written by now
+    // v0.21.155 (E3886-1, 003893): by the names along the op's own class chain, not IsA(op, name): FindClass's index is up to 5 s old, and
+    // an op class that streams in with its level (SFXGameContentLiveKismet) isn't in it yet when the level's first chain runs.
+    auto isOp = [this, op](const char* name) {
+        const UClass* c = ClassOf(op);
+        for (int depth = 0; c && depth < 64; ++depth, c = Field<UClass*>(c, Field_SuperField)) if (strcmp(Name(c), name) == 0) return true;
+        return false;
+    };
     // v0.18.10 (WORKLIST_2026-10-23 B3): on every PC the other players' bodies follow the level's flashlight
-    if (NetManager::Get().IsActive() && IsA(op, "SFXSeqAct_AttachWeaponFlashlight")) {
+    if (NetManager::Get().IsActive() && isOp("SFXSeqAct_AttachWeaponFlashlight")) {
         auto& in0 = Field<TArray<uint8_t>>(op, SeqOp_InputLinks);
         SquadManager::Get().OnLevelFlashlight(op, in0.Data && in0.Count > 0 && (Field<uint32_t>(in0.Data, SeqInputLink_Flags) & SeqInputLink_bHasImpulse));
     }
     // v0.18.4 (WORKLIST_2026-10-20d S3.5, the cafeteria flashlight: none for clients, then stuck on): the level's
     // SFXSeqAct_AttachWeaponFlashlight lights (player), which on a client is its hidden Shepard; the squadmate it plays
     // gets the light instead.
-    if (NetManager::Get().IsClient() && IsA(op, "SFXSeqAct_AttachWeaponFlashlight")) {
+    if (NetManager::Get().IsClient() && isOp("SFXSeqAct_AttachWeaponFlashlight")) {
         APawn* mine = SquadManager::Get().PossessedPawn();
         const int32_t off = PropertyOffset(ClassOf(op), "TargetPawn");
         UObject* target = off > 0 ? Field<UObject*>(op, static_cast<size_t>(off)) : nullptr;
@@ -332,24 +428,66 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
                 (light ? NameWithNumber(light) : std::string("None")) + "): " + what + (to ? "; its weapon " + (weapon ? NameWithNumber(weapon) : std::string("none")) : std::string()));
         }
     }
+    // v0.21.154 (E3886-1, me3-qa 003886: Cit004's clone wore Liara's head on the client): SFXSeqAct_CopyActorHeadAndSkinTone puts the
+    // head of SourceActor on its targets (the clone, Shepard's stand-ins in dreams and the archives). Its Source is the local player
+    // (SeqVar_Player), on a client the squadmate it plays: there our copy of the host's Shepard is the source.
+    if (NetManager::Get().IsClient() && isOp("SFXSeqAct_CopyActorHeadAndSkinTone")) {
+        std::vector<UObject*> objs;
+        bool player = false;
+        CutsceneWatch::LinkObjects(op, "Source", objs, player);
+        APawn* mine = SquadManager::Get().PossessedPawn();
+        APawn* shep = SquadManager::Get().HostShepardPuppet();
+        const int32_t off = PropertyOffset(ClassOf(op), "SourceActor");
+        UObject* source = off > 0 ? Field<UObject*>(op, static_cast<size_t>(off)) : nullptr;
+        const bool shepOk = shep && shep != mine && IsLiveObject(shep) && !IsPendingKill(shep) && IsA(shep, "SFXPawn_Player");
+        const bool swap = player && off > 0 && mine && source == mine && shepOk;
+        if (swap) Field<UObject*>(op, static_cast<size_t>(off)) = shep;
+        static int s_logs = 0;
+        if (s_logs++ < 20) {
+            UObject* ctrl = shepOk ? Field<UObject*>(shep, Pawn_Controller) : nullptr;
+            Log("EngineBridge: " + FullPath(op, 10) + " copies a head; source " + (source ? NameWithNumber(source) : std::string("None")) +
+                (swap ? " -> the host's Shepard " + NameWithNumber(shep) + " (controller " + (ctrl ? NameWithNumber(ctrl) : std::string("None")) + ")"
+                      : std::string(player ? " (the player)" : " (not the player)") + ", left as it is" + (shepOk ? "" : "; no copy of the host's Shepard here")));
+        }
+    }
+    // v0.21.159 (E3910-2): a cutscene's Shepard variable gets the host's Shepard, not the squadmate we play
+    if (NetManager::Get().IsClient() && InMission() && isOp("BioSeqAct_SetActive")) CutsceneWatch::Get().NoteSetActive(op);   // v0.21.162
+    if (NetManager::Get().IsClient() && InMission() && isOp("SeqAct_SetObject")) CutsceneWatch::Get().GiveSceneShepard(op);
     // v0.18.4 (WORKLIST_2026-10-20d S1.2, both clients crashed in the Eva chase at 21:42:12): in a mission the levels
     // follow the host. A client's own BioSeqAct_SetStreamingState (a chain the client ran, or one the mod started for
     // the host) unloaded 700Eva/710Chase under the client's feet while the host kept them, and the game crashed 2-5 s
     // later. Its Activated (SetState + RetouchTriggers) is skipped on clients in a settled mission; the op's outputs
     // still fire. Hubs and loads keep it (there each game streams on its own).
     if (NetManager::Get().IsClient() && InMission() && WorldSettled() && GameState::Get().Settings().streamingSync.load() &&
-        IsA(op, "BioSeqAct_SetStreamingState")) {
+        isOp("BioSeqAct_SetStreamingState")) {
+        // v0.21.157 (E3910-1/-2, me3-qa 003910: Cit004's end scene without Shepard and the clone): SFXSeqAct_SetMultipleStreamingStates has
+        // bManualHandleOutputs, its script gives output 0 the impulse itself. Skipped, our chain ended there; CutsceneWatch then started
+        // the scene at its last ops, without the steps before them (the clone set active, Shepard put into the scene's variable).
+        const bool manual = isOp("SFXSeqAct_SetMultipleStreamingStates");
+        if (manual) {
+            auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+            if (outs.Data && outs.Count > 0) Field<uint32_t>(outs.Data, SeqOutputLink_Flags) |= SeqOutputLink_bHasImpulse;
+        }
         static int s_logs = 0;
-        if (s_logs++ < 30) Log("EngineBridge: skipped our own streaming state change " + FullPath(op, 10) + " (in a mission the levels follow the host)");
+        if (s_logs++ < 30) Log("EngineBridge: skipped our own streaming state change " + FullPath(op, 10) + " (in a mission the levels follow the host" + (manual ? "; its output fired)" : ")"));
         return false;
     }
     // v0.18.97 (QA 000939's op net, census triage d: the client's AutoSave.pcsav was written in the Liara intro while "saving is off"):
     // SFXSeqAct_SaveGame asks its own CanSave (console sign-in, mounted gun, Atlas), never BioPlayerController.CanSave, so the
     // bKismetNoSave that SaveSync sets on a client doesn't stop it. A client in a session never saves: its script (BeginSave ->
     // SaveGameEx) is skipped; the latent op's Update still fires Out, then Finished, so the chain goes on.
-    if (NetManager::Get().IsClient() && (NetManager::Get().IsHandshaken() || NetManager::Get().IsSimulated()) && IsA(op, "SFXSeqAct_SaveGame")) {
+    if (NetManager::Get().IsClient() && (NetManager::Get().IsHandshaken() || NetManager::Get().IsSimulated()) && isOp("SFXSeqAct_SaveGame")) {
         static int s_logs = 0;
         if (s_logs++ < 20) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (a client in a session never saves; the host's save comes to us)");
+        return false;
+    }
+    // v0.21.177 (E4099-1, me3-qa 004099/004106): the arena's level opens the squad record on every screen at a match's start; on a client it
+    // stayed open for the whole match. The host spends the squad's points there; a client has the squad menu. The op ends as if closed.
+    if (NetManager::Get().IsClient() && (NetManager::Get().IsHandshaken() || NetManager::Get().IsSimulated()) &&
+        isOp("SFXSeqAct_ShowCharacterRecordGUI") && FullPath(op, 10).rfind("BioD_CitSim", 0) == 0 &&
+        Call(op, "onScreenClosed", "SFXSeqAct_ShowCharacterRecordGUI", nullptr)) {
+        static int s_logs = 0;
+        if (s_logs++ < 20) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (the arena's squad record is the host's; our chain goes on)");
         return false;
     }
     // v0.18.92 (docs/LE3/WORKLIST_2026-11-07_census.md C1): a client reports every health/shield drop on a host enemy's copy
@@ -360,22 +498,28 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         static const char* kHostHealth[] = { "BioSeqAct_CauseDamage", "BioSeqAct_AOECauseDamage", "SFXSeqAct_SetPawnHealth",
                                              "SFXSeqAct_SetPawnShields", "SFXSeqAct_SetActorHealth" };
         for (const char* k : kHostHealth) {
-            if (!IsA(op, k)) continue;
+            if (!isOp(k)) continue;
             static int s_logs = 0;
             if (s_logs++ < 30) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (" + k + "; in a mission health is the host's)");
             return false;
         }
-        if (IsA(op, "SeqAct_ModifyHealth")) {
+        if (isOp("SeqAct_ModifyHealth")) {
             static int s_logs = 0;
             if (s_logs++ < 10) Log("EngineBridge: our own " + FullPath(op, 10) + " runs (SeqAct_ModifyHealth is native; its damage may be reported to the host)");
         }
     }
     // v0.18.15 (L6.4; docs/research/ME3_DUMP_FINDINGS_2026-10-25.md §8): SFXSeqAct_ToggleCombatPawn destroys the player's and
     // the squad's pawns and spawns new ones (Hench_SetupSquad_NoFade); the squadmate we play is handed back first
-    if (NetManager::Get().IsClient() && IsA(op, "SFXSeqAct_ToggleCombatPawn")) SquadManager::Get().OnPawnSwap(FullPath(op, 8));
+    // v0.21.178 (E4117-1/-3): never in the arena: it made our own Shepard a combat pawn, and only the host's chain swaps it back
+    if (NetManager::Get().IsClient() && (NetManager::Get().IsHandshaken() || NetManager::Get().IsSimulated()) &&
+        isOp("SFXSeqAct_ToggleCombatPawn") && FullPath(op, 10).rfind("BioD_CitSim", 0) == 0) {
+        Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (the arena's pawns follow the host)");
+        return false;
+    }
+    if (NetManager::Get().IsClient() && isOp("SFXSeqAct_ToggleCombatPawn")) SquadManager::Get().OnPawnSwap(FullPath(op, 8));
     // v0.18.21 (WORKLIST_2026-10-27 S2, a mission-fail screen on the clients in the Eva chase): a client's own Kismet never
     // ends the game; the host's game decides (its game over reaches the clients through its reload)
-    if (NetManager::Get().IsClient() && IsA(op, "BioSeqAct_EndGame")) {
+    if (NetManager::Get().IsClient() && isOp("BioSeqAct_EndGame")) {
         static std::unordered_set<UObject*> s_logged;   // once per op (Cowork 000379: 8 lines in 0.8 s while the game kept asking)
         if (s_logged.size() < 64 && s_logged.insert(op).second)
             Log("EngineBridge: our game wanted a game over (" + FullPath(op, 10) + "); the host's game goes on");
@@ -392,7 +536,7 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
     // BioSeqAct_InterruptAmbientConversation whose chain starts a conversation op the host's start already began here (in the
     // last 10 s) would end that conversation; its script is skipped, its output still fires (the start then meets the running
     // conversation, as on the host's screen where the interrupt runs first).
-    if (NetManager::Get().IsClient() && InMission() && IsA(op, "BioSeqAct_InterruptAmbientConversation")) {
+    if (NetManager::Get().IsClient() && InMission() && isOp("BioSeqAct_InterruptAmbientConversation")) {
         if (UObject* talk = CutsceneWatch::Get().HostTalkStartedFrom(op, NowMs(), 10000.0)) {
             static int s_logs = 0;
             if (s_logs++ < 30)
@@ -402,7 +546,7 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         }
     }
     // v0.18.99 (QA 000949): a mirrored event of ours that runs past the host's count is logged (diagnostic)
-    if (NetManager::Get().IsClient() && IsA(op, "SequenceEvent")) KismetSync::Get().OnEventActivated(op);
+    if (NetManager::Get().IsClient() && isOp("SequenceEvent")) KismetSync::Get().OnEventActivated(op);
     // v0.18.92 (C2): in a mission our checks and random picks take the host's outputs (false = the script skipped)
     if (!KismetSync::Get().OnResultOpActivating(op)) return false;
     CutsceneWatch::Get().OnOpActivated(op);
@@ -626,7 +770,43 @@ bool EngineBridge::SetAIDamageScale(float v) {
     return true;
 }
 
+// v0.21.172 (E4009-1, ME2's gunship in 004009): BioPawn.GetCurrentShields adds up every SFXShield_Base a pawn holds, GetShields gives the
+// first only. The total was written into the first one, so with two of them every write added the others' points again. ME3 loadouts
+// never list two, but a Cerberus shield generator (SFXPlaceable_Generator.UpdateShieldedPawns) gives a pawn whose own shield isn't an
+// SFXShield_Energy (a Phantom's barrier) an SFXShield_TempEnergy on top, by its script one on each pass. `value` is the total: a drop is
+// taken from them in the inventory's order, as SFXInventoryManager.ProcessDamage passes a hit on; a rise fills each to its maximum in the
+// same order, and what no maximum holds goes to the first (a copy's own maximum can be below the host's).
 bool EngineBridge::SetShields(APawn* p, float value) {
+    const std::vector<UObject*> layers = ShieldLayers(*this, p);
+    if (layers.size() > 1) {
+        float total = 0.0f;
+        std::vector<float> before, now;
+        for (UObject* s : layers) { before.push_back(std::max(0.0f, Field<float>(s, Shield_CurrentShields))); total += before.back(); }
+        now = before;
+        float left = std::max(0.0f, value) - total;   // below 0: to take off; above 0: to add
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (left < 0.0f) { const float d = std::min(now[i], -left); now[i] -= d; left += d; }
+            else if (left > 0.0f) { const float d = std::clamp(Field<float>(layers[i], Shield_MaxShieldsValue) - now[i], 0.0f, left); now[i] += d; left -= d; }
+        }
+        if (left > 0.0f) now[0] += left;
+        bool ok = true;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (now[i] == before[i]) continue;
+            Parms::SetCurrentShields s{ now[i] };
+            ok = Call(layers[i], "SetCurrentShields", "SFXShield_Base", &s) && ok;
+        }
+        static int s_logs = 0;
+        static double s_lastMs = -1.0e9;
+        const double t = NowMs();
+        if (s_logs < 60 && t - s_lastMs > 1000.0) {
+            ++s_logs;
+            s_lastMs = t;
+            char head[96];
+            snprintf(head, sizeof(head), " holds %d shields, set together, total %.0f -> %.0f:", static_cast<int>(layers.size()), total, value);
+            Log("EngineBridge: " + NameWithNumber(p) + head + ShieldLayersText(*this, layers));
+        }
+        return ok;
+    }
     Parms::PtrReturn r{ nullptr };
     if (!Call(p, "GetShields", "BioPawn", &r) || !r.ReturnValue) return false;
     Parms::SetCurrentShields s{ value };

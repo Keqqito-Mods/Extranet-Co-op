@@ -30,6 +30,7 @@
 #include "GrenadeLE1.hpp"   // v0.21.318
 
 namespace ME3Coop {
+namespace ShotFxLE1 { void ResetAimLogs(); }   // v0.21.334
 namespace PortGame {   // v0.20.49 (SquadMenuLE1.cpp)
 void ProbeGearLE1(APawn* pawn, const std::string& args);
 void ProbeModsLE1(APawn* pawn, const std::string& args);
@@ -495,6 +496,24 @@ void Stage1Probe::Bones(const std::string& args) {
                      b[2] - at.Z, (fl & PrimComp_HiddenGame) ? 1 : 0, (fl & PrimComp_bOwnerNoSee) ? 1 : 0, Field<float>(m, PrimComp_CachedMaxDrawDistance),
                      nowS - Field<float>(m, PrimComp_LastRenderTime));
             Log(line);
+            // v0.21.338 (me1-qa E3963-1: the drones' meshes far from their pawns on the client): is the component's own transform off, or the bones in it?
+            const float* t = &Field<float>(m, PrimComp_Translation);
+            const int32_t* r = &Field<int32_t>(m, PrimComp_Rotation);
+            const float* w = &Field<float>(m, PrimComp_LocalToWorld) + 12;
+            const float* pw = &Field<float>(m, PrimComp_CachedParentToWorld) + 12;
+            const uint32_t ab = Field<uint32_t>(m, PrimComp_CollideFlags);
+            char more[420];
+            int len = snprintf(more, sizeof more, "Probe: bones %s: mesh %s: own translation (%.1f, %.1f, %.1f) rotation (%d, %d, %d), absolute t/r/s %d/%d/%d, attached %u, world origin (%.0f, %.0f, %.0f), parent's (%.0f, %.0f, %.0f)",
+                               eb.NameWithNumber(p).c_str(), eb.NameWithNumber(m).c_str(), t[0], t[1], t[2], r[0], r[1], r[2], (ab & PrimComp_AbsoluteTranslation) ? 1 : 0,
+                               (ab & PrimComp_AbsoluteRotation) ? 1 : 0, (ab & PrimComp_AbsoluteScale) ? 1 : 0, Field<uint32_t>(m, ActorComponent_Flags) & 1u, w[0], w[1], w[2], pw[0], pw[1], pw[2]);
+            if (len > 0 && len < static_cast<int>(sizeof more) && eb.IsA(m, "SkeletalMeshComponent")) {
+                const auto& sb = Field<TArray<uint8_t>>(m, SkelComp_SpaceBases);   // FMatrix each
+                const float* s0 = sb.Data && sb.Count > 0 && IsValidReadPtr(sb.Data, 0x40) ? reinterpret_cast<const float*>(sb.Data) + 12 : nullptr;
+                if (s0) snprintf(more + len, sizeof more - len, ", bone 0 in it (%.1f, %.1f, %.1f), physics weight %.2f, root motion mode %u", s0[0], s0[1], s0[2],
+                                 Field<float>(m, SkelComp_PhysicsWeight), Field<uint8_t>(m, SkelComp_RootMotionMode));
+                else snprintf(more + len, sizeof more - len, ", no bone matrices");
+            }
+            Log(more);
         }
     }
     if (!mesh || !eb.IsLiveObject(mesh) || !eb.IsA(mesh, "SkeletalMeshComponent")) return;
@@ -511,6 +530,27 @@ void Stage1Probe::Bones(const std::string& args) {
         Log(line);
         ++logged;
     }
+}
+
+// pawnstate <tag|path> (v0.21.337, me1-qa E3963-1: the client neither saw nor hit the drones the host fought): one line, on either copy; reads only.
+void Stage1Probe::PawnState(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = args.empty() ? nullptr : FindPawn(args);
+    if (!p || !eb.IsA(p, "Pawn")) { Log("Probe: pawnstate " + args + ": no such pawn"); return; }
+    auto bit = [](uint32_t v, uint32_t m) { return std::string((v & m) ? "1" : "0"); };
+    auto comp = [&](UObject* c) {
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "PrimitiveComponent")) return std::string("none");
+        const uint32_t f = Field<uint32_t>(c, PrimComp_CollideFlags);
+        return eb.NameWithNumber(c) + " attached " + bit(Field<uint32_t>(c, ActorComponent_Flags), 1u) + " hidden " + bit(Field<uint32_t>(c, PrimComp_Flags168), PrimComp_HiddenGame) +
+               " collide " + bit(f, PrimComp_CollideActors) + " blocks shots " + bit(f, PrimComp_BlockZeroExtent) + " blocks bodies " + bit(f, PrimComp_BlockNonZeroExtent);
+    };
+    UObject* beh = eb.IsA(p, "BioPawn") ? Field<UObject*>(p, BioPawn_Behavior) : nullptr;
+    const bool haveBeh = beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioActorBehavior");
+    const uint32_t hf = Field<uint32_t>(p, Actor_HiddenFlags), cf = Field<uint32_t>(p, Actor_CollideFlags);
+    Log("Probe: pawnstate " + eb.FullPath(p) + ": bHidden " + bit(hf, Actor_bHidden) + ", bCollideActors " + bit(cf, Actor_bCollideActors) + ", bBlockActors " +
+        bit(cf, Actor_bBlockActors) + ", tick off " + bit(hf, Actor_bTickIsDisabled) + ", active " + (haveBeh ? bit(Field<uint32_t>(beh, Behavior_Flags274), Behavior_bActive) : std::string("?")) +
+        ", dead " + (eb.IsDead(p) ? "1" : "0") + "; mesh " + comp(Field<UObject*>(p, Pawn_Mesh)) + "; collision " + comp(Field<UObject*>(p, Actor_CollisionComponent)) +
+        "; mod: " + PortCombat::Get().CopyState(p));
 }
 
 // sethp|setsh <tag|player> <percent> (v0.21.200, me1-qa E2377-1): a share of that pawn's own maximum, in this game only, never below 1
@@ -1357,7 +1397,7 @@ void Stage1Probe::Goto(const std::string& args) {
     Log("Probe: goto " + how + b);
 }
 
-// face <tag|name|path|nearest> [seconds]: turn our view (the PlayerController's rotation, yaw and pitch) and our pawn (yaw) at
+// face [cam:]<tag|name|path|nearest> [seconds]: turn our view (the PlayerController's rotation, yaw and pitch) and our pawn (yaw) at
 // the target's middle, and keep them there for that long (default 5 s, 0 = once), so a held fire click lands on it. v0.20.25
 // (000608: after `goto` the client's held clicks missed the hovering drone).
 bool Stage1Probe::FaceOnce(bool log) {
@@ -1366,7 +1406,15 @@ bool Stage1Probe::FaceOnce(bool log) {
     UObject* pc = eb.PC();
     AActor* t = m_faceTarget;
     if (!me || !pc || !t || !eb.IsLiveObject(t) || eb.IsPendingKill(t)) return false;
-    const FVector eye = eb.Location(me) + FVector(0, 0, 60.0f), at = eb.Location(t);
+    FVector eye = eb.Location(me) + FVector(0, 0, 60.0f);
+    const FVector at = eb.Location(t);
+    // v0.21.331 (me1-qa 003878: the camera sits 42 units right of the eye, so every shot passed the target): from where the camera is
+    bool fromCam = false;
+    if (m_faceCam)
+        if (UObject* cam = Field<UObject*>(pc, PC_PlayerCamera); cam && eb.IsLiveObject(cam)) {
+            const FVector c = Field<FVector>(cam, Camera_CameraCachePOV);
+            if ((c - eye).Size() < 1000.0f) { eye = c; fromCam = true; }
+        }
     const FVector d = at - eye;
     const double flat = std::sqrt(static_cast<double>(d.X) * d.X + static_cast<double>(d.Y) * d.Y);
     const double k = 32768.0 / 3.14159265358979;
@@ -1381,8 +1429,8 @@ bool Stage1Probe::FaceOnce(bool log) {
     eb.Call(me, "SetRotation", "Actor", &r);
     if (log) {
         char b[220];
-        snprintf(b, sizeof(b), ": %.0f units away, %.0f %s our eye; view yaw %d, pitch %d (%.1f degrees)", d.Size(), std::fabs(d.Z),
-                 d.Z < 0 ? "below" : "above", yaw, pitch, pitch * 180.0 / 32768.0);
+        snprintf(b, sizeof(b), ": %.0f units away, %.0f %s our %s; view yaw %d, pitch %d (%.1f degrees)", d.Size(), std::fabs(d.Z),
+                 d.Z < 0 ? "below" : "above", fromCam ? "camera" : "eye", yaw, pitch, pitch * 180.0 / 32768.0);
         Log("Probe: face " + eb.NameWithNumber(t) + " (" + std::string(eb.Name(eb.ClassOf(me))) + " " + eb.NameWithNumber(me) + ")" + b);
     }
     return true;
@@ -1394,6 +1442,8 @@ void Stage1Probe::Face(const std::string& args) {
     std::string what;
     double s = 5.0;
     in >> what >> s;
+    m_faceCam = Lower(what).rfind("cam:", 0) == 0;   // v0.21.331
+    if (m_faceCam) what = what.substr(4);
     std::string how;
     AActor* t = what.empty() ? nullptr : Lower(what) == "nearest" ? NearestHostileOrSpawn(&how) : FindActor(what, &how);
     m_faceTarget = t;
@@ -1413,6 +1463,78 @@ void Stage1Probe::Face(const std::string& args) {
 
 namespace PortGame { std::string FireStateLE1(APawn* pawn); }
 namespace PortGame { std::string CameraModeLE1(); }   // v0.21.58 (PortGameLE1.cpp)
+
+// v0.21.332 (me1-qa 003888: does a squadmate given back to its AI draw and shoot?): gun <tag> [seconds]: its slot and drawn/away, action state,
+// CanFireWeapon and IsFiring now and at each change for that long (default 20 s, at most 120; 40 lines), and the shots its weapon counted
+static std::string GunLine(APawn* p, int32_t* count, float* start) {
+    EngineBridge& eb = EngineBridge::Get();
+    const PortGame::WeaponSupport* ws = PortGame::GetWeaponSupport();
+    UObject* beh = eb.IsA(p, "BioPawn") ? Field<UObject*>(p, BioPawn_Behavior) : nullptr;
+    UObject* w = Field<UObject*>(p, Pawn_Weapon);
+    const bool ranged = w && eb.IsLiveObject(w) && eb.IsA(w, "BioWeaponRanged");
+    if (count) *count = ranged ? Field<int32_t>(w, WeaponRanged_ShotCount) : 0;
+    if (start) *start = ranged ? Field<float>(w, WeaponRanged_StartFireTime) : 0.0f;
+    Parms::BoolReturn can{ 0 }, firing{ 0 };
+    eb.Call(p, "CanFireWeapon", "BioPawn", &can);
+    eb.Call(p, "IsFiring", "BioPawn", &firing);
+    AController* c = eb.ControllerOf(p);
+    return "holds '" + (ws && ws->held ? ws->held(p) : std::string("?")) + "', action state " +
+        (beh && eb.IsLiveObject(beh) ? std::to_string(static_cast<int>(Field<uint8_t>(beh, PawnBehavior_ActionState))) : std::string("?")) + ", weapon " +
+        (w && eb.IsLiveObject(w) ? eb.NameWithNumber(w) : std::string("none")) + ", port arms " +
+        (eb.IsA(p, "BioPawn") && (Field<uint32_t>(p, BioPawn_CoverFlags) & BioPawn_bInPortArms) ? "yes" : "no") + ", CanFireWeapon " + (can.ReturnValue ? "yes" : "no") + ", IsFiring " +
+        (firing.ReturnValue ? "yes" : "no") + ", controller " + (c && eb.IsLiveObject(c) ? eb.NameWithNumber(c) : std::string("none"));
+}
+void Stage1Probe::Gun(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string tag;
+    double s = 20.0;
+    in >> tag >> s;
+    APawn* p = tag.empty() ? nullptr : FindPawn(tag);
+    if (!p) { Log("Probe: gun <tag> [seconds]: no such pawn '" + tag + "'"); return; }
+    m_gun = GunWatch{};
+    m_gun.pawn = p;
+    m_gun.epoch = eb.WorldEpoch();
+    m_gun.startMs = EngineBridge::NowMs();
+    m_gun.last = GunLine(p, &m_gun.lastCount, &m_gun.lastStart);
+    ShotFxLE1::ResetAimLogs();   // v0.21.334 (me1-qa 003909): 'our shot's line' is written for the next 8 shots again
+    std::string ranges;
+    if (UObject* w = Field<UObject*>(p, Pawn_Weapon); w && eb.IsLiveObject(w) && eb.IsA(w, "BioWeaponRanged")) {
+        Parms::WeaponRanges r{};
+        char b[96];
+        if (eb.Call(w, "WeaponRanges", "BioWeaponRanged", &r)) {
+            snprintf(b, sizeof b, "; ranges min %.0f best %.0f max %.0f", r.MinRange, r.BestRange, r.MaxRange);
+            ranges = b;
+        }
+    }
+    Log("Probe: gun " + eb.NameWithNumber(p) + " (" + tag + "): " + m_gun.last + ranges);
+    if (s > 0) m_gun.untilMs = m_gun.startMs + std::min(s, 120.0) * 1000.0;
+}
+void Stage1Probe::GunTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = m_gun.pawn;
+    const bool gone = m_gun.epoch != eb.WorldEpoch() || !eb.IsLiveObject(p) || eb.IsPendingKill(p);
+    if (!gone) {
+        int32_t count = 0;
+        float start = 0;
+        const std::string line = GunLine(p, &count, &start);
+        // the weapon sets its count back to 0 when a burst starts; v0.21.334 (003912: single shots, 1 -> 1): its start time tells a new burst
+        if (start != m_gun.lastStart || count < m_gun.lastCount) m_gun.shots += count;
+        else m_gun.shots += count - m_gun.lastCount;
+        m_gun.lastStart = start;
+        m_gun.lastCount = count;
+        if (line != m_gun.last && m_gun.lines < 40) {
+            ++m_gun.lines;
+            Log("Probe: gun " + eb.NameWithNumber(p) + ": " + line + "; " + std::to_string(m_gun.shots) + " shot(s) so far");
+        }
+        m_gun.last = line;
+    }
+    if (gone || now >= m_gun.untilMs) {
+        Log("Probe: gun: " + std::string(gone ? "stopped (the pawn is gone)" : "done") + " after " + std::to_string(static_cast<int>((now - m_gun.startMs) / 1000.0)) + " s: " +
+            std::to_string(m_gun.shots) + " shot(s)" + (gone ? std::string() : "; " + m_gun.last));
+        m_gun = GunWatch{};
+    }
+}
 
 // fire [seconds|off]: hold our PlayerController's fire input (Controller.bFire) for that long (default 3 s, at most 30), as
 // the fire key does; PortGameLE1 draws a possessed squadmate's weapon (v0.20.26). Logs the weapon's state at the start, 1 s
@@ -1719,7 +1841,7 @@ void Stage1Probe::ShepCopy(const std::string& args) {
     }
     // v0.21.204 (me1-qa 002450, E2450-1: the client's Shepard pure black at Eden Prime's start): `look|light [share|rebind|reset] of shepard|<tag>`
     // compares that pawn with ours instead of a spawned copy; "fix" is refused there (it would give him our squadmate's mesh)
-    if (const size_t of = args.find(" of "); of != std::string::npos && (what == "look" || what == "light" || what == "raw" || what == "swap" || what == "redress" || what == "near" || what == "unshade" || what == "collide" || what == "hold" || what == "refresh")) {
+    if (const size_t of = args.find(" of "); of != std::string::npos && (what == "look" || what == "light" || what == "raw" || what == "swap" || what == "redress" || what == "near" || what == "unshade" || what == "collide" || what == "hold" || what == "refresh" || what == "stasis")) {
         const std::string who = args.substr(of + 4);
         std::string how, opt, w2;
         std::istringstream in2(args.substr(0, of));
@@ -1771,6 +1893,48 @@ void Stage1Probe::ShepCopy(const std::string& args) {
                 }
             } else { Log("Probe: shepcopy refresh: coll|move|smooth|set|step"); return; }
             Log("Probe: shepcopy refresh " + how + ": " + std::to_string(ok) + " call(s) took; now" + OctreeText(him) + "; take stills at 2 s and 10 s");
+        } else if (what == "stasis") {
+            // v0.21.327 (E3836-1: a squadmate drawn black on the screen that only mirrors it): is it in the game's stasis (tick disabled)?
+            // wake = SetTickIsDisabled(false) alone; update = ForceUpdateComponents alone; touch = DoStasis(true) of the streaming
+            // triggers it touches (what the skipped touch would have done; the script half only)
+            APawn* him = static_cast<APawn*>(a);
+            auto state = [&] {
+                const uint32_t f = Field<uint32_t>(him, Actor_HiddenFlags), cf = Field<uint32_t>(him, Actor_CollideFlags);
+                std::string t = std::string("tick ") + ((f & Actor_bTickIsDisabled) ? "DISABLED" : "on") + ", physics " + std::to_string(Field<uint8_t>(him, Actor_Physics)) +
+                                ", collides with the world " + ((cf & Actor_bCollideWorld) ? "1" : "0") + ", triggers it stands in [";
+                const auto& map = Field<TArray<uint8_t>>(him, Pawn_StreamTriggers);
+                const uint32_t* bits = Field<uint32_t*>(him, Pawn_StreamTriggersBits + 0x10);
+                if (!bits) bits = &Field<uint32_t>(him, Pawn_StreamTriggersBits);
+                for (int i = 0, n = 0; map.Data && i < std::min(map.Count, 32); ++i) {
+                    if (!(bits[i / 32] & (1u << (i % 32)))) continue;
+                    const uint8_t* e = map.Data + static_cast<size_t>(i) * StreamTriggerEntry_Size;
+                    t += std::string(n++ ? ", " : "") + eb.FNameToString(Field<FNameRaw>(e, 0)) + " -> " + eb.FNameToString(Field<FNameRaw>(e, 8));
+                }
+                return t + "] (" + std::to_string(map.Count) + " entries, " + std::to_string(Field<int32_t>(him, Pawn_StreamTriggersFree)) + " free)";
+            };
+            std::vector<UObject*> trig;
+            const auto& touching = Field<TArray<UObject*>>(him, Actor_Touching);
+            for (int i = 0; touching.Data && i < std::min(touching.Count, 64); ++i)
+                if (touching.Data[i] && eb.IsLiveObject(touching.Data[i]) && eb.IsA(touching.Data[i], "BioTriggerStream")) trig.push_back(touching.Data[i]);
+            std::string names;
+            for (UObject* t : trig) names += (names.empty() ? "" : ", ") + eb.NameWithNumber(t);
+            const std::string how2 = Lower(opt) == "of" ? std::string() : Lower(opt);
+            Log("Probe: shepcopy stasis: " + eb.NameWithNumber(him) + " " + state() + "; touches [" + names + "]");
+            if (how2.empty()) return;
+            int ok = 0;
+            if (how2 == "wake") {
+                Parms::BoolParm p{ 0u };
+                if (eb.Call(him, "SetTickIsDisabled", "Actor", &p)) ++ok;
+            } else if (how2 == "update") {
+                Parms::ForceUpdateComponents fc{ 1u, 0u };
+                if (eb.Call(him, "ForceUpdateComponents", "Actor", &fc)) ++ok;
+            } else if (how2 == "touch") {
+                for (UObject* t : trig) {
+                    Parms::DoStasis ds{ him, 1u };
+                    if (eb.IsLiveObject(t) && eb.Call(t, "DoStasis", "BioTriggerStream", &ds)) ++ok;
+                }
+            } else { Log("Probe: shepcopy stasis [wake|update|touch] of <who>"); return; }
+            Log("Probe: shepcopy stasis " + how2 + ": " + std::to_string(ok) + " call(s); now " + state() + "; take stills at 2 s and 10 s");
         } else if (what == "hold") {
             double sec = 10;
             try { if (!opt.empty()) sec = std::stod(opt); } catch (...) {}
@@ -3103,6 +3267,37 @@ void Stage1Probe::Protect(const std::string& args, bool invulnerable) {
         std::to_string(r.ReturnValue) + ", health " + std::to_string(BehaviorHealth(p)));
 }
 
+// v0.21.336 (me1-qa: no test save's Shepard has Unity): what BioUnityScript.OnImpact does (SFXGameContent_Powers.txt #1462), for the host's
+// squad: each dead member gets Resurrect(pct, FALSE) and pct of its shields back (InstantRegenerateShield, #437: BioShield.Regenerate). No
+// cast, effect or cooldown. `unity [pct]`, 1-100, 50 without a number.
+void Stage1Probe::Unity(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (NetManager::Get().IsClient()) { Log("Probe: unity: only on the host"); return; }
+    const float pct = args.empty() ? 50.0f : static_cast<float>(std::atof(args.c_str()));
+    if (!(pct >= 1.0f && pct <= 100.0f)) { Log("Probe: unity [pct]: 1 to 100"); return; }
+    const std::vector<APawn*> squad = SquadMembers();
+    int dead = 0;
+    for (APawn* p : squad) {
+        if (!eb.IsA(p, "BioPawn") || !eb.IsDead(p)) continue;
+        ++dead;
+        const float before = eb.GetHealth(p);
+        Parms::Resurrect rr{ pct / 100.0f, 0, 0 };
+        const bool called = eb.Call(p, "Resurrect", "BioPawn", &rr);
+        UObject* beh = BehaviorOf(p);
+        UObject* shield = beh && eb.IsA(beh, "BioActorBehavior") ? Field<UObject*>(beh, Behavior_Shield) : nullptr;
+        bool regen = false;
+        const float smax = eb.GetMaxShields(p);
+        if (shield && eb.IsLiveObject(shield) && Field<UObject*>(shield, Shield_Attributes) && smax > 0.0f) {
+            Parms::ShieldRegenerate sr{ smax * pct / 100.0f, p };
+            regen = eb.Call(shield, "Regenerate", "BioShield", &sr);
+        }
+        Log("Probe: unity " + eb.NameWithNumber(p) + ": Resurrect called " + std::to_string(called) + ", returned " + std::to_string(rr.ReturnValue ? 1 : 0) +
+            ", now " + (eb.IsDead(p) ? "dead" : "up") + ", health " + std::to_string(before) + " -> " + std::to_string(eb.GetHealth(p)) + ", shields " +
+            std::to_string(eb.GetShields(p)) + " of " + std::to_string(smax) + " (Regenerate called " + std::to_string(regen) + ")");
+    }
+    Log("Probe: unity done: " + std::to_string(dead) + " dead of " + std::to_string(squad.size()) + " in the squad");
+}
+
 // v0.20.0 (Track 3 item 10): a squadmate's unspent talent points (BioAttributesPawnParty.m_TalentPoints) and its talents as
 // the co-op squad menu reads them (PortGame::RankRows). `n` sets the points first: a test aid for saves with none to spend.
 // v0.21.268 (me1-qa coverage: a client level-up): grantxp <n> gives the squad XP the game's own way, BioPawnBehavior.GiveXP (the
@@ -3249,7 +3444,7 @@ void Stage1Probe::Run(const std::string& line) {
             "loadrecent <career> | saverecords [career] | open <map> (v0.21.246) | quit | v0.16.5: findname <s> | aioff <tag> | aion <tag> | nopause [on|off] | powers [tag] | "
             "cast <tag> <power|any> [target|nearest|none] | plot <id|scan> | keybinds [filter|=key] | v0.16.6: aiinfo <tag> | aipause <tag> | "
             "aiunpause <tag> | aiswap <tag> | airestore <tag> | watchpawn <tag> [s] | v0.16.7: possess <tag> | handback | leader <tag|shepard> | "
-            "v0.16.8: goto <nearest|tag|name|path|factory|hub:<filter>> [units] | fight | targetable <tag> on|off | cast ... [order|ai] | invulnerable <tag> on|off | min1 <tag> on|off | "
+            "v0.16.8: goto <nearest|tag|name|path|factory|hub:<filter>> [units] | fight | targetable <tag> on|off | cast ... [order|ai] | invulnerable <tag> on|off | min1 <tag> on|off | unity [pct] | pawnstate <tag|path> | "
             "v0.19.11: reply <wheel position> [queue|select] | v0.20.0: talentpoints <tag> [n] | v0.20.25: face <tag|name|nearest> [s] | v0.20.26: fire [s|off] | v0.20.33: shepcopy [class|hench|follow [s]|look [fix]|light [reset|share|rebind|reattach|recreate|full]|turn [deg]|remove] | v0.20.35: station <tag|name> [leave 1|2] | v0.20.36: walk <s|off> [speed] [back] | v0.20.38: walk to <tag|name|path|hub:<filter>> [speed] [s] | v0.20.43: animwatch <tag|name|off> [s] | v0.20.46: animtree <tag|name|hostbody|player> | v0.20.48: bodymove [bits] | v0.20.97: animspeed <pawn> [0|1|2] | v0.20.49: gear <pawn> [set <group> <key>] | mods <pawn> [set <group> <slot> <key|none>] | v0.20.58: store [list [filter]|open [filter]|buy <n>|sell <n>] | v0.20.61: cover watch <pawn> [s] | cover set <pawn> <state> <type> <action> [s] | cover off | v0.20.63: cover crouch <pawn> on|off");
     } else if (cmd == "globals") Globals();
     else if (cmd == "quicksave") {   // v0.21.39 (me1-qa 001496: the relay's F5 wrote no save mid-session): BioPlayerController.QuickSave
@@ -3278,7 +3473,9 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "native") NativeProbe(arg);   // v0.21.102 (D6/D7 research)
     else if (cmd == "galaxy") GalaxyLE1::Probe(arg);   // v0.20.115 (the galaxy-map line)
     else if (cmd == "hp") Health(arg);
+    else if (cmd == "gun") Gun(arg);   // v0.21.332
     else if (cmd == "sethp" || cmd == "setsh") SetPool(arg, cmd == "setsh");
+    else if (cmd == "pawnstate") PawnState(arg);   // v0.21.337
     else if (cmd == "bones") Bones(arg);   // v0.21.226 (me1-qa 002686: the downed Shepard's body unseen while the actor stood still)
     else if (cmd == "helmet") Helmet(arg);   // v0.21.148 (row I.2)
     else if (cmd == "actorinfo") {   // v0.21.63 (B7: the elevator car unseen on clients): `actorinfo <path filter>`, up to 12 live actors
@@ -3620,6 +3817,7 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "fight") Fight();
     else if (cmd == "targetable") Targetable(arg);
     else if (cmd == "invulnerable" || cmd == "min1") Protect(arg, cmd == "invulnerable");
+    else if (cmd == "unity") Unity(arg);   // v0.21.336
     else if (cmd == "possess") Possess(arg);
     else if (cmd == "handback") HandBack();
     else if (cmd == "leader") Leader(arg);
@@ -3708,6 +3906,7 @@ void Stage1Probe::Tick() {
             if (!m_fireMidLogged && now >= m_fireStartMs + 1000.0) { m_fireMidLogged = true; Log("Probe: fire: 1 s in: " + PortGame::FireStateLE1(me)); }
         }
     }
+    if (m_gun.untilMs > 0) GunTick(now);
     if (m_shepCopy) ShepCopyTick(now);
     CoverLE1::Tick();   // v0.20.61
     if (m_walkUntilMs > 0) WalkTick(now);

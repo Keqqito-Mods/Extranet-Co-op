@@ -121,7 +121,12 @@ bool EngineBridge::DetectInMission() {
     if (!members.Data || members.Count < 2 || members.Count > 16) return false;
     for (int i = 0; i < members.Count; ++i) {
         APawn* p = Field<APawn*>(members.Data + static_cast<size_t>(i) * MemberData_Size, MemberData_SquadMember);
-        if (p && p != PlayerPawn() && IsA(p, "SFXPawn_Henchman")) { s_missionWorldEpoch = WorldEpoch(); return true; }
+        if (!p || !IsA(p, "SFXPawn_Henchman")) continue;
+        // v0.21.231 (me2-qa 004002, F4002-1): Kasumi's mission has one squadmate; the client that plays her found nobody else in the squad, so
+        // its mission counted as a hub and none of the host's events ran there. The one we play counts too, in a world that was a mission before
+        if (p == PlayerPawn() && s_missionWorldEpoch != WorldEpoch()) continue;
+        s_missionWorldEpoch = WorldEpoch();
+        return true;
     }
     return false;
 }
@@ -515,17 +520,56 @@ bool EngineBridge::SetHealth(APawn* p, float value) {
     return true;
 }
 
+// v0.21.233 (me2-qa 004009, F4009-1: Hock's gunship went from 2127 to 51249 shields under a client's fire): an enemy can wear several
+// protections, each its own SFXShield_Base in the inventory (gunship and heavy mech: shield + armour; Vasir and the Praetorian: barrier +
+// armour; BioPawn.GenerateInventoryFromLoadout). GetCurrentShields/GetMaxShields add them all up, GetShields gives the first only, and
+// the total was written into that first one: every write added the others' points again. `value` is the total, so it is spread:
+// a drop is taken from them in the inventory's order, as SFXInventoryManager.ProcessDamage (#26665) passes a hit on, a rise fills each up
+// to its maximum in the same order. What no maximum holds goes to the first (a copy's own maximum can be below the host's).
 bool EngineBridge::SetShields(APawn* p, float value) {
     if (!p || !IsA(p, "BioPawn")) return false;
-    Parms::ObjectReturn s{};
-    if (!Call(p, "GetShields", "BioPawn", &s) || !s.ReturnValue) return false;
-    UObject* shield = static_cast<UObject*>(s.ReturnValue);
-    if (!IsA(shield, "SFXShield_Base")) return false;
-    Field<float>(shield, Shield_CurrentShields) = std::max(0.0f, value);
+    UObject* inv = Field<UObject*>(p, Pawn_InvManager);
+    if (!inv || !IsLiveObject(inv) || IsPendingKill(inv)) return false;
+    UObject* layers[8];
+    int n = 0;
+    UObject* it = Field<UObject*>(inv, InvManager_InventoryChain);
+    for (int i = 0; it && IsLiveObject(it) && i < 64 && n < 8; ++i, it = Field<UObject*>(it, Inventory_Next))
+        if (IsA(it, "SFXShield_Base")) layers[n++] = it;
+    if (!n) return false;
+    value = std::max(0.0f, value);
+    if (n == 1) { Field<float>(layers[0], Shield_CurrentShields) = value; return true; }
+    float before[8], total = 0.0f;
+    for (int i = 0; i < n; ++i) total += before[i] = std::max(0.0f, Field<float>(layers[i], Shield_CurrentShields));
+    float left = value - total;   // below 0: to take off; above 0: to add
+    for (int i = 0; i < n; ++i) {
+        float now = before[i];
+        if (left < 0.0f) { const float d = std::min(now, -left); now -= d; left += d; }
+        else if (left > 0.0f) { const float d = std::clamp(Field<float>(layers[i], Shield_MaxShieldsValue) - now, 0.0f, left); now += d; left -= d; }
+        Field<float>(layers[i], Shield_CurrentShields) = now;
+    }
+    if (left > 0.0f) Field<float>(layers[0], Shield_CurrentShields) += left;
+    static std::unordered_set<const void*> s_logged;   // once per pawn
+    if (s_logged.size() < 60 && s_logged.insert(p).second) {
+        std::string line = "EngineBridge: " + NameWithNumber(p) + " wears " + std::to_string(n) + " protections, set together:";
+        for (int i = 0; i < n; ++i) {
+            char part[160];
+            snprintf(part, sizeof(part), "%s %s %.0f -> %.0f (max %.0f)", i ? "," : "", Name(ClassOf(layers[i])), before[i],
+                     Field<float>(layers[i], Shield_CurrentShields), Field<float>(layers[i], Shield_MaxShieldsValue));
+            line += part;
+        }
+        Log(line);
+    }
     return true;
 }
 
-bool EngineBridge::SetMaxHealth(APawn*, float) { return false; }   // no enemy scaling in the ME2 port yet
+// v0.21.234: PortCombat's room for a hit on a copy with a maximum of 1 (the value only; a bonus recompute puts the level's own back)
+bool EngineBridge::SetMaxHealth(APawn* p, float value) {
+    if (!p || !IsA(p, "BioPawn") || value < 1.0f) return false;
+    UObject* dm = DamageModuleOf(*this, p);
+    if (!dm) return false;
+    Field<float>(dm, ModuleDamage_MaxHealthValue) = value;
+    return true;
+}
 
 // v0.19.181 (QA 001290/001297: "damage report ... dropped: the host's Shepard is dead" while the host drove its Hammerhead): the
 // PlayerPawn is then a vehicle, not a BioPawn, and BioPawn's bIsDead bit read another field of it. A non-BioPawn isn't dead here.

@@ -103,6 +103,7 @@ namespace EngineHook {
 void WatchTurretSpawn(UFunction* fn);
 // v0.18.47 (W46-1): BioPawn.Tick of this pawn is dropped (nullptr: none); SquadManager::FireBlockTick sets it every tick
 void BlockFireInput(UObject* pawn);
+void BlockFireInputDown(UObject* pawn);   // v0.21.165 (E3955-1): the same for our own squadmate while down (nullptr = nobody)
 }
 
 } // namespace ME3Coop

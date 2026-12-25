@@ -172,6 +172,8 @@ void SquadManager::OnSessionEnded() {
     if (m_spectating) { EngineBridge::Get().SetInputLocked(false); m_spectating = false; }
     SetHostShepardPuppet(nullptr);
     m_hostInMission = false;
+    m_hostFightSinceMs = m_hostFightEndMs = 0;   // v0.21.177
+    m_hostFightMap.clear();
     m_hostSpecialMode = 0;
     m_squadLostNotice.clear();                   // v0.9.0
     ResetLends(false);                           // v0.13.0
@@ -474,6 +476,74 @@ void SquadManager::OnPawnSwap(const std::string& op) {
     ReleasePossession("the game swaps the squad's pawns");
 }
 
+// v0.21.177 (E4099-1, me3-qa 004099/004101/004103): the Citadel DLC's arena is a level of the hub's own map. The host's Shepard becomes a
+// combat pawn there; ours stays the hub's until we have our squadmate, so "in mission" is no here while the host fights.
+bool SquadManager::HostFightsHere(double minMs) const {
+    return NetManager::Get().IsClient() && m_hostInMission && m_hostFightSinceMs > 0 && !m_hostFightMap.empty() &&
+           EngineBridge::NowMs() - m_hostFightSinceMs >= minMs && Lower(EngineBridge::Get().MapName()) == Lower(m_hostFightMap);
+}
+
+double SquadManager::HubFightSinceMs() const {
+    return HostFightsHere() && WalkBodies::IsBodyMap(EngineBridge::Get().MapName()) ? m_hostFightSinceMs : 0.0;
+}
+
+bool SquadManager::HostFightEndedHere(double withinMs) const {
+    return NetManager::Get().IsClient() && !m_hostInMission && m_hostFightEndMs > 0 && EngineBridge::NowMs() - m_hostFightEndMs < withinMs &&
+           m_hostFightEpoch == EngineBridge::Get().WorldEpoch() && Lower(EngineBridge::Get().MapName()) == Lower(m_hostFightMap);
+}
+
+// v0.21.178 (004113: the arena's floating score display stayed on the client's screen in the lobby): the level removes it at the match's
+// end under a bool only its own chain sets; ours was made by the host's replayed op. Once, 3 s after the host's fight ended.
+void SquadManager::RemoveScoreDrone() {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* cls = eb.FindClass("SFXEmitter_DroneScoreboard");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data) return;
+    std::vector<UObject*> found;
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) found.push_back(o);
+    }
+    for (UObject* o : found) {
+        const std::string name = eb.NameWithNumber(o);
+        Parms::BoolReturn r{};
+        const bool ok = eb.Call(o, "Destroy", "Actor", &r);
+        Log("SquadManager: the fight is over; removed our score display " + name + (ok && r.ReturnValue ? "" : " (Destroy refused)"));
+    }
+}
+
+// The host is back in the hub part of the map (004101: our Shepard stayed in the arena, 8050 units below): ours goes to it once.
+void SquadManager::FollowHostOutOfFight(double now) {
+    if (!m_fightDroneChecked && HostFightEndedHere(20000.0) && now - m_hostFightEndMs > 3000.0 && EngineBridge::Get().WorldSettled()) {
+        m_fightDroneChecked = true;
+        RemoveScoreDrone();
+    }
+    if (!HostFightEndedHere(20000.0) || m_fightReturnTries >= 5 || now < m_fightReturnTryMs) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const TransformSample* s = m_remote[0].Newest();
+    APawn* me = eb.PlayerPawn();
+    if (!s || RemoteAgeMs(0) > 500.0 || !me || !eb.IsLiveObject(me) || !eb.WorldSettled()) return;
+    const FVector want(s->pos[0], s->pos[1], s->pos[2] + 10.0f);
+    const float off = (want - eb.Location(me)).Size();
+    if (off < 3000.0f) return;                        // not done yet: the host may still be in the arena, as we are
+    m_fightReturnTryMs = now + 500.0;
+    ++m_fightReturnTries;
+    uint32_t& flags = Field<uint32_t>(me, Actor_Flags260);
+    const uint32_t both = Actor_bCollideWorld | Actor_bCollideActors, keep = flags & both;
+    flags &= ~Actor_bCollideWorld;
+    Parms::SetLocation loc{ { want.X, want.Y, want.Z }, 0, 0 };
+    eb.Call(me, "SetLocation", "Actor", &loc);
+    if (!loc.ReturnValue) {                           // the host's body stands there
+        flags &= ~both;
+        eb.Call(me, "SetLocation", "Actor", &loc);
+    }
+    flags = (flags & ~both) | keep;
+    char line[200];
+    snprintf(line, sizeof(line), "SquadManager: the host left the fight on this map; our %s was %.0f units away, moved to the host at (%.0f, %.0f, %.0f): %s",
+             eb.NameWithNumber(me).c_str(), off, want.X, want.Y, want.Z, loc.ReturnValue ? "OK" : "SetLocation refused");
+    Log(line);
+}
+
 bool SquadManager::PawnSection() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
@@ -481,7 +551,8 @@ bool SquadManager::PawnSection() {
     m_pawnSectionEpoch = eb.WorldEpoch();
     m_pawnSectionMs = now;
     bool on = eb.InMission();
-    if (!on && eb.InGame() && eb.WorldSettled() && !WalkBodies::IsBodyMap(eb.MapName()) && Lower(eb.MapName()) != "entrymenu")
+    // v0.21.177 (E4099-1): in a hub too while the host fights there (4 s: the host's pawn swap is over)
+    if (!on && eb.InGame() && eb.WorldSettled() && (!WalkBodies::IsBodyMap(eb.MapName()) || HostFightsHere(4000.0)) && Lower(eb.MapName()) != "entrymenu")
         for (int i = 1; i <= kSquadmateCount && !on; ++i) on = FindCompanion(static_cast<SquadmateID>(i)) != nullptr;
     if (on != m_pawnSection && !eb.InMission())
         Log(std::string("SquadManager: ") + (on ? "squadmates are pawns on " + eb.MapName() + " (a non-combat section): co-op players control theirs here"
@@ -521,7 +592,8 @@ void SquadManager::RefreshAvailable() {
             SquadmateID id = IdentifySquadmate(p);
             // v0.13.0 (stage 9 §2): a temporary squadmate (Anderson) is offered only while it is visible.
             const SquadmateInfo* info = GetSquadmateInfo(id);
-            if (info && info->temporary && (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden)) continue;
+            // v0.21.173: photo mode (14) can hide the squad; that isn't the story taking Anderson away
+            if (info && info->temporary && (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden) && eb.CurrentGameMode() != 14) continue;
             if (id != SquadmateID::None && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
         }
     } else if (UObject* save = eb.CurrentSaveGame()) {
@@ -1622,8 +1694,26 @@ void SquadManager::ClaimAnimWatch() {
 // unpossesses only the new pawn's old controller, never the PC's old pawn (Engine.txt), so the copy's field stays our PC (and
 // the hand-back relies on that, see the ME1 v0.20.17 note). The field is left alone; the copy's BioPawn.Tick (its only work:
 // no SFXGame pawn class overrides it) is dropped in the detour while we play our squadmate.
+bool SquadManager::DownHere() const {
+    return m_myVitals.downed && m_possessed && NetManager::Get().IsClient() && NetManager::Get().IsHandshaken();
+}
+
 void SquadManager::FireBlockTick() {
     EngineBridge& eb = EngineBridge::Get();
+    // v0.21.165 (E3955-1, me3-qa 003955: a downed client's mouse button fired 36 rounds): the input lock covers moving and looking
+    // only. While down our pawn's BioPawn.Tick (it only runs HandleWeaponFiring) is skipped, as for Shepard's copy below; unlike
+    // Pawn.bNoWeaponFiring that also covers weapons that charge.
+    APawn* down = DownHere() && eb.IsLiveObject(m_possessed) && !eb.IsPendingKill(m_possessed) && eb.IsA(m_possessed, "BioPawn") ? m_possessed : nullptr;
+    if (down != m_downFireBlocked) {
+        if (down) {
+            Parms::PawnStopFire sf{ 0 };
+            eb.Call(down, "StopFire", "Pawn", &sf);                    // a fire held as we went down ends here
+        }
+        Log(down ? "SquadManager: we are down: " + eb.NameWithNumber(down) + " neither fires nor casts until revived"
+                 : std::string("SquadManager: our fire input is back on"));
+        m_downFireBlocked = down;
+    }
+    EngineHook::BlockFireInputDown(down);
     APawn* want = nullptr;
     if (m_possessed && m_originalShepard && m_originalShepard != m_possessed && NetManager::Get().IsClient() &&
         eb.IsLiveObject(m_originalShepard) && !eb.IsPendingKill(m_originalShepard) && eb.IsA(m_originalShepard, "BioPawn"))
@@ -3092,7 +3182,7 @@ void SquadManager::ApplyRemoteTransforms(double now) {
     // v0.7.0: on the Normandy remote players are WalkBodies; our own Shepard is ours to walk again
     // (collision back on, so it touches its own streaming triggers).
     if (WalkBodies::Get().Active()) {
-        if (NetManager::Get().IsClient()) SetHostShepardPuppet(nullptr);
+        if (NetManager::Get().IsClient()) { SetHostShepardPuppet(nullptr); FollowHostOutOfFight(now); }   // v0.21.177
         return;
     }
     for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {
@@ -3109,8 +3199,17 @@ void SquadManager::ApplyRemoteTransforms(double now) {
         // client's position every frame froze it (stage 3 run 2: "no animations for the co-op player").
         if (slot != 0 && NetManager::Get().IsHost() && WorldSync::Get().LocalCinematic()) { WatchSkip(slot, "our cutscene", now); continue; }
         if (slot == 0 && pawn == m_ragdollPuppet) continue;   // v0.5.0: the downed host lies where he fell
+        if (CutsceneWatch::Get().AheadSceneHolds(pawn, now)) {   // v0.21.170 (E3978-1)
+            m_moveRefusedSinceMs[slot] = 0;
+            WatchSkip(slot, "our scene ahead of the host's plays it", now);
+            continue;
+        }
         TransformSample s;
-        if (!m_remote[slot].Sample(now, s)) {
+        // v0.21.175 (E4059-1, me3-qa 004068; ME1's E4053-1): the thresher maw's scene puts the host's Shepard from the arena to (0, 0, 0) and
+        // back, 51000 units. Blended over the time between two samples, our copy (we are in it while lent) entered the bridge's and the boss
+        // road's stream triggers on the way, and the scene's own level was unloaded. Further than this between two samples is a teleport
+        const float snap = slot == 0 && NetManager::Get().IsClient() ? 3000.0f : 0.0f;
+        if (!m_remote[slot].Sample(now, s, snap)) {
             if (m_traversePuppet[slot]) {                // v0.18.24 (S11.1): its samples stopped mid-climb: collision back
                 m_traversePuppet[slot] = false;
                 Field<uint32_t>(pawn, Actor_Flags260) |= Actor_bCollideWorld;
@@ -3323,7 +3422,16 @@ void SquadManager::BroadcastRoster() {
 
 void SquadManager::HandleRoster(const SquadRosterResponsePacket& p) {
     if (!NetManager::Get().IsClient()) return;
+    const bool wasInMission = m_hostInMission;
     m_hostInMission = p.inMission != 0;
+    if (m_hostInMission != wasInMission) {            // v0.21.177 (E4099-1)
+        (m_hostInMission ? m_hostFightSinceMs : m_hostFightEndMs) = EngineBridge::NowMs();
+        m_hostFightEpoch = EngineBridge::Get().WorldEpoch();
+        m_fightReturnTries = 0;
+        m_fightDroneChecked = false;
+        m_fightReturnTryMs = 0;
+    }
+    if (m_hostInMission) m_hostFightMap = SafeString(p.currentMissionMap);
     m_available.clear();
     for (uint8_t i = 0; i < p.availableSquadCount && i < 8; ++i)
         if (GetSquadmateInfo(p.availableSquad[i])) m_available.push_back(p.availableSquad[i]);

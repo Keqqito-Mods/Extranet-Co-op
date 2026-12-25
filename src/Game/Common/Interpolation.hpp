@@ -60,7 +60,9 @@ public:
     }
 
     // Produces the interpolated state for "now". Returns false if there is no data.
-    bool Sample(double localNowMs, TransformSample& out) const {
+    // snapUnits > 0 (ME1 v0.21.353): two samples further apart than that are a teleport: the earlier one holds until the
+    // later one's time, with no places in between. 0 = always blended.
+    bool Sample(double localNowMs, TransformSample& out, float snapUnits = 0.0f) const {
         if (m_count == 0) return false;
         const double target = localNowMs - m_offset - kInterpDelayMs;
 
@@ -79,6 +81,11 @@ public:
             const Entry& b = At(i);
             const Entry& a = At(i - 1);
             if (target >= a.senderTime && target <= b.senderTime) {
+                if (snapUnits > 0.0f) {
+                    double d2 = 0;
+                    for (int k = 0; k < 3; ++k) { const double d = static_cast<double>(b.sample.pos[k]) - a.sample.pos[k]; d2 += d * d; }
+                    if (d2 > static_cast<double>(snapUnits) * snapUnits) { out = target < b.senderTime ? a.sample : b.sample; return true; }
+                }
                 const double span = b.senderTime - a.senderTime;
                 const double t = span > 0.0 ? (target - a.senderTime) / span : 1.0;
                 out = b.sample;

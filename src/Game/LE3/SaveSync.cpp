@@ -14,6 +14,7 @@
 #include "Util/Validation.hpp"
 #include "EngineBridge.hpp"
 #include "CoopHud.hpp"
+#include "WalkBodies.hpp"
 #include "MissionIntro.hpp"
 #include "GameState.hpp"
 
@@ -467,6 +468,7 @@ void SaveSync::HandleSaveChanged(const HostSaveChangedPacket& p) {
         Log("SaveSync: ignored host save announcement with unsafe name '" + career + "/" + file + "'");
         return;
     }
+    if (p.kind == SaveChangeKind::Saved) CoopHud::Get().EndSaveWait();   // v0.21.178
     m_client.known = true;
     m_client.career = career;
     m_client.file = file;
@@ -819,7 +821,9 @@ void SaveSync::HostSaveRequestTick(double now) {
         // v0.21.20 (ME3 demo 30 Nov, item 2: the line stayed up 87 s over the mission intro): nobody waits for the mission's
         // save when every player launched through its own intro; the line is for players who wait (a join, a travel, no intro)
         bool someoneWaits = m_saveWhy.rfind("mission ", 0) != 0;
-        for (uint8_t s = 1; s < kMaxPlayers && !someoneWaits; ++s)
+        // v0.21.178 (004113): a fight that starts on a hub's own map (the arena): the players are on that map already
+        const bool hubFight = !someoneWaits && WalkBodies::IsBodyMap(eb.MapName());
+        for (uint8_t s = 1; s < kMaxPlayers && !someoneWaits && !hubFight; ++s)
             if (NetManager::Get().IsSlotReady(s) && !MissionIntro::Get().SlotLaunchedWithIntro(s)) someoneWaits = true;
         if (cause != m_saveWaitChatCause && NetManager::Get().ConnectedClientCount() > 0) {
             m_saveWaitChatCause = cause;
@@ -827,7 +831,7 @@ void SaveSync::HostSaveRequestTick(double now) {
             if (someoneWaits)
                 CoopHud::Get().SendChat(std::string("[co-op] The host can't save for you yet (") + cause + "). It saves as soon as it can.", false);
             else
-                Log("SaveSync: no wait line to the clients: every player launched through its own intro (" + m_saveWhy + ")");
+                Log(std::string("SaveSync: no wait line to the clients: ") + (hubFight ? "the fight is on the map they are on (" : "every player launched through its own intro (") + m_saveWhy + ")");
         }
         // v0.18.17 (M5.1): a joining player waits for this save rather than load a last save made in another part of the map
         // v0.18.21 (S3): and the players who follow us after a travel (our last save is on the map we left)

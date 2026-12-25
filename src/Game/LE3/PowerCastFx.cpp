@@ -515,6 +515,15 @@ void PowerCastFx::BuffCheckTick(double now) {
 
 bool PowerCastFx::InMissionForBuffs() { return EngineBridge::Get().InMission(); }
 
+// v0.21.167 (E3964-1, me3-qa 003964: the host's own Tech Armor shell, drawn by us, showed in the container-fall scene; the client's,
+// drawn by its game, did not): the game takes that shell off in cutscenes and conversations (SFXGameEffect_PowerArmor.OnUpdate:
+// GameModeManager2.IsActive(8) or (7)), so ours goes too and comes back after. Tech Armor only.
+static bool SceneHidesGlow(const std::string& power) {
+    if (power != "TechArmor") return false;
+    const int mode = EngineBridge::Get().CurrentGameMode();
+    return mode == 7 || mode == 8;
+}
+
 void PowerCastFx::HostBuffTick(double now) {
     BuffCheckTick(now);
     EngineBridge& eb = EngineBridge::Get();
@@ -558,7 +567,10 @@ void PowerCastFx::HostBuffTick(double now) {
         // the host's own screen: the same shell where the game draws none
         std::string here;
         auto glow = m_glows.find(pawn);
-        if (!on.empty() && !GameDrawsShell(eb, mgr) && (glow == m_glows.end() || glow->second.power != on)) {
+        if (on.empty()) m_hiddenGlows.erase(pawn);        // v0.21.167: the armour ended while its shell was off
+        if (!on.empty() && !GameDrawsShell(eb, mgr) && (glow == m_glows.end() || glow->second.power != on) && SceneHidesGlow(on))
+            m_hiddenGlows[pawn] = HiddenGlow{ onPower, on };   // v0.21.167: GlowTick shows it after the scene
+        else if (!on.empty() && !GameDrawsShell(eb, mgr) && (glow == m_glows.end() || glow->second.power != on)) {
             if (glow != m_glows.end()) StopGlow(pawn, "another buff");
             here = ShowGlow(pawn, onPower, on) ? "; drawn here" : "; drawing it here FAILED";
         }
@@ -662,7 +674,7 @@ void PowerCastFx::GlowTick() {
     std::vector<APawn*> gone, hide;
     for (auto& [pawn, g] : m_glows) {
         if (!eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn)) gone.push_back(pawn);
-        else if (hidden(pawn)) hide.push_back(pawn);
+        else if (hidden(pawn) || SceneHidesGlow(g.power)) hide.push_back(pawn);
     }
     for (APawn* pawn : gone) StopGlow(pawn, "the pawn is down or gone");
     // v0.21.20 (ME3 demo 30 Nov, item 3): the shell is a client effect of its own; hiding the pawn (a scene, WorldSync's
@@ -671,11 +683,11 @@ void PowerCastFx::GlowTick() {
         auto it = m_glows.find(pawn);
         UObject* power = SquadUpgrade::Get().FindPower(pawn, it->second.power);
         if (power) m_hiddenGlows[pawn] = HiddenGlow{ power, it->second.power };
-        StopGlow(pawn, "the pawn is hidden");
+        StopGlow(pawn, hidden(pawn) ? "the pawn is hidden" : "a scene or conversation runs");
     }
     std::vector<APawn*> back;
     for (auto& [pawn, h] : m_hiddenGlows)
-        if (!eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn) || !hidden(pawn)) back.push_back(pawn);
+        if (!eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn) || !(hidden(pawn) || SceneHidesGlow(h.name))) back.push_back(pawn);
     for (APawn* pawn : back) {
         const HiddenGlow h = m_hiddenGlows[pawn];
         m_hiddenGlows.erase(pawn);
@@ -726,7 +738,7 @@ void PowerCastFx::HandleBuff(APawn* pawn, const PowerCastFxPacket& p, const std:
             if (ours && CountLog(m_playedLogs)) Log("PowerCastFx: our " + name + " armour: our game draws its shell");
             return;
         }
-        if (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) {      // v0.21.20 (item 3): shown once the pawn is
+        if ((Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) || SceneHidesGlow(name)) {   // v0.21.20 (item 3): shown once the pawn is
             m_hiddenGlows[pawn] = HiddenGlow{ power, name };
             return;
         }

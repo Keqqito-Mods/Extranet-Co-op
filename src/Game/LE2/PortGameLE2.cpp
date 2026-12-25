@@ -2471,6 +2471,30 @@ static std::string NotShownHere(UObject* trigger) {
 bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
     if (!parms || Field<void*>(object, Object_Class) != g_triggerClass.load(std::memory_order_relaxed)) return false;
     if (!NetManager::Get().IsClient()) return false;
+    // v0.21.216 (me2-qa 003914): our copy of the host's Shepard, moved by our own scene: the scene's places aren't a player's walk. Not
+    // run later: a trigger he left stays its tier's current one until another's DoTouch replaces it (v0.21.198)
+    // Any other scene on our screen (me2-qa 003915, Exp1Lvl4's opening: BioD_Exp1Lvl4_Stage1_1 went 0-4 s after our mirror took his
+    // collision off at the scene's place (0 0 0), and the scene's own end with it): only what he leaves
+    if (APawn* shep = PortSquad::Get().LocalShepard(); shep && *static_cast<UObject**>(parms) == shep) {
+        const bool leaves = fname.Index == g_untouchName.load(std::memory_order_relaxed);
+        const bool part = PortScenes::Get().ShepardCopyInOurScene();
+        if (part || (leaves && PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()))) {
+            static int s_copyLogs = 0;
+            static uint64_t s_copyEpoch = 0;
+            if (s_copyEpoch != EngineBridge::Get().WorldEpoch()) { s_copyEpoch = EngineBridge::Get().WorldEpoch(); s_copyLogs = 0; }
+            if (s_copyLogs++ < 20)
+                Log("PortGame (ME2): our copy of the host's Shepard " + std::string(leaves ? "left " : "entered ") + EngineBridge::Get().NameWithNumber(object) +
+                    (part ? " in our own scene" : " while a scene plays here") + ": no streaming for it");
+            return true;
+        }
+        // v0.21.220 (me2-qa 003924/003935: the levels under Exp1Lvl4's start went within 0.3 s of the scene's end, by nothing we log)
+        static int s_passLogs = 0;
+        static uint64_t s_passEpoch = 0;
+        if (s_passEpoch != EngineBridge::Get().WorldEpoch()) { s_passEpoch = EngineBridge::Get().WorldEpoch(); s_passLogs = 0; }
+        if (s_passLogs++ < 20)
+            Log("PortGame (ME2): our copy of the host's Shepard " + std::string(leaves ? "left " : "entered ") + EngineBridge::Get().NameWithNumber(object) +
+                (EngineBridge::Get().PlayerPawn() == shep ? ", our PC's pawn" : ", not our PC's pawn") + ": let through");
+    }
     APawn* me = PortSquad::Get().PossessedPawn();
     if (!me || *static_cast<UObject**>(parms) != me || !PortScenes::Get().KeepingSceneLevels()) return false;
     if (EngineBridge::NowMs() < s_noHoldUntilMs) return false;   // v0.21.75
@@ -2557,6 +2581,31 @@ void StopHolding(const char* why) {
     s_noHoldUntilMs = EngineBridge::NowMs() + 15000.0;
     if (!s_held.empty()) Log("PortGame (ME2): " + std::to_string(s_held.size()) + " held stream trigger(s) run now and none held for 15 s: " + why);
     ReplayTick();
+}
+
+std::string TouchTriggersAround(APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    void* cls = g_triggerClass.load();
+    TArray<UObject*>* objs = eb.GObjects();
+    std::vector<UObject*> around;
+    if (!me || !eb.IsLiveObject(me) || eb.PlayerPawn() != me) return {};
+    for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {   // listed first: a Touch can load levels
+        UObject* o = objs->Data[i];
+        if (!o || Field<void*>(o, Object_Class) != cls || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        Parms::VolumeEncompasses en{ me, 0u };
+        if (eb.Call(o, "Encompasses", "Volume", &en) && (en.ReturnValue & 1)) around.push_back(o);
+    }
+    std::string names;
+    const FVector at = eb.Location(me);
+    for (UObject* o : around) {
+        if (!eb.IsLiveObject(o)) continue;
+        Parms::TouchEvent t{};
+        t.Other = me;
+        t.HitLocation = { at.X, at.Y, at.Z };
+        t.HitNormal = { at.X, at.Y, at.Z };
+        names += (names.empty() ? "" : " ") + eb.NameWithNumber(o) + (eb.Call(o, "Touch", "Actor", &t) ? "" : "(FAILED)");
+    }
+    return names;
 }
 
 static void Resolve() {
@@ -2685,6 +2734,30 @@ static void LateChainTick(double now) {
         "Weapons screen, the host in play, no cinematic of ours: our pre-mission routine's leftover " + (ok ? "cleared (" : "clearing FAILED (") + how +
         "); game mode now " + PortGame::ModeName(eb.CurrentGameMode()) + " (try " + std::to_string(s_lateChainTries) + ")");
     if (!PortGame::IsCinematicMode(eb.CurrentGameMode())) s_lateChainFromMs = 0;
+}
+
+// v0.21.216 (me2-qa 003915, Exp1Lvl4: our own opening scene's level went and came back while it played, so its end never ran here:
+// Cinematic, no control, for the rest of the run): a mission's Cinematic mode here for 10 s with the host in play and no cinematic
+// of ours playing is cleared as above, up to 3 tries in a world, also when no Squad Weapons screen came before it
+static void StrandedCinematicTick(double now) {
+    static double s_sinceMs = 0;
+    static int s_tries = 0;
+    static uint64_t s_epoch = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_sinceMs = 0; s_tries = 0; }
+    if (s_lateChainFromMs > 0 || s_tries >= 3 || !net.IsActive() || !net.IsClient() || !net.IsHandshaken() || !eb.InGame() || !eb.WorldSettled() ||
+        !(eb.InMission() || PortGame::SoloCombatMap()) || eb.CurrentGameMode() != 6) { s_sinceMs = 0; return; }
+    int32_t hm[3] = { 0, 0, 0 };
+    if (!StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, hm) || hm[0] != 0 || PortScenes::Get().OurCinematicPlaying(nullptr)) { s_sinceMs = 0; return; }
+    if (s_sinceMs <= 0) s_sinceMs = now;
+    if (now - s_sinceMs < 10000.0) return;
+    ++s_tries;
+    s_sinceMs = 0;
+    std::string how;
+    const bool ok = PortGame::ClearConversationLeftovers(how);
+    Log("PortGame (ME2): Cinematic game mode for 10 s with the host in play and no cinematic of ours playing: a scene here lost its end; " +
+        std::string(ok ? "cleared (" : "clearing FAILED (") + how + "); game mode now " + PortGame::ModeName(eb.CurrentGameMode()) + " (try " + std::to_string(s_tries) + ")");
 }
 
 static void ClientLoadoutCloseTick() {
@@ -3365,7 +3438,7 @@ void FireBlockLE2::Tick() {
 }
 
 namespace PortGame {
-void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

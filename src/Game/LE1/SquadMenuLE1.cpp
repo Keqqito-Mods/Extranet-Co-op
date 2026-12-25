@@ -908,6 +908,17 @@ void HoldSquadTick() {
 void CopyHolsterTickImpl() {
     EngineBridge& eb = EngineBridge::Get();
     HoldSquadTick();   // v0.21.196
+    // v0.21.331 (E3874-1, me1-qa 003874: Tali, given back in a fight with her gun away, had every draw of her own AI cancelled for 40 s
+    // and more): what a copy's player holds counts only while a player plays it; a squadmate back with its AI is left alone at once
+    for (auto it = s_tries.begin(); it != s_tries.end();) {
+        APawn* p = it->first;
+        const bool live = p && eb.IsLiveObject(p) && !eb.IsPendingKill(p);
+        if (live && PortSquad::Get().IsPlayerPawn(p)) { ++it; continue; }
+        static int s_dropLogs = 0;
+        if (live && it->second.epoch == eb.WorldEpoch() && s_dropLogs < 20 && ++s_dropLogs)
+            Log("PortGame (ME1): " + eb.NameWithNumber(p) + " has no player any more: its weapon ('" + it->second.want + "') is its own AI's again");
+        it = s_tries.erase(it);
+    }
     if (s_tries.empty()) return;
     const double nowMs = EngineBridge::NowMs();
     static int s_logs = 0;

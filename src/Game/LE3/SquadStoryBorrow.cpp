@@ -228,7 +228,25 @@ std::string SquadManager::StoryUseOf(APawn* pawn, bool withCinematic, bool* cine
         }
     }
     std::string opWhy;
-    if (KismetSync::Get().FindActiveOpUsing(objs, [&](UObject* op) { opWhy = opUse(op); return !opWhy.empty(); })) {
+    // v0.21.178 (E4117-2, me3-qa 004117: Liara lent for 60 s in the arena): an enemy's move order had her as its Destination and Look At.
+    // A move order uses only the pawns on its first link, Target; one that moves this pawn is also in its latent actions, seen above
+    auto onlyMovesOthers = [&](UObject* op) {
+        if (!eb.IsA(op, "SeqAct_AIMoveToActor")) return false;
+        UClass* objVar = eb.FindClass("SeqVar_Object");
+        auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+        if (!objVar || !links.Data || links.Count <= 0) return false;
+        auto& vars = Field<TArray<UObject*>>(links.Data, SeqVarLink_LinkedVariables);
+        for (int i = 0; vars.Data && i < std::min(vars.Count, 32); ++i) {
+            UObject* var = vars.Data[i];
+            if (var && eb.IsA(var, objVar) && std::find(objs.begin(), objs.end(), Field<UObject*>(var, SeqVarObject_ObjValue)) != objs.end()) return false;
+        }
+        return true;
+    };
+    if (KismetSync::Get().FindActiveOpUsing(objs, [&](UObject* op) {
+            if (onlyMovesOthers(op)) { skip("SeqAct_AIMoveToActor (it moves someone else)"); return false; }
+            opWhy = opUse(op);
+            return !opWhy.empty();
+        })) {
         add("Kismet: " + opWhy);
         if (!detailed) return out;
     }
@@ -635,7 +653,10 @@ void SquadManager::HostStoryBorrowTick(double now) {
             const bool normalPlay = use.empty() && !inScene;
             if (!normalPlay) { l.clearSinceMs = 0; continue; }
             if (l.clearSinceMs == 0) l.clearSinceMs = now;
-            if (now - l.clearSinceMs >= l.returnAfterMs) SetLend(s, false, "the scene is over");
+            // v0.21.162 (003940: Liara came back 10 s into the fight after a 70 s scene, since a talk had ended 10 s before it): the
+            // longer wait is against lends that come and go every few seconds, not for one that lasted over 30 s
+            const bool longLend = now - l.sinceMs > 30000.0 && !LendIsKismetAction(l.reason);
+            if (now - l.clearSinceMs >= (longLend ? std::min(l.returnAfterMs, static_cast<double>(kReturnAfterMs)) : l.returnAfterMs)) SetLend(s, false, "the scene is over");
             continue;
         }
         if (!cineOnly && !section && now < l.quietUntilMs) { l.candidate.clear(); l.candidateSinceMs = 0; continue; }   // v0.15.0
@@ -788,6 +809,7 @@ void SquadManager::ClientLendTick(double now) {
         }
         return;
     }
+    if (CutsceneWatch::Get().AheadSceneHolds(comp, now)) return;   // v0.21.170 (E3978-1)
     if (!eb.ApplyPuppetTransform(comp, m_lentPos, FRotator(0, m_lentYaw, 0), drifted ? FVector() : m_lentVel)) {
         if ((eb.Location(comp) - m_lentPos).Size() < 60.0f) return;   // v0.21.34: already there (a false refusal)
         bool unbased = false;

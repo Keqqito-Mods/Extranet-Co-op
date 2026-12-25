@@ -224,6 +224,12 @@ private:
     void SetTargetableHere(APawn* pawn, bool on);
     int m_hiddenCollideLogs = 0;   // v0.18.22 (S12.3)
     int m_shownLogs = 0;           // v0.21.139 (003650)
+    // v0.21.152 (me3-qa 003815, log only): host: an enemy of ours hidden for 5 s and more, and when it shows after all
+    struct HiddenHere { double sinceMs = 0; bool logged = false; };
+    std::unordered_map<uint32_t, HiddenHere> m_hostHidden;
+    uint64_t m_hostHiddenEpoch = 0;
+    int m_hostHiddenLogs = 0;
+    void WatchHostHidden(uint32_t id, APawn* pawn, bool hidden);
     int m_goneKillLogs = 0;        // v0.18.53 (D5)
     std::unordered_map<uint32_t, double> m_dmgLogMs;      // v0.18.0 (P3.3): one damage line per enemy per 5 s
     bool DamageLogDue(uint32_t id);

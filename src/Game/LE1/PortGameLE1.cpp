@@ -4,6 +4,7 @@
 
 #include <unordered_map>
 #include <cmath>
+#include <unordered_set>
 #include <vector>
 #include <algorithm>
 #include <cctype>
@@ -29,6 +30,7 @@
 #include "GameState.hpp"
 #include "Gamepad.hpp"
 #include "Util/KeyNames.hpp"
+#include "Network/NetManager.hpp"
 
 namespace ME3Coop {
 namespace PortGame {
@@ -336,6 +338,36 @@ static std::string StandInJoinLE1(APawn* standIn, const std::string& side) {
     return "no squad of " + side + " here; it stays on no side";
 }
 static int HostileToUs(APawn* pawn);
+// v0.21.347 (E4025-1): the squad a copy joins when the host says it fights the players and our game doesn't: one of a hostile faction, of the
+// copy's own level and a combat squad if there is one, the one with the most members. The game's own way (BioSeqAct_AddToParty): ChangeSquads
+static bool JoinHostileLE1(APawn* pawn, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = (pawn && eb.IsA(pawn, "BioPawn")) ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
+    UObject* si = (beh && eb.IsA(beh, "BioEpicPawnBehavior")) ? Field<UObject*>(beh, EpicBehavior_SquadInterface) : nullptr;
+    if (!si || !eb.IsLiveObject(si) || !eb.IsA(si, "BioPawnSquadInterface")) { how = "no squad interface"; return false; }
+    UClass* cls = eb.FindClass("BioBaseSquad");
+    TArray<UObject*>* objs = eb.GObjects();
+    UObject* wi = eb.WorldInfo();
+    UObject* was = Field<UObject*>(beh, EpicBehavior_Squad);
+    UObject* best = nullptr;
+    int bestScore = -1;
+    for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || o == was || !eb.IsA(o, cls) || eb.IsPendingKill(o) || eb.IsA(o, "BioPlayerSquad") || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != wi) continue;
+        UObject* faction = Field<UObject*>(o, BioBaseSquad_SquadFaction);
+        if (!faction || !eb.IsLiveObject(faction) || strncmp(eb.Name(faction), "BioFaction_Hostile", 18) != 0) continue;
+        const int members = std::max(0, std::min(99, Field<TArray<uint8_t>>(o, BioBaseSquad_Members).Count));
+        const int score = (Field<UObject*>(o, Object_Outer) == Field<UObject*>(pawn, Object_Outer) ? 1000 : 0) + (eb.IsA(o, "BioSquadCombat") ? 500 : 0) + members;
+        if (score > bestScore) { bestScore = score; best = o; }
+    }
+    if (!best) { how = "no squad of a hostile faction here"; return false; }
+    Parms::ObjectReturn cs{ best };
+    const bool ok = eb.Call(si, "ChangeSquads", "BioPawnSquadInterface", &cs);
+    how = std::string(ok ? "from " : "ChangeSquads FAILED, from ") + (was && eb.IsLiveObject(was) ? eb.NameWithNumber(was) : std::string("no squad")) + " to " +
+          eb.NameWithNumber(best) + " (" + eb.FNameToString(eb.TagOf(static_cast<AActor*>(best))) + ", " + eb.Name(Field<UObject*>(best, BioBaseSquad_SquadFaction)) + ")";
+    return ok;
+}
 // v0.20.68 (000874: copies on BioSquadCombat_6 (BioFaction_Hostile1) still showed "Geth Trooper / Talk"): what decides it, side by side
 static std::string StandInDescribeLE1(APawn* pawn) {
     EngineBridge& eb = EngineBridge::Get();
@@ -356,7 +388,7 @@ static std::string StandInDescribeLE1(APawn* pawn) {
            (c ? eb.Name(eb.ClassOf(c)) : "none") + "; actor type " + (type ? eb.FullPath(type, 8) : std::string("none")) + "; tag " +
            eb.FNameToString(eb.TagOf(pawn));
 }
-static const StandInSupport kStandInLE1{ &StandInSideLE1, &StandInJoinLE1, &StandInDescribeLE1 };
+static const StandInSupport kStandInLE1{ &StandInSideLE1, &StandInJoinLE1, &JoinHostileLE1, &StandInDescribeLE1 };
 static const bool s_standInRegistered = (RegisterStandInSupport(&kStandInLE1), true);
 
 static UObject* PlayerBehavior() {
@@ -1866,10 +1898,62 @@ std::string FireStateLE1(APawn* pawn) {
     Parms::BoolReturn can{}, firing{};
     if (pawn) { eb.Call(pawn, "CanFireWeapon", "BioPawn", &can); eb.Call(pawn, "IsFiring", "BioPawn", &firing); }
     UObject* w = pawn ? Field<UObject*>(pawn, Pawn_Weapon) : nullptr;
-    snprintf(b, sizeof(b), "bFire %d, action state %d, weapon %s, CanFireWeapon %s, IsFiring %s", pc ? Field<uint8_t>(pc, Controller_bFire) : -1,
+    snprintf(b, sizeof(b), "bFire %d, action state %d, weapon %s, port arms %s, CanFireWeapon %s, IsFiring %s", pc ? Field<uint8_t>(pc, Controller_bFire) : -1,
              beh ? Field<uint8_t>(beh, PawnBehavior_ActionState) : -1, w && eb.IsLiveObject(w) ? eb.NameWithNumber(w).c_str() : "none",
+             pawn && eb.IsA(pawn, "BioPawn") && (Field<uint32_t>(pawn, BioPawn_CoverFlags) & BioPawn_bInPortArms) ? "yes" : "no",
              can.ReturnValue ? "yes" : "no", firing.ReturnValue ? "yes" : "no");
     return b;
+}
+// v0.21.333 (me1-qa 003878, 003884, 003903: the client's Kaidan couldn't fire near Jenkins, 'CanFireWeapon no' at all 11 tries; the stills
+// show Shepard close in front of him and his gun raised): the game's port arms update (exe +0xaa31xx) raises a pawn's weapon while its squad's
+// leader stands within 200 units and in front (dot of facing over 0.7), and CanFireWeapon (+0xa974d0) refuses while bInPortArms is set. Meant for AI
+// squadmates; the leader himself is left out, so the host never has it. While the leader stands so to the squadmate we play, our pawn's
+// bCanUsePortArms is off (the update then lowers the weapon itself); it comes back once he doesn't, so the raise at a wall stays.
+// v0.21.349 (E4046-1, me1-qa 004046: on the host's screen Kaidan's gun pointed up beside his helmet while his player aimed and fired, Shepard 199
+// units ahead; 'port arms no' on the client): the same for every squadmate a player controls, on every screen, not only our own on ours.
+static void PossessedPortArmsTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    static std::unordered_set<APawn*> s_off;   // whose bCanUsePortArms we took
+    static uint64_t s_epoch = 0;
+    static int s_logs = 0;
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_off.clear(); }
+    APawn* own = eb.PlayerPawn();
+    std::vector<APawn*> players;
+    if (NetManager::Get().IsActive()) {
+        if (own && NetManager::Get().IsClient()) players.push_back(own);
+        for (APawn* p : SquadMembers()) if (p != own && PortSquad::Get().IsPlayerPawn(p)) players.push_back(p);
+    }
+    std::unordered_set<APawn*> near200;
+    for (APawn* pawn : players) {
+        if (!eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) continue;
+        UObject* beh = PawnBehaviorOf(pawn);
+        UObject* squad = beh ? Field<UObject*>(beh, EpicBehavior_Squad) : nullptr;
+        Parms::ObjectReturn l{ nullptr };
+        if (squad && eb.IsLiveObject(squad)) eb.Call(squad, "GetSquadLeader", "BioBaseSquad", &l);
+        UObject* leader = static_cast<UObject*>(l.ReturnValue);
+        if (!leader || leader == pawn || !eb.IsLiveObject(leader) || !eb.IsA(leader, "Pawn")) continue;
+        const FVector a = Field<FVector>(pawn, Actor_Location), b = Field<FVector>(leader, Actor_Location);
+        const float dx = b.X - a.X, dy = b.Y - a.Y, dz = b.Z - a.Z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float yaw = static_cast<float>(Field<FRotator>(pawn, Actor_Rotation).Yaw) * 3.14159265f / 32768.0f;
+        const bool on = s_off.count(pawn) != 0;   // a little wider than the game's own test, wider still once off
+        if (dist >= (on ? 260.0f : 220.0f) || (dx * std::cos(yaw) + dy * std::sin(yaw)) <= (on ? 0.5f : 0.6f) * dist) continue;
+        near200.insert(pawn);
+        if (on) continue;
+        uint32_t& flags = Field<uint32_t>(pawn, BioPawn_CoverFlags);
+        if (!(flags & BioPawn_bCanUsePortArms)) continue;   // off for another reason: not ours to give back
+        const bool was = (flags & BioPawn_bInPortArms) != 0;
+        flags &= ~BioPawn_bCanUsePortArms;
+        s_off.insert(pawn);
+        if (s_logs < 20 && ++s_logs)
+            Log("PortGameLE1: the squad leader stands " + std::to_string(static_cast<int>(dist)) + " units in front of " + eb.NameWithNumber(pawn) + ": " +
+                (pawn == own ? "our" : "its player's") + " weapon isn't raised for him (it was " + (was ? "raised" : "not raised") + ")");
+    }
+    for (auto it = s_off.begin(); it != s_off.end();) {
+        if (near200.count(*it)) { ++it; continue; }
+        if (eb.IsLiveObject(*it) && eb.IsA(*it, "BioPawn")) Field<uint32_t>(*it, BioPawn_CoverFlags) |= BioPawn_bCanUsePortArms;
+        it = s_off.erase(it);
+    }
 }
 static void PossessedDrawTick() {
     EngineBridge& eb = EngineBridge::Get();
@@ -2458,7 +2542,7 @@ static void PossessedGrenadeTick() {
     GrenadeLE1::RequestThrow("grenade key");
 }
 
-void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedPortArmsTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

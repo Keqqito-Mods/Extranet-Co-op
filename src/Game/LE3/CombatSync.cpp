@@ -13,6 +13,7 @@
 #include "PuppetFx.hpp"
 #include "SquadUpgrade.hpp"
 #include "GameState.hpp"
+#include "ShieldLayers.hpp"
 #include "SquadManager.hpp"
 #include "WorldSync.hpp"
 
@@ -542,6 +543,47 @@ void CombatSync::RestoreDamageScale() {
     m_aiHaveWritten = false;
 }
 
+// v0.21.152 (003815: a drop pod's three enemies stayed hidden on the host for the rest of the run). The game hides a spawned enemy and
+// shows it when its AI runs the entrance command (SFXGame.txt BioPawn.PlaySpawnEntrance, SFXAICmd_CustomAction): log what its AI does.
+void CombatSync::WatchHostHidden(uint32_t id, APawn* pawn, bool hidden) {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (m_hostHiddenEpoch != eb.WorldEpoch()) { m_hostHiddenEpoch = eb.WorldEpoch(); m_hostHidden.clear(); m_hostHiddenLogs = 0; }
+    auto it = m_hostHidden.find(id);
+    if (!hidden) {
+        if (it == m_hostHidden.end()) return;
+        if (it->second.logged) Log("CombatSync: our enemy " + eb.NameWithNumber(pawn) + " (" + std::to_string(id) + ") is no longer hidden, after " +
+                                   std::to_string(static_cast<int>((now - it->second.sinceMs) / 1000.0)) + " s");
+        m_hostHidden.erase(it);
+        return;
+    }
+    if (it == m_hostHidden.end()) { m_hostHidden[id] = HiddenHere{ now, false }; return; }
+    if (it->second.logged || now - it->second.sinceMs < 5000.0 || m_hostHiddenLogs >= 20) return;
+    it->second.logged = true;
+    ++m_hostHiddenLogs;
+    std::string ai = "no controller";
+    AController* c = eb.ControllerOf(pawn);
+    if (c && eb.IsA(c, "SFXAI_NativeBase")) {
+        char fl[32];
+        snprintf(fl, sizeof(fl), "0x%X", static_cast<unsigned>(Field<int32_t>(c, SFXAINative_EnabledFlags)));
+        ai = std::string(eb.Name(eb.ClassOf(c))) + ", off flags " + fl + ", commands";
+        UObject* cmd = Field<UObject*>(c, GameAIController_CommandList);
+        if (!cmd) ai += " none";
+        for (int k = 0; cmd && k < 6 && IsValidReadPtr(cmd, GameAICommand_ChildCommand + 8); ++k) {
+            ai += std::string(k ? " > " : " ") + eb.Name(eb.ClassOf(cmd));
+            cmd = Field<UObject*>(cmd, GameAICommand_ChildCommand);
+        }
+        if (UObject* f = Field<UObject*>(c, BioAiController_SpawnFactory)) ai += ", from " + eb.FullPath(f);
+    } else if (c) {
+        ai = std::string(eb.Name(eb.ClassOf(c)));
+    }
+    const FVector l = eb.Location(pawn);
+    char at[80];
+    snprintf(at, sizeof(at), " at (%.0f, %.0f, %.0f)", l.X, l.Y, l.Z);
+    Log("CombatSync: our enemy " + eb.NameWithNumber(pawn) + " (" + std::to_string(id) + ")" + at + " has been hidden here for 5 s: custom action " +
+        std::to_string(Field<int32_t>(pawn, BioPawn_CurrentCustomAction)) + ", AI " + ai);
+}
+
 void CombatSync::SendSnapshot(double now) {
     EngineBridge& eb = EngineBridge::Get();
     auto index = BuildLocalIndex();
@@ -612,6 +654,7 @@ void CombatSync::SendSnapshot(double now) {
         if (eb.IsDead(pawn) || eb.IsDownOrDead(pawn)) e.flags |= EnemyFlags::Dead;
         if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;   // v0.7.0 item 20
         if (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;       // v0.21.139 (003650)
+        WatchHostHidden(id, pawn, (e.flags & EnemyFlags::Hidden) && !(e.flags & EnemyFlags::Dead));     // v0.21.152
         entries.push_back(e);
     }
     m_stats.tracked = static_cast<int>(entries.size());
@@ -677,6 +720,17 @@ void CombatSync::SendPowerLists(bool force) {
     }
 }
 
+// v0.21.174 (me3-qa 004063; ME2's v0.19.94): a co-op player's hit is written into the shield and health fields here, so the
+// SFXShield_Base.ApplyDamage (SFXGame.txt #46736) that restarts the refill delay never ran. Below MaxEnemyShieldRecharge (30% for that
+// Centurion) the shield's Tick refilled it between two shots: a burst of 7 hits of 13 took 36 instead of 91. Restarted the game's way, on
+// every shield and for a hit on health too, as SFXInventoryManager.ProcessDamage does. Returns the longest delay now running, -1 none.
+static float RestartShieldRefillDelay(EngineBridge& eb, APawn* victim) {
+    float longest = -1.0f;
+    for (UObject* shield : ShieldLayers(eb, victim))
+        if (eb.Call(shield, "ResetShieldRegenTimer", "SFXShield_Base", nullptr)) longest = std::max(longest, Field<float>(shield, Shield_RegenTimer));
+    return longest;
+}
+
 void CombatSync::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
     if (slot == 0 || slot >= kMaxPlayers) return;
     if (!std::isfinite(p.healthDamage) || !std::isfinite(p.shieldDamage)) return;
@@ -703,12 +757,14 @@ void CombatSync::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
     APawn* instigator = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
 
     const float newH = h - dh;
+    float refillDelay = -1.0f;
     if (p.lethal || newH <= kDamageEpsilon) {
         // Kill through the normal damage path so XP, Kismet death events and reactions fire.
         eb.ApplyDamage(victim, h + std::max(s, 0.0f) + 1000.0f, instigator);
     } else {
         if (ds > 0 && s >= 0) eb.SetShields(victim, std::max(0.0f, s - ds));
         if (dh > 0) eb.SetHealth(victim, newH);
+        if (dh + ds > 0) refillDelay = RestartShieldRefillDelay(eb, victim);   // v0.21.174
         // v0.18.6 (WORKLIST_2026-10-21 T7.5, d14): health set directly plays no hit reaction; the enemy reacts the game's
         // way (BioPawn.RequestReaction: light, or the shield breach when its shields just broke), at most every 0.6 s, and
         // the reaction reaches every client with the next snapshot (EnemyReaction).
@@ -728,7 +784,11 @@ void CombatSync::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
         char line[220];
         snprintf(line, sizeof(line), "CombatSync: damage report from %s applied to %s: -%.0f health -%.0f shields (was %.0f/%.0f)%s",
                  who.c_str(), eb.NameWithNumber(victim).c_str(), dh, ds, h, s, (p.lethal || newH <= kDamageEpsilon) ? ", killed" : "");
-        Log(line);
+        if (refillDelay >= 0.0f) {
+            char more[64];
+            snprintf(more, sizeof(more), ", its shield refills in %.1f s at the soonest", refillDelay);
+            Log(std::string(line) + more);
+        } else Log(line);
     }
 }
 
@@ -786,7 +846,7 @@ void CombatSync::HandlePowerRequest(uint8_t slot, const PowerCastRequestPacket& 
 
     APawn* comp = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
     if (!comp) return reply(false, "Your companion is not in this mission");
-    if (eb.IsDead(comp)) return reply(false, "You are down");
+    if (eb.IsDownOrDead(comp)) return reply(false, "You are down");   // v0.21.165: IsDownOrDead (was IsDead)
     UObject* pc = eb.PC();
     if (!pc || !eb.IsA(pc, "BioPlayerController")) return reply(false, "Host controller unavailable");
 
@@ -1043,7 +1103,8 @@ void CombatSync::ClientTick(double now) {
         // 'hidden host=0 client=1'): the game keeps a dropped enemy hidden until its own scene shows it, and our copy of that
         // scene may never. A matched enemy hidden here (not by us) while the host's is shown is shown after 3 s (ME2's rule,
         // PortCombat v0.21.126)
-        if (!r.dead && !r.hidden && !eb.IsDead(pawn) && !SquadManager::Get().IsPartyPawn(pawn) &&
+        // v0.21.173: not in our own photo mode (14), whose "hide enemies" it undid after 3 s
+        if (!r.dead && !r.hidden && !eb.IsDead(pawn) && !SquadManager::Get().IsPartyPawn(pawn) && eb.CurrentGameMode() != 14 &&
             (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden)) {
             if (r.hiddenHereMs == 0) r.hiddenHereMs = now;
             else if (now - r.hiddenHereMs > 3000.0) {
@@ -1143,7 +1204,19 @@ void CombatSync::ClientTick(double now) {
             // Snap to the host's numbers (shield regen, other players' damage, etc.).
             const float targetH = std::max(1.0f, r.health);
             if (h < 0 || std::fabs(h - targetH) > kDamageEpsilon) eb.SetHealth(pawn, targetH);
-            if (r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon)) eb.SetShields(pawn, r.shields);
+            if (r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon)) {
+                eb.SetShields(pawn, r.shields);
+                // v0.21.177 (E4078-1, me3-qa 004078: "-205 shields" with nobody shooting): a copy that is refilling and is lifted past its
+                // refill mark is cut back to the mark by its own next tick, which read as our hit. Its refill waits its delay again
+                if (r.shields > sh + kDamageEpsilon) {
+                    for (UObject* shield : ShieldLayers(eb, pawn)) {
+                        const float share = Field<float>(shield, Shield_MaxEnemyRecharge);
+                        if (share <= 0.0f || Field<float>(shield, Shield_CurrentShields) <= share * Field<float>(shield, Shield_MaxShieldsValue)) continue;
+                        RestartShieldRefillDelay(eb, pawn);
+                        break;
+                    }
+                }
+            }
             // v0.18.15 (WORKLIST_2026-10-25 L5, the cable cars: "-1 health" reports for six stand-ins every 0.11 s, applied on the
             // host each time): a snap that can't take (a copy whose max health is below the host's health) left a gap that read
             // as our damage on the next check. The baseline is what the copy really has after the snap.
@@ -1222,6 +1295,11 @@ bool CombatSync::CastOwnPower(const FNameRaw& power, const std::string& label, c
     APawn* me = SquadManager::Get().PossessedPawn();
     UObject* pc = eb.PC();
     if (!me || !pc || !eb.IsA(pc, "BioPlayerController")) { m_lastPowerResult = "No controlled squadmate"; return false; }
+    if (SquadManager::Get().DownHere()) {   // v0.21.165 (E3955-1)
+        m_lastPowerResult = label + ": you are down";
+        Log(std::string("CombatSync: ") + why + " " + m_lastPowerResult);
+        return false;
+    }
     Parms::SquadOrderUsePower o{};
     o.nmPower = power;
     o.pPawn = me;
@@ -1437,6 +1515,19 @@ void CombatSync::PowerCastWatch(double now) {
     }
     const int castId = quick > 0 ? quick : cur;
     if (castId <= 0) return;
+    // v0.21.165 (E3955-1, me3-qa 003955: the game's own quick power key cast Singularity while we were down; the host refused it, so
+    // it ran on our screen only): the game starts it natively, so it is broken off here, a frame later and before its release
+    if (SquadManager::Get().DownHere()) {
+        bool cut = false;
+        Parms::GetCurrentCustomAction g{};
+        if (quick <= 0 && eb.Call(me, "GetCurrentCustomAction", "BioPawn", &g) && g.ReturnValue && g.pAction) {
+            uint32_t none[2] = { 0u, 0u };
+            cut = eb.Call(static_cast<UObject*>(g.pAction), "InterruptThisCustomAction", "BioCustomAction", none);
+        }
+        Log("CombatSync: we are down: our cast of power id " + std::to_string(castId) + (cut ? " broken off" : " was already over") + "; not sent to the host (custom action now " +
+            std::to_string(Field<int32_t>(me, BioPawn_CurrentCustomAction)) + ")");
+        return;
+    }
     UObject* pm = Field<UObject*>(me, BioPawn_PowerManager);
     if (!pm) return;
     auto& powers = Field<TArray<UObject*>>(pm, PowerManager_Powers);

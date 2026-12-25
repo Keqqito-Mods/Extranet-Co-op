@@ -181,6 +181,28 @@ private:
     void BlackScreenTick(double now);
     UObject* m_blackScreen = nullptr;
     double m_blackScanMs = 0;
+    bool m_hostNoSceneCam = false;       // v0.21.158 (E3910-1): the host's scene has no camera of its own right now (a movie plays)
+    double m_ownSceneCamMs = 0;          // since when our own scene's camera stands in for it
+    int m_ownSceneCamLogs = 0;
+    // v0.21.161 (E3934-1): the host's unload of a level whose cutscene still plays here waits, kSceneLevelHoldMs at most
+    struct SceneHold { double sinceMs = 0, lastMs = 0; };
+    std::unordered_map<std::string, SceneHold> m_sceneHolds;
+    static constexpr double kSceneLevelHoldMs = 10000.0;
+    double m_leftCineMs = 0;             // since when our cinematic mode is on with no scene left on any screen
+    // v0.21.166 (E3956-1): client: the streaming state names the host has had on in this world, and when its first list came
+    std::unordered_set<std::string> m_hostNamedStates;
+    uint64_t m_hostNamedEpoch = 0;
+    double m_hostNamedSinceMs = 0;
+    static constexpr double kHostBehindMs = 30000.0;
+    // v0.21.162 (E3934-1): a level went while its cutscene still played here: what the scene would have undone at its end is undone
+    // by us once the host's scene is over (cinematic mode off, the squad active again)
+    void NoteLevelUnloaded(const std::string& level, const char* who, bool gone = true);
+    int ShowSquadAfterCut();             // how many were still hidden
+    double m_sceneCutMs = 0;
+    bool m_sceneCutSquad = false;
+    std::string m_sceneCutLevel;
+    static constexpr double kSceneCutKeepMs = 20000.0;    // after the host's scene ended (v0.21.163; it was: after the unload)
+    static constexpr double kSceneCutMaxMs = 180000.0;    // v0.21.163: after the unload
     bool m_hostBlack = false;
     // v0.21.15 (A1 hardening): a mission scene of the host's that isn't running here, only mirrored by its camera: our combat
     // HUD and our own Shepard are hidden, and given back when the mirror ends (only what we changed)

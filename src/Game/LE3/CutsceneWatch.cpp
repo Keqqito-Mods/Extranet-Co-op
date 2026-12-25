@@ -219,8 +219,14 @@ void CutsceneWatch::Report(Op& o, bool inScene) {
     EngineBridge& eb = EngineBridge::Get();
     const int32_t c = Field<int32_t>(o.op, SeqOp_ActivateCount);
     if (c == o.lastCount) return;
+    const int ran = c - o.lastCount;
     o.lastCount = c;
     const double now = EngineBridge::NowMs();
+    if (ran > 0 && o.interp && NetManager::Get().IsClient() && eb.InMission() && IsCinematic(o)) {   // v0.21.168
+        SceneRuns& r = m_sceneRuns[Fnv1a32(eb.FullPath(o.op, 12).c_str())];
+        r.here += ran;
+        r.lastHereMs = now;
+    }
     o.lastRunMs = now;                                                                                                    // v0.18.0
     NetManager& net = NetManager::Get();
     if (net.IsHost() && net.ConnectedClientCount() > 0) {
@@ -233,6 +239,8 @@ void CutsceneWatch::Report(Op& o, bool inScene) {
             if (m_rebinds.size() < 16) m_rebinds.push_back(Rebind{ o.op, now + 1000.0, 2 });                            // v0.18.24 (O1)
         }
     }
+    if (net.IsClient() && o.interp && eb.InMission() && IsCinematic(o)) NoteLateScene(o, now);                             // v0.21.160
+    if (net.IsClient() && o.interp && eb.InMission() && IsCinematic(o)) NoteAheadScene(o, now);                            // v0.21.169
     if (net.IsClient() && (o.interp || o.attach)) GuardPossessed(o);                                                      // v0.17.0
 
     if (net.IsClient() && o.toggle && !m_hostOpInput.empty()) RevertOwnToggle(o, now);                                    // v0.18.6 (T8.3)
@@ -290,6 +298,12 @@ void CutsceneWatch::Tick() {
         m_quietLogged = false;
         m_starts.clear();
         m_hostStartMs.clear();                     // v0.18.4 (S3.3)
+        m_late = LateScene{};                      // v0.21.160
+        m_sceneRuns.clear();                       // v0.21.168
+        m_ahead = AheadScene{};                    // v0.21.169
+        m_aheadBodyUntilMs.clear();                // v0.21.170
+        m_sceneLevelMs.clear();                    // v0.21.161
+        m_levelGoneMs.clear(); m_setActiveMs.clear();   // v0.21.162
         m_loops.clear();                           // v0.18.4 (S3.4)
         m_hostOpInput.clear();                     // v0.18.6 (T8.3)
         m_opStates.clear();                        // v0.18.15 (L9, L11)
@@ -325,6 +339,7 @@ void CutsceneWatch::Tick() {
     if (net.IsHost() && hub) HostUseKeyTick(now);   // v0.18.31 (D1): every frame (a press is shorter than the poll)
     if (now < m_nextPollMs) return;
     m_nextPollMs = now + kPollMs;
+    LateSceneOver();                                // v0.21.167
     WorldSync& ws = WorldSync::Get();
     const bool inScene = ws.LocalCinematic() || (net.IsClient() && (ws.HostInCinematic() || ws.RemoteDialogue().active));
     if (!hub) GameOverWatch(now);   // v0.18.0 (P5.1); v0.18.21 (S2): clients too (their own game over is taken down)
@@ -359,6 +374,7 @@ void CutsceneWatch::Tick() {
     }
     if (net.IsHost() && !hub) HostConvFallbackTick(now);   // v0.21.12 (A1): after the sends above
     for (auto& o : m_ops) if (Alive(o)) Report(o, inScene);
+    if (net.IsClient() && !hub) for (auto& o : m_ops) if (o.interp && Alive(o)) NoteScenePlaying(o, now);   // v0.21.161
     if (net.IsClient() && SquadManager::Get().PossessedPawn()) UnbindRides(SquadManager::Get().PossessedPawn());   // v0.18.6 (T4.4)
     if (!m_rideChecks.empty()) RideCheckTick(now);  // v0.18.15 (L10)
     if (net.IsClient()) ClientApplyOpStarts(now);   // v0.17.0
@@ -622,6 +638,11 @@ void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
     if (ps.kind == static_cast<uint8_t>(KismetOpKind::Op) && ps.input != kOpInputUnknown)   // v0.18.6 (T8.3)
         m_hostOpInput[ps.hash] = HostOpState{ ps.input, ps.arrivedMs, ps.hostCount };
     m_hostStartMs[ps.hash] = ps.arrivedMs;          // v0.18.4 (S3.3)
+    if (ps.kind == static_cast<uint8_t>(KismetOpKind::Matinee)) ++m_sceneRuns[ps.hash].host;   // v0.21.168
+    // v0.21.169: the host started it right after us: no lead worth a camera of its own
+    if (m_ahead.op && ps.hash == m_ahead.hash && ps.arrivedMs - m_ahead.startMs < kLateSceneMs) m_ahead = AheadScene{};
+    if (m_late.op && ps.kind == static_cast<uint8_t>(KismetOpKind::Matinee) && ps.hash != m_late.hash && m_late.otherSinceMs <= 0)
+        m_late.otherSinceMs = ps.arrivedMs;          // v0.21.160: the host is at another cutscene
     ArmPull(ps.path, ps.arrivedMs, false);           // v0.21.2: the host went through an airlock or decontamination
     m_starts.push_back(ps);
     if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
@@ -680,6 +701,30 @@ UObject* CutsceneWatch::StartedOpLeadingTo(UObject* op, double now, bool* fromEv
         if (ChainReaches(evt, op)) { if (fromEvent) *fromEvent = true; return evt; }
     }
     return nullptr;
+}
+
+void CutsceneWatch::ChainWontRun(UObject* evt, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    m_ourStartMs.erase(evt);   // it started nothing here
+    for (PendingStart& ps : m_starts) {
+        if (!evt || ps.chainFrom != evt || now >= ps.chainWaitUntilMs || !ps.op || !eb.IsLiveObject(ps.op) || eb.IsPendingKill(ps.op)) continue;
+        UObject* other = nullptr;
+        for (const auto& st : m_ourStartMs) {
+            UObject* root = st.first;
+            if (!root || root == ps.op || now - st.second > kChainWaitMs || !eb.IsLiveObject(root) || eb.IsPendingKill(root)) continue;
+            if (ChainReaches(root, ps.op)) { other = root; break; }
+        }
+        if (!other)
+            for (UObject* w : KismetSync::Get().WaitingHostEvents())
+                if (w && w != evt && w != ps.op && eb.IsLiveObject(w) && !eb.IsPendingKill(w) && ChainReaches(w, ps.op)) { other = w; break; }
+        if (m_chainWaitLogs < 40) {
+            ++m_chainWaitLogs;
+            Log("CutsceneWatch: the host's start of " + ps.path + ": " + eb.NameWithNumber(evt) + "'s chain won't run here; " +
+                (other ? "still waiting, " + eb.NameWithNumber(other) + " leads to it too"
+                       : "no longer waiting for it (" + std::to_string(static_cast<int>(ps.chainWaitUntilMs - now)) + " ms saved)"));
+        }
+        if (!other) ps.chainWaitUntilMs = now;
+    }
 }
 
 UObject* CutsceneWatch::StartedHereFrom(UObject* root, double now, double withinMs) {
@@ -758,6 +803,12 @@ bool CutsceneWatch::ChainReaches(UObject* root, UObject* op) {
 }
 
 void CutsceneWatch::ClientApplyOpStarts(double now) {
+    const double hubFight = SquadManager::Get().HubFightSinceMs();   // v0.21.178 (E4117-1): see KismetSync::ClientApplyPending
+    if (hubFight > 0 && hubFight != m_hubFightDropped && EngineBridge::Get().InMission()) {
+        m_hubFightDropped = hubFight;
+        if (!m_starts.empty()) Log("CutsceneWatch: " + std::to_string(m_starts.size()) + " host op starts from before we joined the fight here dropped");
+        m_starts.clear();
+    }
     if (m_starts.empty()) return;
     EngineBridge& eb = EngineBridge::Get();
     WorldSync& ws = WorldSync::Get();
@@ -798,6 +849,19 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
                     ++m_asOftenLogs;
                     Log(std::string("CutsceneWatch: the host's op ") + ps.path + ": our own Kismet already ran it as often (here " + std::to_string(ours) +
                         ", host " + std::to_string(ps.hostCount) + "); not started again");
+                }
+                // v0.21.168 (E3969-1, me3-qa 003969: the client, 18 s ahead, had played the shuttle's last four shots; its level was
+                // dropped and put back, the new ops had ActivateCount 0, and each host start played its shot again over Grunt's scene)
+                auto sr = m_sceneRuns.find(ps.hash);
+                if (!ps.ranAsOften && ps.countAtArrival == 0 && sr != m_sceneRuns.end() && ps.kind == static_cast<uint8_t>(KismetOpKind::Matinee) &&
+                    sr->second.here > 0 && sr->second.here >= sr->second.host && ps.arrivedMs - sr->second.lastHereMs < kSceneRunsMs) {
+                    ps.ranAsOften = true;
+                    if (m_asOftenLogs < 30) {
+                        ++m_asOftenLogs;
+                        Log("CutsceneWatch: the host's cutscene " + ps.path + ": it ran here " + std::to_string(static_cast<int>((ps.arrivedMs - sr->second.lastHereMs) / 1000)) +
+                            " s ago, before its level reloaded (runs here " + std::to_string(sr->second.here) + ", host's starts " +
+                            std::to_string(sr->second.host) + "); not started again");
+                    }
                 }
             }
         }
@@ -893,6 +957,7 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
             bool fromEvent = false;
             if (UObject* from = StartedOpLeadingTo(ps.op, now, &fromEvent)) {
                 ps.chainWaitUntilMs = now + kChainWaitMs;
+                ps.chainFrom = from;
                 if (m_chainWaitLogs < 40) {
                     ++m_chainWaitLogs;
                     Log(std::string("CutsceneWatch: the host's ") + kind + " " + ps.path + ": not started here yet, " + eb.NameWithNumber(from) +
@@ -1085,6 +1150,268 @@ void CutsceneWatch::LinkObjects(UObject* op, const char* desc, std::vector<UObje
             if (eb.IsA(var, "SeqVar_Object"))
                 if (UObject* obj = Field<UObject*>(var, SeqVarObject_ObjValue)) out.push_back(obj);
         }
+    }
+}
+
+// v0.21.160 (E3932-1, me3-qa 003932: the first 8 s of Cit004's end scene showed empty scenery on the client): our copy of a host
+// cutscene starts 0.6-1.5 s after the host's, while the picture came from the host's live camera, so after each cut the camera was
+// at the next shot and the actors still at the last one. A copy that started late plays with its own camera until it ends.
+void CutsceneWatch::NoteLateScene(Op& o, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) return;
+    const std::string path = eb.FullPath(o.op, 12);
+    const uint32_t hash = Fnv1a32(path.c_str());
+    auto h = m_hostStartMs.find(hash);
+    if (h == m_hostStartMs.end()) return;             // the host's start hasn't come: we are not behind
+    const double lag = now - h->second;
+    if (lag < kLateSceneMs || lag > kLateSceneMaxMs) return;
+    if (m_late.op) EndLateScene("another scene of ours started late");
+    m_late = LateScene{};
+    m_late.op = o.op; m_late.hash = hash; m_late.epoch = eb.WorldEpoch(); m_late.lagMs = lag;
+    m_late.talk = path.find("Node_Data_Sequence") != std::string::npos;
+    if (LateLog(m_late.talk)) Log("CutsceneWatch: our " + path + " started " + std::to_string(static_cast<int>(lag)) + " ms after the host's; it plays with its own camera here");
+}
+
+void CutsceneWatch::EndLateScene(const char* why) {
+    if (m_late.op && LateLog(m_late.talk))
+        Log(std::string("CutsceneWatch: our late scene's own camera is over (") + why + (m_late.used ? ")" : "; it was never used)"));
+    m_late = LateScene{};
+}
+
+static std::string LowerLevel(std::string s) {
+    s = s.substr(0, s.find('.'));
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+void CutsceneWatch::NoteScenePlaying(Op& o, double now) {
+    const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+    if (!(f & Interp_bIsPlaying) || (f & (Interp_bPaused | Interp_bLooping)) || !IsCinematic(o)) return;
+    const std::string level = LowerLevel(EngineBridge::Get().FullPath(o.op, 12));
+    auto gone = m_levelGoneMs.find(level);
+    if (gone != m_levelGoneMs.end() && now - gone->second < 5000.0) return;   // v0.21.162
+    m_sceneLevelMs[level] = now;
+}
+
+void CutsceneWatch::NoteSetActive(UObject* op) {
+    m_setActiveMs[LowerLevel(EngineBridge::Get().FullPath(op, 12))] = EngineBridge::NowMs();
+}
+
+bool CutsceneWatch::SceneCutByUnload(const std::string& name, double now, bool gone, bool& squadOff, std::string& state) {
+    const std::string level = LowerLevel(name);
+    auto it = m_sceneLevelMs.find(level);
+    if (it == m_sceneLevelMs.end()) return false;
+    const bool cut = now - it->second < 700.0;       // Tick polls every 200 ms, the level scan every 250 ms
+    if (gone) m_sceneLevelMs.erase(it);
+    if (!cut) return false;
+    if (gone) m_levelGoneMs[level] = now;
+    int playing = 0, ended = 0;
+    for (auto& o : m_ops) {
+        if (!o.interp || !Alive(o) || LowerLevel(EngineBridge::Get().FullPath(o.op, 12)) != level || !IsCinematic(o)) continue;
+        const uint32_t f = Field<uint32_t>(o.op, Interp_Flags);
+        if (f & Interp_bLooping) continue;
+        ++(f & Interp_bIsPlaying ? playing : ended);
+    }
+    state = playing ? "still marked as playing" : ended ? "not playing any more" : "gone already";
+    auto a = m_setActiveMs.find(level);
+    squadOff = a != m_setActiveMs.end() && now - a->second < 600000.0;
+    return true;
+}
+
+bool CutsceneWatch::SceneOfLevelRuns(const std::string& level, double now) const {
+    if (!level.empty()) {
+        auto it = m_sceneLevelMs.find(LowerLevel(level));
+        return it != m_sceneLevelMs.end() && now - it->second < 1500.0;
+    }
+    for (const auto& kv : m_sceneLevelMs) if (now - kv.second < 1500.0) return true;
+    return false;
+}
+
+// v0.21.167 (me3-qa 003964: no "own camera is over" line; the camera check stops asking once the host's scene is over): Tick asks too
+bool CutsceneWatch::LateSceneOver() {
+    if (!m_late.op) return true;
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_late.epoch != eb.WorldEpoch() || !eb.IsLiveObject(m_late.op) || !eb.IsA(m_late.op, "SeqAct_Interp")) { EndLateScene("its level is gone"); return true; }
+    if (!(Field<uint32_t>(m_late.op, Interp_Flags) & Interp_bIsPlaying)) { EndLateScene("it ended"); return true; }
+    // the host has been at another cutscene for longer than we are behind: ours should have ended
+    if (m_late.otherSinceMs > 0 && EngineBridge::NowMs() - m_late.otherSinceMs > m_late.lagMs + 2000.0) { EndLateScene("the host is at another cutscene"); return true; }
+    return false;
+}
+
+bool CutsceneWatch::SceneHasActor(UObject* interp, UObject* actor) {
+    auto& groups = Field<TArray<UObject*>>(interp, Interp_GroupInst);
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 64); ++i) {
+        UObject* gi = groups.Data[i];
+        if (gi && IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) && Field<UObject*>(gi, InterpGroupInst_GroupActor) == actor) return true;
+    }
+    return false;
+}
+
+// v0.21.170 (E3978-1, me3-qa 003978: Shepard missing from the client's shots of Grunt's scene): that scene ran 18 s ahead of the host,
+// and our copy of the host's Shepard was moved to the host's place in the middle of it. A body our scene ahead of the host's plays is
+// that scene's to place (and the lent squadmate's), with the same short hold between two shots. Only while the host is in a scene.
+bool CutsceneWatch::AheadSceneHolds(UObject* pawn, double now) {
+    if (!pawn || (!m_ahead.op && m_aheadBodyUntilMs.empty())) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || !WorldSync::Get().HostInCinematic()) { m_aheadBodyUntilMs.clear(); return false; }
+    if (m_ahead.op && m_ahead.epoch == eb.WorldEpoch() && now - m_ahead.startMs < kAheadMaxMs && eb.IsLiveObject(m_ahead.op) &&
+        eb.IsA(m_ahead.op, "SeqAct_Interp") && (Field<uint32_t>(m_ahead.op, Interp_Flags) & Interp_bIsPlaying) && SceneHasActor(m_ahead.op, pawn)) {
+        if (!m_aheadBodyUntilMs.count(pawn) && m_aheadBodyLogs++ < 20)
+            Log("CutsceneWatch: " + eb.NameWithNumber(static_cast<APawn*>(pawn)) + " stays where our scene ahead of the host's puts it");
+        m_aheadBodyUntilMs[pawn] = now + kAheadHoldMs;
+        return true;
+    }
+    auto it = m_aheadBodyUntilMs.find(pawn);
+    if (it == m_aheadBodyUntilMs.end()) return false;
+    if (now < it->second) return true;
+    m_aheadBodyUntilMs.erase(it);
+    if (m_aheadBodyLogs++ < 20) Log("CutsceneWatch: " + eb.NameWithNumber(static_cast<APawn*>(pawn)) + " follows the host again (our scene ahead of its is over)");
+    return false;
+}
+
+// v0.21.169 (E3969-1, me3-qa 003974, 003964, 003971: Grunt's scene on the client under the inside of the shuttle): while the host is
+// in a scene, its camera is put on our view (WorldSync::OnCameraUpdated). A client that loaded faster was one scene ahead, so it saw
+// Grunt's scene through the host's camera, still in the shuttle. Our copy of a scene the host hasn't started yet keeps its own camera,
+// to its end; a short hold covers the cut to the next shot. A second run here, or a scene the host has started before, never counts.
+void CutsceneWatch::NoteAheadScene(Op& o, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!(Field<uint32_t>(o.op, Interp_Flags) & Interp_bIsPlaying)) return;
+    const std::string path = eb.FullPath(o.op, 12);
+    const uint32_t hash = Fnv1a32(path.c_str());
+    auto r = m_sceneRuns.find(hash);
+    if (r == m_sceneRuns.end() || r->second.host != 0 || r->second.here != 1) return;
+    m_ahead = AheadScene{};
+    m_ahead.op = o.op; m_ahead.hash = hash; m_ahead.epoch = eb.WorldEpoch(); m_ahead.startMs = now;
+}
+
+void CutsceneWatch::EndAheadScene(const char* why, double now) {
+    if (m_ahead.used && m_aheadLogs++ < 150) Log(std::string("CutsceneWatch: the camera of our scene ahead of the host's is over (") + why + ")");
+    const double hold = m_ahead.used ? now + kAheadHoldMs : 0;
+    m_ahead = AheadScene{};
+    m_ahead.holdUntilMs = hold;
+}
+
+bool CutsceneWatch::AheadSceneCamera(UObject* vt) {
+    if (!m_ahead.op && m_ahead.holdUntilMs <= 0) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (m_ahead.op) {
+        if (m_ahead.epoch != eb.WorldEpoch()) { m_ahead = AheadScene{}; return false; }
+        if (!eb.IsLiveObject(m_ahead.op) || !eb.IsA(m_ahead.op, "SeqAct_Interp")) EndAheadScene("its level is gone", now);
+        else if (!(Field<uint32_t>(m_ahead.op, Interp_Flags) & Interp_bIsPlaying)) EndAheadScene("it ended", now);
+        else if (now - m_ahead.startMs > kAheadMaxMs) { EndAheadScene("60 s", now); m_ahead.holdUntilMs = 0; }
+    }
+    if (!vt || !eb.IsLiveObject(vt) || eb.IsPendingKill(vt) || !eb.IsA(vt, "CameraActor")) return false;
+    if (!m_ahead.op) {
+        if (now < m_ahead.holdUntilMs) return true;
+        m_ahead.holdUntilMs = 0;
+        return false;
+    }
+    if (!SceneHasActor(m_ahead.op, vt)) return false;
+    if (!m_ahead.used) {
+        m_ahead.used = true;
+        if (m_aheadLogs++ < 150)
+            Log("CutsceneWatch: our " + eb.FullPath(m_ahead.op, 12) + " runs ahead of the host, which hasn't started it; it plays with its own camera here (" + eb.NameWithNumber(vt) + ")");
+    }
+    return true;
+}
+
+bool CutsceneWatch::LateSceneCamera(UObject* vt) {
+    if (AheadSceneCamera(vt)) return true;           // v0.21.169
+    if (LateSceneOver()) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!vt || !eb.IsLiveObject(vt) || eb.IsPendingKill(vt) || !eb.IsA(vt, "CameraActor")) return false;   // a movie, or not cut to its camera yet
+    auto& groups = Field<TArray<UObject*>>(m_late.op, Interp_GroupInst);
+    for (int i = 0; groups.Data && i < std::min(groups.Count, 64); ++i) {
+        UObject* gi = groups.Data[i];
+        if (!gi || !IsValidReadPtr(gi, InterpGroupInst_GroupActor + 8) || Field<UObject*>(gi, InterpGroupInst_GroupActor) != vt) continue;
+        if (!m_late.used) {
+            m_late.used = true;
+            if (LateLog(m_late.talk)) Log("CutsceneWatch: our late scene's camera now: " + eb.NameWithNumber(vt));
+        }
+        return true;
+    }
+    return false;
+}
+
+// v0.21.159 (E3910-2, me3-qa 003926: Shepard's part in Cit004's end scene went to the client's squadmate): SeqAct_SetObject copies
+// the local player (Value = SeqVar_Player) into the variable a matinee binds Shepard to ("MaleShepard_"). On a client that is the
+// squadmate it plays until the lend, which comes after the chain. The native write comes after the op's script event (003926), so:
+// the target variable gets our copy of the host's Shepard now, and the Value link reads that same variable for this run; the write then
+// copies Shepard onto himself. SettleSceneShepard puts the link back. Only variables a SeqAct_Interp of the same sequence uses:
+// turrets and other gameplay steps mean our own pawn.
+void CutsceneWatch::GiveSceneShepard(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* mine = SquadManager::Get().PossessedPawn();
+    if (!mine) return;                             // lent already: the player is the host's Shepard's copy
+    std::vector<UObject*> objs;
+    bool player = false;
+    LinkObjects(op, "Value", objs, player);
+    UObject* seq = Field<UObject*>(op, SeqObj_ParentSequence);
+    if (!player || !seq || !eb.IsLiveObject(seq) || !eb.IsA(seq, "Sequence")) return;
+    APawn* shep = SquadManager::Get().HostShepardPuppet();
+    const bool shepOk = shep && shep != mine && eb.IsLiveObject(shep) && !eb.IsPendingKill(shep) && eb.IsA(shep, "SFXPawn_Player");
+    auto usedByMatinee = [&](UObject* var) {
+        auto& all = Field<TArray<UObject*>>(seq, Sequence_SequenceObjects);
+        for (int i = 0; all.Data && i < std::min(all.Count, 4096); ++i) {
+            UObject* o = all.Data[i];
+            if (!o || !eb.IsLiveObject(o) || !eb.IsA(o, "SeqAct_Interp")) continue;
+            auto& links = Field<TArray<uint8_t>>(o, SeqOp_VariableLinks);
+            for (int l = 0; links.Data && l < std::min(links.Count, 64); ++l) {
+                auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(l) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+                for (int v = 0; vars.Data && v < std::min(vars.Count, 8); ++v) if (vars.Data[v] == var) return true;
+            }
+        }
+        return false;
+    };
+    UObject* target = nullptr; UObject* playerVar = nullptr;
+    int targets = 0, values = 0, link = 0;
+    auto& links = Field<TArray<uint8_t>>(op, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < std::min(links.Count, 8); ++l) {
+        uint8_t* lk = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        const std::string desc = EngineBridge::FStringToUtf8(Field<FStringRaw>(lk, SeqVarLink_LinkDesc));
+        auto& vars = Field<TArray<UObject*>>(lk, SeqVarLink_LinkedVariables);
+        if (!vars.Data || vars.Count <= 0) continue;
+        if (desc == "Target") { targets = vars.Count; target = vars.Data[0]; }
+        else if (desc == "Value") { values = vars.Count; playerVar = vars.Data[0]; link = l; }
+    }
+    if (targets != 1 || values != 1 || !target || !playerVar || !eb.IsLiveObject(target) || !eb.IsA(target, "SeqVar_Object") || eb.IsA(target, "SeqVar_Player") ||
+        eb.IsA(target, "SeqVar_ObjectList") || !eb.IsA(playerVar, "SeqVar_Player") || !usedByMatinee(target)) return;
+    if (!shepOk) {
+        if (m_sceneShepardLogs++ < 30) Log("CutsceneWatch: " + eb.FullPath(op, 12) + " puts the player into a scene's " + eb.NameWithNumber(target) + "; no copy of the host's Shepard here, left as it is");
+        return;
+    }
+    UObject* prop = Field<UObject*>(op, SeqActSetObject_Value);
+    Field<UObject*>(target, SeqVarObject_ObjValue) = shep;
+    Field<UObject*>(op, SeqActSetObject_Value) = shep;
+    Field<TArray<UObject*>>(links.Data + static_cast<size_t>(link) * SeqVarLink_Stride, SeqVarLink_LinkedVariables).Data[0] = target;
+    SceneShepard s;
+    s.op = op; s.var = target; s.playerVar = playerVar; s.mine = mine; s.shep = shep; s.link = link; s.epoch = eb.WorldEpoch();
+    m_sceneShepards.push_back(s);
+    if (m_sceneShepardLogs++ < 30)
+        Log("CutsceneWatch: " + eb.FullPath(op, 12) + " puts the player into a scene's " + eb.NameWithNumber(target) + ": the host's Shepard " + eb.NameWithNumber(shep) +
+            " instead of our " + eb.NameWithNumber(mine) + " (its Value held " + (prop == mine ? "our squadmate" : prop == shep ? "Shepard" : prop ? "something else" : "nothing") + ")");
+}
+
+void CutsceneWatch::SettleSceneShepard() {
+    if (m_sceneShepards.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<SceneShepard> list;
+    list.swap(m_sceneShepards);
+    for (const SceneShepard& s : list) {
+        if (s.epoch != eb.WorldEpoch() || !eb.IsLiveObject(s.op) || !eb.IsLiveObject(s.playerVar) || !eb.IsA(s.op, "SeqAct_SetObject")) continue;   // went with its level
+        auto& links = Field<TArray<uint8_t>>(s.op, SeqOp_VariableLinks);
+        if (links.Data && s.link < links.Count) {
+            auto& vars = Field<TArray<UObject*>>(links.Data + static_cast<size_t>(s.link) * SeqVarLink_Stride, SeqVarLink_LinkedVariables);
+            if (vars.Data && vars.Count == 1 && vars.Data[0] == s.var) vars.Data[0] = s.playerVar;
+        }
+        if (!eb.IsLiveObject(s.var) || !eb.IsA(s.var, "SeqVar_Object")) continue;
+        UObject* held = Field<UObject*>(s.var, SeqVarObject_ObjValue);
+        const bool late = held != s.shep && eb.IsLiveObject(s.shep) && !eb.IsPendingKill(s.shep);
+        if (late) Field<UObject*>(s.var, SeqVarObject_ObjValue) = s.shep;
+        if (m_sceneShepardLogs++ < 60)
+            Log("CutsceneWatch: " + eb.NameWithNumber(s.op) + " has run: " + eb.NameWithNumber(s.var) + " holds " +
+                (held == s.shep ? "the host's Shepard" : held == s.mine ? "our squadmate" : held ? "another object" : "nothing") + (late ? "; set to the host's Shepard now" : ""));
     }
 }
 

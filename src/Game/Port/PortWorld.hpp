@@ -124,6 +124,10 @@ private:
     double m_camMs = 0;                 // client: when the host's camera last came
     double m_lastCamSendMs = 0;         // host
     bool m_mirror = false;              // client: the host's camera is written over ours this frame
+    bool m_ownLeads = false;            // v0.21.214 (ME2 client): our own copy of the scene runs ahead: our own camera
+    FVector m_ownCamLoc;                // our own camera before the host's is written over it (log)
+    void SceneTimeLog(double now);      // v0.21.214 (ME2): the playing cutscene's time, camera and actors on this screen
+    double m_timeLogMs = 0;
     bool m_sceneHere = false;           // client: the host's scene counts here (its map, mission or hub watch)
     bool m_hostBlack = false;
     double m_cineSinceMs = 0, m_blackSinceMs = 0, m_sceneLogMs = 0;

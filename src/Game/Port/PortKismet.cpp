@@ -12,6 +12,7 @@
 #include "PortCombat.hpp"
 #include "PortGame.hpp"
 #include "PortPlot.hpp"
+#include "PortScenes.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
 
@@ -813,12 +814,57 @@ void PortKismet::ClientNoSquadTick(double now) {
 }
 #endif
 
+#if ME_GAME == 1
+// v0.21.352 (E4053-1, me1-qa 004052-004055: 5 s of black as Saren's talk on Virmire began, and in 004055 no talk at all on the client): the host's
+// scene ends first, so its RE_JUG80_Sarenentry_END came while our copy of the scene still played its last half second. Fired here, it started the
+// talk; then our own scene ended, went black (BIOA_JUG80_07_CIN BioSeqAct_BlackScreen_4) and raised the same event (SeqAct_ActivateRemoteEvent_1):
+// the talk started a second time, over the first. A host remote event that a cutscene of ours in its last 5 s has an op for (same event name, same
+// level as the cutscene) waits for our own; it fires here 1 s after that cutscene is over if ours didn't come, or after 8 s in any case.
+bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (now - pd.firstMs > 8000.0) return false;
+    if (pd.raisers < 0) {
+        pd.raisers = 0;
+        UClass* act = eb.FindClass("SeqAct_ActivateRemoteEvent");
+        TArray<UObject*>* objs = eb.GObjects();
+        if (act && eb.IsA(e.evt, "SeqEvent_RemoteEvent") && PortScenes::Get().OurCinematicPlaying(nullptr)) {
+            const uint64_t name = Field<uint64_t>(e.evt, SeqEvtRemote_EventName);
+            for (int i = 0; objs && objs->Data && i < objs->Count && !pd.raisers; ++i) {
+                UObject* o = objs->Data[i];
+                if (!o || !eb.IsA(o, act) || eb.IsPendingKill(o) || Field<uint64_t>(o, SeqActRemote_EventName) != name) continue;
+                const std::string path = eb.FullPath(o, 12);
+                const std::string pkg = path.substr(0, path.find('.'));
+                if (!PortScenes::Get().OurSceneNearEnd(pkg, 5.0f, nullptr)) continue;
+                pd.raisers = 1;
+                pd.raiserPkg = pkg;
+            }
+        }
+    }
+    if (!pd.raisers) return false;
+    std::string scene;
+    if (PortScenes::Get().OurSceneNearEnd(pd.raiserPkg, 5.0f, &scene)) {
+        if (pd.sceneMs <= 0 && m_problemLogs < kMaxProblemLogs) {
+            ++m_problemLogs;
+            Log("PortKismet: host event " + e.path + " waits: our own " + scene + " is about to end and raises it");
+        }
+        pd.sceneMs = now;
+    }
+    return pd.sceneMs > 0 && now - pd.sceneMs < 1000.0;
+}
+#endif
+
 void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
     EngineBridge& eb = EngineBridge::Get();
     if (m_pending.empty() || !PortWorld::Get().SameMapAsHost()) return;
     std::vector<PendingEvt> keep;
+#if ME_GAME == 1
+    std::vector<std::string> waiting;   // v0.21.352: levels with an event that waits for our scene: their later events keep their order
+#endif
     for (auto& pd : m_pending) {
         const std::string path = pd.pkt.path;
+#if ME_GAME == 1
+        if (std::find(waiting.begin(), waiting.end(), path.substr(0, path.find('.'))) != waiting.end()) { keep.push_back(pd); continue; }
+#endif
         Entry* e = FindOrDup(pd.pkt.pathHash, path, std::string(pd.pkt.originator));   // v0.21.27: attached copies too
         if (touchesOnly && (!e || !e->isTouch || path.rfind("BIOA_NOR", 0) == 0)) { keep.push_back(pd); continue; }   // v0.21.302
         if (!e) {
@@ -826,6 +872,11 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
             if (m_fullPass && now - pd.firstMs > kPendingTtlMs && !PortWorld::Get().LevelStillLoading(path, now - pd.firstMs < 180000.0)) {
                 if (m_problemLogs < kMaxProblemLogs) { ++m_problemLogs; Log("PortKismet: host event not found here, dropped: " + path); }
                 // ME2 v0.21.45 (automation item 5, the 26 Nov session's D2): an attached copy the originator match couldn't place
+#if ME_GAME == 1
+                // v0.21.340 (me1-qa 003980, END80's combat_SpawnMarauders): the host's spawner attaches its death event to each marauder it wakes, so
+                // no client has that copy; it only starts the host's next spawn (list, teleport, SetActive, AI), and WakeCopy wakes ours
+                if (path.find("SeqEvent_Death_AttachDup_") != std::string::npos) continue;
+#endif
                 COOP_EXPECT_MSG(path.find("_AttachDup_") == std::string::npos, "D2.attachdup", "host event " + path + " (originator " + std::string(pd.pkt.originator) + ")");
                 continue;
             }
@@ -847,6 +898,8 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
         }
 #endif
 #if ME_GAME == 1
+        // v0.21.329 (E3854-1): a hit's chain in our fresh world waits for the host's shut gates
+        if (path.find("TakeDamage") != std::string::npos && !PortScenes::Get().HostGatesKnown(now)) { keep.push_back(pd); continue; }
         if (TimedBarOf(*e)) { BarApply(*e, "the host's game"); continue; }   // v0.21.300: a finished bar's result (cancelled tries make the counts differ)
 #endif
         if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= pd.pkt.triggerCount) {   // our Kismet fired it already
@@ -863,6 +916,9 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
             continue;
         }
         if (now < pd.nextTryMs) { keep.push_back(pd); continue; }
+#if ME_GAME == 1
+        if (SceneRaisesIt(*e, pd, now)) { waiting.push_back(path.substr(0, path.find('.'))); keep.push_back(pd); continue; }   // v0.21.352
+#endif
         if (Activate(*e, pd.pkt.outputMask, std::string(pd.pkt.originator), nullptr, "host")) continue;
         if (++pd.tries < 3) { pd.nextTryMs = now + kRetryMs; keep.push_back(pd); }
         else if (!e->isTouch) ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);   // the host's game ran it: so do its outputs

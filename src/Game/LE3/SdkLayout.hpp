@@ -460,6 +460,10 @@ constexpr size_t AnimBlendList_ActiveChildIndex = 0x0114; // int
 // --- v0.7.0 enemy identity (SFXGame_classes.h ABioAiController / USFXSeqAct_AIFactory2) --------
 // SFXAI_NativeBase derives from BioAiController, so every enemy AI has SpawnFactory (None if placed).
 constexpr size_t BioAiController_SpawnFactory = 0x054C;   // USFXSeqAct_AIFactory2*
+// v0.21.152 (003815, hidden host enemies): the AI's command stack and who turned it off (IsEnabled = no flag set)
+constexpr size_t GameAIController_CommandList = 0x04C8;   // UGameAICommand* (GameFramework_classes.h AGameAIController)
+constexpr size_t GameAICommand_ChildCommand = 0x0060;     // UGameAICommand*
+constexpr size_t SFXAINative_EnabledFlags = 0x05CC;       // int m_nEnabledFlags (SFXGame_classes.h ASFXAI_NativeBase)
 constexpr size_t AIFactory2_SpawnPoints = 0x0118;         // TArray<AActor*>
 
 // --- v0.7.0 squad selection (SFXGame_classes.h USFXGUI_TeamSelect / USFXGUIData_TeamSelect,
@@ -797,6 +801,14 @@ constexpr size_t InvManager_InventoryChain  = 0x0280;  // AInventory*
 // the weapon a switch asked for (InternalSetCurrentWeapon: SetPendingWeapon, then the old weapon's TryPutDown)
 constexpr size_t InvManager_PendingWeapon   = 0x0288;  // AWeapon*
 static_assert(InvManager_PendingWeapon == InvManager_InventoryChain + 8, "Engine_classes.h AInventoryManager PendingWeapon");
+// v0.21.172 (E4009-1): SFXGame_classes.h ASFXShield_Base: FScaledFloat MaxShields 0x02E4 (its Value at +0x20), CurrentShields 0x03C4
+constexpr size_t Shield_MaxShieldsValue     = 0x02E4 + 0x20;  // float
+constexpr size_t Shield_CurrentShields      = 0x03C4;         // float
+constexpr size_t Shield_MaxEnemyRecharge    = 0x03CC;         // float (v0.21.177: MaxEnemyShieldRecharge, a share of the max; 0 = all of it)
+constexpr size_t Shield_RegenTimer          = 0x03D0;         // float (v0.21.174; CurrentShields, OldCurrentShields, MaxEnemyShieldRecharge, this)
+static_assert(Shield_RegenTimer == Shield_CurrentShields + 0x0C, "SFXGame_classes.h ASFXShield_Base ShieldRegenTimer");
+static_assert(Shield_MaxEnemyRecharge == Shield_CurrentShields + 0x08, "SFXGame_classes.h ASFXShield_Base MaxEnemyShieldRecharge");
+static_assert(Shield_MaxShieldsValue == 0x0304, "SFXGame_classes.h ASFXShield_Base MaxShields.Value");
 
 // --- Engine.SequenceOp / SequenceEvent (Kismet) -------------------------------------
 constexpr size_t SeqOp_InputLinks      = 0x0088;       // TArray<FSeqOpInputLink> (v0.17.0; FString LinkDesc at 0, stride 0x28)
@@ -868,6 +880,9 @@ static_assert(Sequence_ActiveSequenceOps == SeqOp_Flags + 0x18, "Sequence fields
 constexpr size_t Sequence_SequenceObjects = 0x00DC;    // TArray<USequenceObject*>
 static_assert(Sequence_SequenceObjects + 0x10 == Sequence_ActiveSequenceOps, "Sequence.SequenceObjects precedes ActiveSequenceOps");
 constexpr size_t SeqRef_oSequenceReference = 0x01B4;   // USequence* (SequenceReference)
+constexpr size_t SeqActSetObject_Value = 0x0100;       // v0.21.159: UObject* (USeqAct_SetObject, SDK LE3 Engine_classes.h)
+constexpr size_t SeqActSetObject_DefaultValue = 0x00F8;
+static_assert(SeqActSetObject_Value == SeqActSetObject_DefaultValue + 8, "SeqAct_SetObject: DefaultValue, Value");
 constexpr size_t SeqVarLink_LinkDesc   = 0x0010;       // FString (FSeqVarLink)
 constexpr size_t SeqVarObjectList_ObjList = 0x00B8;    // v0.18.15 (L1): TArray<UObject*> (USeqVar_ObjectList, SDK LE3 Engine_classes.h)
 static_assert(SeqVarObjectList_ObjList == SeqVarObject_ObjValue + 0x0C, "SeqVar_ObjectList.ObjList follows SeqVar_Object's fields");
@@ -1078,6 +1093,7 @@ static_assert(offsetof(ActorMove, ReturnValue) == 0x0C, "Actor.Move layout");
 
 struct SetRotation { FRotatorRaw NewRotation; uint32_t ReturnValue; };
 struct SetHidden { uint32_t bNewHidden; };
+struct SetActive { uint32_t bActive; };   // v0.21.162: Actor.SetActive (native; Engine_f_structs.h AActor_execSetActive_Parms)
 // v0.21.18: WorldInfo.ForceGarbageCollection(optional bool bFullPurge), native (Engine_classes.h AWorldInfo; lexdump/Engine.txt
 // PlayerController.ClientForceGarbageCollection calls it); the probe gcnow
 struct ForceGarbageCollection { uint32_t bFullPurge; };

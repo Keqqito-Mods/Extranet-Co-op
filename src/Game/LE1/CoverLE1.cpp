@@ -24,6 +24,7 @@
 #include "Network/PacketDefs.hpp"
 #include "EngineBridge.hpp"
 #include "SdkLayout.hpp"
+#include "AnimRefLE1.hpp"
 #include "PortGame.hpp"
 #include "Stage1Probe.hpp"
 
@@ -209,6 +210,7 @@ std::string s_poseNode;
 int s_poseChild = 0;
 double s_poseUntilMs = 0;
 UObject* s_poseNodeObj = nullptr;
+AnimRefLE1::NodeId s_poseNodeId;
 int s_poseLogs = 0;
 UObject* FindAnimNode(APawn* p, const std::string& name) {
     EngineBridge& eb = EngineBridge::Get();
@@ -237,6 +239,7 @@ UObject* FindAnimNode(APawn* p, const std::string& name) {
 // Out of cover the nodes go back to 0 once and are left to the game.
 struct CopyPose {
     uint64_t epoch = 0;
+    AnimRefLE1::Kept kept;    // v0.21.344 (E4014-1): sw, high, low and dir as they were found
     UObject* mesh = nullptr;
     UObject* sw = nullptr;
     UObject* high = nullptr;
@@ -359,13 +362,14 @@ void SyncPose(APawn* copy, uint16_t flags) {
     }
     const double now = EngineBridge::NowMs();
     UObject* mesh = Field<UObject*>(copy, Pawn_Mesh);
-    if (mesh != cp.mesh || (cp.sw && !eb.IsLiveObject(cp.sw)) || (!cp.sw && now - cp.findMs > 2000.0)) {
+    if (mesh != cp.mesh || !cp.kept.Holds(copy) || (!cp.sw && now - cp.findMs > 2000.0)) {
         cp.mesh = mesh; cp.findMs = now;
         cp.sw = FindAnimNode(copy, "CoverSwitch");
         cp.cover2 = cp.sw && eb.IsA(cp.sw, "BioAnimNodeCover2Type");
         cp.high = cp.cover2 ? FindAnimNode(copy, "HighCover") : nullptr;
         cp.low = cp.cover2 ? FindAnimNode(copy, "LowCover") : nullptr;
         cp.dir = cp.sw && !cp.cover2 ? FindAnimNode(copy, "CoverDir") : nullptr;
+        cp.kept.Keep(copy, { cp.sw, cp.high, cp.low, cp.dir });
     }
     const int type = in ? ((flags & MovementFlags::Crouched) ? 2 : 1) : 0;
     int action = in ? (flags & MovementFlags::CoverActionMask) >> MovementFlags::CoverActionShift : 0;
@@ -469,7 +473,7 @@ void SyncPose(APawn* copy, uint16_t flags) {
 // itself: the host's and the copy's picks never matched). A copy plays its player's moves, so the twitches' sequences are held
 // still at their first frame (bPlaying off, CurrentTime 0) every tick (probe `bodymove` bit 65536, on by default): the random node
 // never sees a child end, so it never picks another, and the copy stands on EX_Idle. Nothing is detached or replaced.
-struct CopyAmbient { uint64_t epoch = 0; UObject* mesh = nullptr; UObject* node = nullptr; double findMs = 0; bool logged = false; };
+struct CopyAmbient { uint64_t epoch = 0; AnimRefLE1::Kept kept; UObject* mesh = nullptr; UObject* node = nullptr; double findMs = 0; bool logged = false; };
 std::unordered_map<APawn*, CopyAmbient> s_ambient;
 void HoldAmbient(APawn* copy) {
     if (!(g_le1BodyMoveBits & 65536)) return;
@@ -478,10 +482,11 @@ void HoldAmbient(APawn* copy) {
     if (t.epoch != eb.WorldEpoch()) { t = CopyAmbient{}; t.epoch = eb.WorldEpoch(); }
     const double now = EngineBridge::NowMs();
     UObject* mesh = Field<UObject*>(copy, Pawn_Mesh);
-    if (mesh != t.mesh || (t.node && !eb.IsLiveObject(t.node)) || (!t.node && now - t.findMs > 2000.0)) {
+    if (mesh != t.mesh || !t.kept.Holds(copy) || (!t.node && now - t.findMs > 2000.0)) {
         t.mesh = mesh; t.findMs = now;
         t.node = FindAnimNode(copy, "AmbientTwitches");
         if (t.node && !eb.IsA(t.node, "AnimNodeBlendBase")) t.node = nullptr;
+        t.kept.Keep(copy, { t.node });
     }
     if (!t.node) return;
     const auto& ch = Field<TArray<uint8_t>>(t.node, AnimBlend_Children);
@@ -502,7 +507,7 @@ void HoldAmbient(APawn* copy) {
     }
 }
 
-struct CopyTwitch { uint64_t epoch = 0; UObject* mesh = nullptr; UObject* node = nullptr; double findMs = 0; bool logged = false; };
+struct CopyTwitch { uint64_t epoch = 0; AnimRefLE1::Kept kept; UObject* mesh = nullptr; UObject* node = nullptr; double findMs = 0; bool logged = false; };
 std::unordered_map<APawn*, CopyTwitch> s_twitch;
 void HoldTwitch(APawn* copy) {
     if (!(g_le1BodyMoveBits & 16384)) return;
@@ -511,10 +516,11 @@ void HoldTwitch(APawn* copy) {
     if (t.epoch != eb.WorldEpoch()) { t = CopyTwitch{}; t.epoch = eb.WorldEpoch(); }
     const double now = EngineBridge::NowMs();
     UObject* mesh = Field<UObject*>(copy, Pawn_Mesh);
-    if (mesh != t.mesh || (t.node && !eb.IsLiveObject(t.node)) || (!t.node && now - t.findMs > 2000.0)) {
+    if (mesh != t.mesh || !t.kept.Holds(copy) || (!t.node && now - t.findMs > 2000.0)) {
         t.mesh = mesh; t.findMs = now;
         t.node = FindAnimNode(copy, "CombatTwitches");
         if (t.node && !eb.IsA(t.node, "AnimNodeBlendList")) t.node = nullptr;
+        t.kept.Keep(copy, { t.node });
     }
     if (!t.node) return;
     const int was = Field<int32_t>(t.node, AnimBlendList_ActiveChild);
@@ -532,7 +538,7 @@ void HoldTwitch(APawn* copy) {
 // Level-Left/Right CB_IdleLeft/Right, Up-*, Down-*; YawTwistLimitDegrees 45) twist the body toward an AI aim the copy doesn't have.
 // Its player's own pawn aims where it faces (PlayerMoveCombat), so a copy's aim nodes are held on yaw 0 (m_fYaw, m_fTargetYaw) every
 // tick (probe `bodymove` bit 32768, on by default). Logged every 2 s per copy for the first 40 lines: what the node had at our write.
-struct CopyAim { uint64_t epoch = 0; UObject* mesh = nullptr; std::vector<UObject*> nodes; double findMs = 0, logMs = 0; };
+struct CopyAim { uint64_t epoch = 0; AnimRefLE1::Kept kept; UObject* mesh = nullptr; std::vector<UObject*> nodes; double findMs = 0, logMs = 0; };
 std::unordered_map<APawn*, CopyAim> s_aims;
 // v0.21.232 (K2, me1-qa 002795 + the image: SdkLayout RVA_BlendByAim*): a henchman tree's gun-aim node takes its pitch from the AI's
 // target or the pawn's own Rotation (always 0 on a copy), and its TickAnim weighs the Up/Down rows from m_fPitch right after that
@@ -611,8 +617,7 @@ void HoldAim(APawn* copy) {
     if (a.epoch != eb.WorldEpoch()) { a = CopyAim{}; a.epoch = eb.WorldEpoch(); }
     const double now = EngineBridge::NowMs();
     UObject* mesh = Field<UObject*>(copy, Pawn_Mesh);
-    bool stale = false;
-    for (UObject* n : a.nodes) if (!eb.IsLiveObject(n)) stale = true;
+    const bool stale = !a.kept.Holds(copy);   // v0.21.344 (E4014-1): our writes went into whatever had taken the old nodes' place
     if (mesh != a.mesh || stale || (a.nodes.empty() && now - a.findMs > 2000.0)) {
         a.mesh = mesh; a.findMs = now; a.nodes.clear();
         UObject* root = (mesh && eb.IsLiveObject(mesh) && eb.IsA(mesh, "SkeletalMeshComponent")) ? Field<UObject*>(mesh, SkelMeshComp_Animations) : nullptr;
@@ -626,6 +631,7 @@ void HoldAim(APawn* copy) {
             const auto& ch = Field<TArray<uint8_t>>(n, AnimBlend_Children);
             for (int i = 0; i < ch.Count && ch.Data; ++i) stack.push_back(*reinterpret_cast<UObject* const*>(ch.Data + i * AnimBlendChild_Size + AnimBlendChild_Anim));
         }
+        a.kept.Keep(copy, a.nodes);
     }
     if (a.nodes.empty()) return;
     static int s_aimLogs = 0;
@@ -1133,7 +1139,7 @@ bool BlendIsOn() { return s_blendOn; }
 // our weight move didn't, so the lean's Enter never played (and never ended). When a followed node's active child changes to an
 // AnimNodeSequence, that sequence is played from its start (its own looping flag, rate 1); each switch is logged with the pawn's lean
 // states (eLeanAnimationState / eDesiredLeanAnimationState) and CoverAction.
-struct CopyBlend { uint64_t epoch = 0; UObject* mesh = nullptr; std::vector<UObject*> nodes; std::vector<int> lastActive; double findMs = 0, lastMs = 0; int logs = 0; };
+struct CopyBlend { uint64_t epoch = 0; AnimRefLE1::Kept kept; UObject* mesh = nullptr; std::vector<UObject*> nodes; std::vector<int> lastActive; double findMs = 0, lastMs = 0; int logs = 0; };
 std::unordered_map<APawn*, CopyBlend> s_blends;
 // v0.21.110 (001739: CoverRight went Enter -> Exit with no Loop, our lines reading 'desired 0' while the watch read 'desired 2'): the
 // copy's tick writes eDesiredLeanAnimationState itself (+0xab0f30): for a pawn no local player drives (slot 99 no), desired = 2 only
@@ -1172,8 +1178,11 @@ void FollowBlends(APawn* copy) {
     if (cb.epoch != eb.WorldEpoch()) { cb = CopyBlend{}; cb.epoch = eb.WorldEpoch(); }
     const double now = EngineBridge::NowMs();
     UObject* mesh = Field<UObject*>(copy, Pawn_Mesh);
-    bool stale = false;
-    for (UObject* n : cb.nodes) if (!eb.IsLiveObject(n)) stale = true;
+    const bool stale = !cb.kept.Holds(copy);   // v0.21.344 (E4014-1)
+    if (stale && !cb.nodes.empty()) {
+        static int s_treeLogs = 0;
+        if (s_treeLogs < 40 && ++s_treeLogs) Log("CoverLE1: " + eb.NameWithNumber(copy) + "'s anim tree isn't the one we knew: its nodes are looked up again");
+    }
     if (mesh != cb.mesh || stale || (cb.nodes.empty() && now - cb.findMs > 2000.0)) {
         cb.mesh = mesh; cb.findMs = now; cb.nodes.clear();
         UObject* root = (mesh && eb.IsLiveObject(mesh) && eb.IsA(mesh, "SkeletalMeshComponent")) ? Field<UObject*>(mesh, SkelMeshComp_Animations) : nullptr;
@@ -1191,6 +1200,7 @@ void FollowBlends(APawn* copy) {
             for (int i = 0; i < ch.Count && ch.Data; ++i) stack.push_back(*reinterpret_cast<UObject* const*>(ch.Data + i * AnimBlendChild_Size + AnimBlendChild_Anim));
         }
         if (cb.logs < 3 && ++cb.logs) Log("CoverLE1: blend: " + eb.NameWithNumber(copy) + " has " + std::to_string(cb.nodes.size()) + " combat BlendState node(s) to follow");
+        cb.kept.Keep(copy, cb.nodes);
         cb.lastActive.assign(cb.nodes.size(), -1);
         for (size_t k = 0; k < cb.nodes.size(); ++k) cb.lastActive[k] = Field<int32_t>(cb.nodes[k], BlendState_ActiveChild);
     }
@@ -1263,7 +1273,7 @@ void PoseTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     if (s_poseUntilMs <= 0) return;
     if (now >= s_poseUntilMs || !Live(s_pose)) { Log("CoverLE1: pose done"); s_poseUntilMs = 0; s_pose = nullptr; s_poseNodeObj = nullptr; return; }
-    if (!s_poseNodeObj || !eb.IsLiveObject(s_poseNodeObj)) s_poseNodeObj = FindAnimNode(s_pose, s_poseNode);
+    if (!s_poseNodeObj || !AnimRefLE1::Same(s_poseNodeId)) { s_poseNodeObj = FindAnimNode(s_pose, s_poseNode); s_poseNodeId = AnimRefLE1::Of(s_poseNodeObj); }
     UObject* n = s_poseNodeObj;
     if (!n) { if (s_poseLogs < 5 && ++s_poseLogs) Log("CoverLE1: pose: no node '" + s_poseNode + "' on " + eb.NameWithNumber(s_pose)); return; }
     int before = -1;
@@ -1377,6 +1387,12 @@ void Probe(const std::string& arg) {
         const bool leave = eb.Call(me, "LeaveCover", "BioPawn", nullptr);
         Log("CoverLE1: probe leave: " + eb.NameWithNumber(me) + " PushOffCover " + (push ? "called" : "FAILED") + ", LeaveCover " + (leave ? "called" : "FAILED") +
             "; before: " + before + "; after: " + Bytes(me));
+        return;
+    }
+    if (c0 == "nodecheck") {   // v0.21.345: cover nodecheck old|new (E4014-1; old can crash the game, that is its use)
+        const std::string v = who;
+        if (v == "old") AnimRefLE1::g_oldCheck = true; else if (v == "new") AnimRefLE1::g_oldCheck = false;
+        Log(std::string("CoverLE1: probe nodecheck: ") + (AnimRefLE1::g_oldCheck ? "OLD (a live object at the address is enough; can crash)" : "new"));
         return;
     }
     if (c0 == "blend") {   // v0.21.108: cover blend on|off (copies' combat BlendState weights follow their active child)

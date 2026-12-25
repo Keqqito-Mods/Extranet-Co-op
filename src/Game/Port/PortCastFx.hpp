@@ -46,6 +46,9 @@ public:
     // v0.19.53 (ME2, the 3 Nov session's C3): a client that asked the host for its squadmate's power plays the look of that
     // cast on its own pawn (CastSupport::ownCast; no damage, impacts swallowed; the report guard lasts 2.5 s, not 6).
     void PlayOwn(APawn* me, const std::string& power, AActor* target);
+    // v0.21.237 (ME2): the death power (the mech's explosion) our copy of a host enemy is about to cast as it dies: its impacts are
+    // swallowed as any fake's. `power` is the BioPower; the caller sets its no-damage flag, the fake's end takes it off.
+    void TrackDeathPower(APawn* copy, UObject* script, UObject* power, const std::string& name, bool swallow) { Track(copy, script, power, name, nullptr, swallow); }
     struct Stats { uint32_t sent = 0, played = 0, refused = 0, impactsSwallowed = 0, unappliesSwallowed = 0; };
     Stats GetStats() const { return m_stats; }
 

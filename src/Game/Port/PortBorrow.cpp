@@ -23,9 +23,13 @@ namespace ME3Coop {
 using namespace Sdk;
 
 namespace {
+constexpr const char* kHiddenUse = "hidden by the story";
 constexpr double kCheckMs = 250.0;
 constexpr double kLendAfterMs = 500.0;          // a use must last this long (one-frame ops don't count)
 constexpr double kLendSceneAfterMs = 1500.0;
+#if ME_GAME == 2
+constexpr double kLendHiddenAfterMs = 2500.0;   // v0.21.209: hidden and nothing else (see Tick)
+#endif
 constexpr double kReturnAfterMs = 2000.0;       // nothing needs it and normal play for this long
 constexpr double kLendCapMs = 60000.0;          // longest lend outside a cutscene or conversation (ME3 v0.15.0)
 constexpr double kQuietAfterReturnMs = 30000.0; // after the cap or a take-back, no new lend (but scenes)
@@ -136,7 +140,7 @@ std::string PortBorrow::StoryUseOf(APawn* pawn, bool withScene, bool* sceneOnly,
     APawn* hostPawn = eb.PlayerPawn();
     const bool riding = hostPawn && eb.IsA(hostPawn, "Vehicle");
     if (!hub && !riding && (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden)) {
-        add("hidden by the story");
+        add(kHiddenUse);
         if (!detailed) return out;
     }
     std::vector<UObject*> objs{ pawn };
@@ -312,7 +316,10 @@ void PortBorrow::HostTick(double now) {
             talkGoesOn = PortGame::ReadConversation(hc) && hc.active && !hc.ended && !hc.ambient && hc.resRef == l.talkResRef;
             if (!talkGoesOn) l.talkResRef = 0;
         }
-        const bool inScene = hub ? (HostSceneWith(p) || talkGoesOn) : (HostInScene() || squad.HostSpecialMode() != 0);
+        // v0.21.356 (me1-qa E4108-1, 004108: the landing's movie lent Ashley, and the lend stayed while the host drove, so a player who got
+        // out of the Mako had nobody to play): for a player on foot in the host's special section that section is no scene
+        const bool inScene = hub ? (HostSceneWith(p) || talkGoesOn)
+                                 : (HostInScene() || (squad.HostSpecialMode() != 0 && !PortGame::OnFootInSpecial(s)));
         if (l.active) {
             // Never given back mid-scene. Outside one a lend ends 60 s after the last NEW story use (a Kismet action that
             // never finishes); a matinee that has the pawn now keeps it (ME3 v0.18.0: a chase restarted matinees for minutes).
@@ -342,7 +349,14 @@ void PortBorrow::HostTick(double now) {
         if (!sceneOnly && now < l.quietUntilMs) { l.candidate.clear(); l.candidateSinceMs = 0; continue; }
         if (use.empty() || squad.HostSpecialMode()) { l.candidate.clear(); l.candidateSinceMs = 0; continue; }
         if (l.candidate.empty() || sceneOnly != l.candidateScene) { l.candidate = use; l.candidateScene = sceneOnly; l.candidateSinceMs = now; }
-        if (now - l.candidateSinceMs >= (sceneOnly ? kLendSceneAfterMs : kLendAfterMs)) {
+        double lendAfterMs = sceneOnly ? kLendSceneAfterMs : kLendAfterMs;
+#if ME_GAME == 2
+        // v0.21.209 (me2-qa 003861, Shadow Broker's boss fight: each entrance of the boss hides the squad for about 2 s with the host in
+        // normal play; the player lost its squadmate for 3.5 s in the fight, twice): a squadmate that is only hidden, with no Kismet
+        // action on it and no scene at the host, is lent when that lasts
+        if (!sceneOnly && use == kHiddenUse && !HostInScene() && StoryUseOf(p, false, nullptr, true, nullptr) == kHiddenUse) lendAfterMs = kLendHiddenAfterMs;
+#endif
+        if (now - l.candidateSinceMs >= lendAfterMs) {
             SetLend(s, true, use);
             l.candidate.clear();
             l.talkResRef = 0;

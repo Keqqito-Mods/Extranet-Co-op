@@ -150,7 +150,9 @@ void PortSave::Tick() {
         }
         MenuLoadTick(now);                                // v0.11.0
         LoadCheckTick(now);                               // v0.19.9 (ME3 v0.18.20 Q2)
+        JoinWaitTick(now);                                // v0.21.208
     } else {
+        m_inPlayMs = 0;
         RestoreNoSave();
         m_watchBaselined = false;
         m_watchEpoch = 0;
@@ -404,8 +406,25 @@ void PortSave::HandleSaveChanged(const HostSaveChangedPacket& p) {
 }
 
 // v0.4.4 (stage 3 run 2: joining took a manual save on the host and a manual load here).
+// v0.21.208 (me2-qa 003844: a joiner took the host's last save by the 15 s fallback and played for 4.5 minutes; its wait was still on, so
+// the host's first save after the fight sent it to the main menu for a reload): once we have played the host's save for a minute on the
+// host's map, that wait is over. A newer wait (the host went to another map, the car chase's end) starts afresh and isn't touched.
+void PortSave::JoinWaitTick(double now) {
+    if (m_inPlayMs <= 0) return;
+    if (EngineBridge::Get().WorldEpoch() != m_inPlayEpoch) { m_inPlayMs = 0; return; }
+    if (m_hostWhere != HostMenuWhere::InGame) { m_inPlayMs = now; return; }   // me1-code: while the host can't save and its last save is from elsewhere, its next save still brings us in
+    if (now - m_inPlayMs < kJoinWaitEndsMs || !PortWorld::Get().SameMapAsHost()) return;
+    m_inPlayMs = 0;
+    if (!m_awaitingSave && m_missionWait.empty()) return;
+    Log("PortSave: in play on the host's map for " + std::to_string(static_cast<int>(kJoinWaitEndsMs / 1000)) + " s: no longer waiting for the host's save (" +
+        (m_awaitingSave ? m_awaitWhy : "the map " + m_missionWait) + "); its next save doesn't reload us");
+    m_awaitingSave = false;
+    m_missionWait.clear();
+}
+
 void PortSave::AwaitHostSave(const std::string& why, bool fallBack) {
     m_awaitingSave = true;
+    m_inPlayMs = 0;
     m_awaitWhy = why;
     m_awaitSinceMs = EngineBridge::NowMs();
     m_awaitFellBack = !fallBack;
@@ -738,6 +757,10 @@ void PortSave::ClientWorldWatch(double now) {
         // H2.4 (WORKLIST_2026-10-22b): the status line said "Loading <file>..." after the load had settled
         if (expected && m_expectWhy.rfind("loading the host's save", 0) == 0 && m_client.known)
             GameState::Get().SetStatus("Playing the host's save (" + (m_loadingFile.empty() ? m_client.file : m_loadingFile) + ").");   // v0.19.9 (ME3 Q2.3)
+        if (expected && m_expectWhy.rfind("loading the host's save", 0) == 0) {   // v0.21.208: JoinWaitTick
+            m_inPlayMs = now;
+            m_inPlayEpoch = eb.WorldEpoch();
+        }
         m_expectUntilMs = 0;
         m_watchBaselined = true;
         m_watchMap = map;

@@ -26,6 +26,7 @@ constexpr double kCheckMs = 1000.0;
 double s_nextMs = 0;
 APawn* s_gaveTo = nullptr;          // the pawn we last checked (a new pawn, e.g. after a level load, is checked again)
 UObject* s_gaveWeapon = nullptr;    // the heavy weapon it carries
+UObject* s_gaveInv = nullptr;       // v0.21.230: the inventory it was in
 bool s_loggedNoClass = false, s_loggedBody = false;
 // the share of each heavy class's magazine used, kept across level loads (a respawned squadmate's new weapon starts full)
 std::unordered_map<std::string, float>& UsedShare() { static std::unordered_map<std::string, float> s; return s; }
@@ -455,6 +456,16 @@ void Tick() {
     CleanupTick();   // v0.19.143: host and client, in and out of a session
     APawn* pawn = net.IsClient() && eb.InMission() ? PortSquad::Get().PossessedPawn() : nullptr;
     if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn)) { s_gaveTo = nullptr; s_gaveWeapon = nullptr; return; }
+    // v0.21.230 (me2-qa 003993: after each get-up from its own death Jacob had his shotgun and pistol, no heavy weapon): the get-up makes
+    // the same pawn a new inventory from its loadout (ClientDeathLE2::RestoreInventory). Looked at again once that one holds a weapon.
+    UObject* inv = Field<UObject*>(pawn, Pawn_InvManager);
+    if (pawn == s_gaveTo && s_gaveWeapon && inv != s_gaveInv) {
+        bool armed = false;
+        ForInventory(pawn, [&](UObject* it) { return armed = eb.IsA(it, "SFXWeapon"); });
+        if (!armed || eb.IsDownOrDead(pawn)) return;
+        Log("HeavyLE2: " + eb.NameWithNumber(pawn) + " has a new inventory" + (HeavyOf(pawn) ? "" : " without its heavy weapon"));
+        s_gaveTo = nullptr;
+    }
     if (pawn == s_gaveTo) {   // keep its ammo share for the next level
         if (UObject* cur = HeavyOf(pawn)) s_gaveWeapon = cur;   // v0.19.145: a swap (the squad menu's choice) made a new one
         if (s_gaveWeapon && eb.IsLiveObject(s_gaveWeapon) && !eb.IsPendingKill(s_gaveWeapon)) {
@@ -471,6 +482,7 @@ void Tick() {
     }
     s_gaveTo = pawn;
     s_gaveWeapon = nullptr;
+    s_gaveInv = inv;
     if (!BodyTakesHeavy(pawn)) {
         if (!s_loggedBody) { s_loggedBody = true; Log("HeavyLE2: " + eb.NameWithNumber(pawn) + " carries no heavy weapon (its body has no heavy-weapon animations)"); }
         return;

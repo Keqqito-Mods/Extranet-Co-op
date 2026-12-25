@@ -562,6 +562,14 @@ void HoldHostCopy() {
 }
 bool FollowsHost(UObject* v) { return v && v == s_hostCopy && !s_hostCopyWaits; }
 void ReleaseHostCopy() {
+    // v0.21.207 (me2-qa 003835): in the car chase the copy flew on by itself when the host failed near the edge of the world, and past the
+    // engine's limit (262144) Pawn.OutsideWorldBounds destroys a car nobody drives. Our game never makes another: our own fail is off
+    // (ChaseLE2), so the client stood on foot to the end. There it stays put until the host drives again.
+    if (s_hostCopy && ChaseMap() && NetManager::Get().IsClient() && LiveVehicle(s_hostCopy) && EngineBridge::Get().PlayerPawn() != s_hostCopy) {
+        Log("HammerLE2: our copy of the host's car " + Nm(s_hostCopy) + " stays where it is (the car chase)");
+        s_hostCopy = nullptr;
+        return;
+    }
     if (s_hostCopy && LiveVehicle(s_hostCopy) && EngineBridge::Get().PlayerPawn() != s_hostCopy) {
         Parms::SetPhysics back{ s_hostCopyPhys, {} };
         EngineBridge::Get().Call(s_hostCopy, "SetPhysics", "Actor", &back);

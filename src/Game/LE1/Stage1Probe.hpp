@@ -32,6 +32,7 @@ private:
     void Health(const std::string& tag);
     void SetPool(const std::string& args, bool shields);   // v0.21.200
     void Bones(const std::string& tag);                    // v0.21.226: where a pawn's body (its mesh's bones) is against the actor
+    void PawnState(const std::string& tag);                // v0.21.337: hidden, collision, active, attached
     void Helmet(const std::string& arg);   // v0.21.148 (me1-qa, row I.2): helmet [on|off|toggle] [tag]
     void Teleport(float dist);
     void ConvInfo();
@@ -65,6 +66,7 @@ private:
     void Fight();
     void Targetable(const std::string& args);
     void Protect(const std::string& args, bool invulnerable);
+    void Unity(const std::string& args);
     APawn* m_castPawn = nullptr;
     bool m_convWatch = false;
     UObject* m_lastConv = nullptr;
@@ -104,6 +106,11 @@ private:
     bool m_makoView = false;               // v0.20.110: aim ... view: only the turret's and the cannon's view reads get the gunner's
     uint64_t m_makoEpoch = 0;
     uint64_t m_faceEpoch = 0;
+    // v0.21.332: `gun <tag> [seconds]`: what any pawn's weapon does, the AI squadmates' too
+    struct GunWatch { APawn* pawn = nullptr; double startMs = 0, untilMs = 0; uint64_t epoch = 0; int32_t lastCount = 0; float lastStart = 0; int shots = 0, lines = 0; std::string last; } m_gun;
+    void Gun(const std::string& args);
+    void GunTick(double now);
+    bool m_faceCam = false;   // v0.21.331: `face cam:<target>`: aimed from the camera, not the eye
     // v0.20.26 (000612/000613: the watcher's held click never fired a possessed squadmate): fire [s] holds Controller.bFire
     void Fire(const std::string& args);
     double m_fireUntilMs = 0, m_fireStartMs = 0;

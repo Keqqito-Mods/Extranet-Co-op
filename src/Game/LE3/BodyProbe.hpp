@@ -69,7 +69,7 @@ public:
 
 private:
     BodyProbe() = default;
-    bool Ready(const char* action);                 // in game, no session, same world
+    bool Ready(const char* action, bool clientInSession = false);   // v0.21.164: true = a client in a session may too                 // in game, no session, same world
     void Adopt(UObject* spawned, const char* how);
     void DescribeBody();
     FVector InFrontOfPlayer(float distance) const;

@@ -10,6 +10,7 @@
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "PortCombat.hpp"
+#include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortSquad.hpp"
 
@@ -210,7 +211,20 @@ void PortReact::OnCopyHit(APawn* pawn, const Before& before, const void* parms) 
     std::string reported;
     // ME1 v0.21.6 (session 13 Nov: the gunner's copy reported its Mako hits this way and the host crashed on the first): while
     // PortCombat holds reports (our Mako gunner seat), no hit is reported by its damage either
-    if (!dropped && rs && rs->hitDamage && parms && id && pc.IsAuthorityPawn(pawn) && !pc.ReportsHeld()) {
+    // ME1 v0.21.332 (E3873-1, me1-qa 003873: Tali's shot at Saren met Garrus; her game let it do nothing, and this report took 45 health
+    // and 116 shields from him on the host): never for anyone in the squad. ME1's own rule there is BioActorBehavior.TakeDamage ->
+    // IsFriendlyFire (SFXGame.txt #1460, #3246), and the host's own shot at a squadmate does nothing (003884)
+    PortSquad& sq = PortSquad::Get();
+    const bool squad = PortGame::IsPartyPawn(pawn) || sq.IsPlayerPawn(pawn) || sq.Identify(pawn) != 0;
+#if ME_GAME == 1
+    // v0.21.348 (E4031-1): two drops PortCombat's measure can't send: below 0 (it reads those as no health), and one of under half a point that ends
+    // at the floor. Reported here by the hit's own damage; the first as lethal, as a hit that ends at the floor is
+    const bool killedHere = before.health > 0 && h < 0 && h != -1.0f;
+    const bool atFloor = h >= 0 && h <= 1.01f && before.health - h <= 0.5f && !(before.shields >= 0 && s != -1.0f && before.shields - s > 0.5f);
+#else
+    const bool killedHere = false, atFloor = false;
+#endif
+    if ((!dropped || killedHere || atFloor) && !squad && rs && rs->hitDamage && parms && id && pc.IsAuthorityPawn(pawn) && !pc.ReportsHeld()) {
         float dmg = 0.0f;
         UObject* inst = nullptr;
         APawn* mine = PortSquad::Get().PossessedPawn();
@@ -221,7 +235,7 @@ void PortReact::OnCopyHit(APawn* pawn, const Before& before, const void* parms) 
             r.victimNetID = id;
             r.shieldDamage = std::min(dmg, std::max(0.0f, s));
             r.healthDamage = dmg - r.shieldDamage;
-            r.lethal = 0;
+            r.lethal = killedHere ? 1 : 0;
             NetManager::Get().SendToHost(CH_COMBAT, r, true);
             ++m_stats.copyHitsReported;
             char t[64];
@@ -237,7 +251,7 @@ void PortReact::OnCopyHit(APawn* pawn, const Before& before, const void* parms) 
     snprintf(b, sizeof(b), "health %.1f -> %.1f, shields %.1f -> %.1f", before.health, h, before.shields, s);
     Log("PortReact: a hit on " + eb.NameWithNumber(pawn) + " here (" + (id ? "the host's id " + std::to_string(id) : std::string("not one of the host's pawns")) +
         (pc.IsAuthorityPawn(pawn) ? "" : ", not host-authoritative") + (what.empty() ? "" : ", " + what) + "): " + b +
-        (dropped ? "" : reported.empty() ? " (no drop: nothing to report)" : " (no drop: " + reported + ")") + " (hits on copies " + std::to_string(n) +
+        (dropped ? (reported.empty() ? std::string() : " (" + reported + (killedHere ? ", lethal: it died here first)" : ", at the floor)")) : squad ? " (no drop: one of the squad, not reported)" : reported.empty() ? " (no drop: nothing to report)" : " (no drop: " + reported + ")") + " (hits on copies " + std::to_string(n) +
         ", with a drop " + std::to_string(m_stats.copyHitsDropped) + ", reported by damage " + std::to_string(m_stats.copyHitsReported) + ")");
 }
 

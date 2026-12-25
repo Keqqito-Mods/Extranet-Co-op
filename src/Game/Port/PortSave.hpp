@@ -219,11 +219,16 @@ private:
     bool m_noSaveLogged = false;
 public:
     // v0.19.0: PortWorld's mission follow (the host's map changed; its next save is our way there).
-    void AwaitMissionSave(const std::string& map) { m_missionWait = map; }
+    void AwaitMissionSave(const std::string& map) { m_missionWait = map; m_inPlayMs = 0; }
     const std::string& AwaitingMissionSave() const { return m_missionWait; }
     void ClearAwaitingMissionSave() { m_missionWait.clear(); }
 private:
     std::string m_missionWait;
+    // v0.21.208 (me2-qa 003844): when and in which world we began to play the host's save, on its map (JoinWaitTick)
+    void JoinWaitTick(double now);
+    double m_inPlayMs = 0;
+    uint64_t m_inPlayEpoch = 0;
+    static constexpr double kJoinWaitEndsMs = 60000.0;
     // ... and a load the mod didn't start is resynced with the host.
     void ClientWorldWatch(double now);
     uint64_t m_watchEpoch = 0;

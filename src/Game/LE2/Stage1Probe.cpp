@@ -1610,6 +1610,46 @@ void Stage1Probe::Invulnerable(const std::string& args) {
         " squad pawns" + (m_invulnerable ? " held at full health and shields every tick (on the host, its own Hammerhead too)" : " left alone again"));
 }
 
+// v0.21.224 (me2-qa 003957: sethp 1 on Liara was full again 2 s later, so real enemies never killed her): fragile <tag> on|off: every
+// tick a living pawn's health above 1 is written to 1 and its shields to 0 (the fields sethp and setsh write). It ends by itself when the
+// pawn is down or dead, so a revive keeps the health it gives
+void Stage1Probe::Fragile(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::istringstream in(args);
+    std::string tag, onoff;
+    in >> tag >> onoff;
+    if (Lower(onoff) == "off" || Lower(tag) == "off") {
+        Log("Probe: fragile: off" + std::string(m_fragile ? " (written " + std::to_string(m_fragileHeld) + " times)" : " already"));
+        m_fragile = nullptr;
+        return;
+    }
+    APawn* p = Lower(onoff) == "on" ? FindPawn(tag) : nullptr;
+    if (!p || !eb.IsA(p, "BioPawn") || eb.IsDownOrDead(p)) { Log("Probe: fragile <tag> on|off: no living BioPawn '" + tag + "', or no on/off"); return; }
+    m_fragile = p;
+    m_fragileEpoch = eb.WorldEpoch();
+    m_fragileHeld = 0;
+    Log("Probe: fragile " + eb.NameWithNumber(p) + ": held at 1 health and no shields until it is down or dead");
+    FragileTick();
+}
+
+void Stage1Probe::FragileTick() {
+    if (!m_fragile) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = m_fragile;
+    const bool gone = m_fragileEpoch != eb.WorldEpoch() || !eb.IsLiveObject(p) || eb.IsPendingKill(p);
+    if (gone || eb.IsDownOrDead(p)) {
+        Log("Probe: fragile " + (gone ? std::string("(the pawn is gone)") : eb.NameWithNumber(p) + " is down or dead") + ": off, written " + std::to_string(m_fragileHeld) + " times");
+        m_fragile = nullptr;
+        return;
+    }
+    UObject* dmg = DamageModuleOf(p);
+    if (dmg && Field<float>(dmg, ModuleDamage_CurrentHealth) > 1.0f) { Field<float>(dmg, ModuleDamage_CurrentHealth) = 1.0f; ++m_fragileHeld; }
+    Parms::ObjectReturn s{};
+    eb.Call(p, "GetShields", "BioPawn", &s);
+    UObject* sh = static_cast<UObject*>(s.ReturnValue);
+    if (sh && eb.IsA(sh, "SFXShield_Base") && Field<float>(sh, Shield_CurrentShields) > 0.0f) Field<float>(sh, Shield_CurrentShields) = 0.0f;
+}
+
 void Stage1Probe::InvulnerableTick(double now) {
     if (!m_invulnerable) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -2170,6 +2210,7 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "sethp" || cmd == "setsh") SetPool(arg, cmd == "setsh");
     else if (cmd == "min1") Min1(arg);
     else if (cmd == "invulnerable") Invulnerable(arg);
+    else if (cmd == "fragile") Fragile(arg);   // v0.21.224
     else if (cmd == "state") PawnState(arg);
     else if (cmd == "revive") Revive(arg);
     else if (cmd == "medigel") MedigelLE2::Probe(arg);   // v0.21.83
@@ -3364,9 +3405,16 @@ void Stage1Probe::PetWatchTick(double now) {
 void Stage1Probe::AnimWatch(const std::string& args) {
     EngineBridge& eb = EngineBridge::Get();
     std::istringstream in(args);
-    std::string what;
+    std::string what, word;
     double secs = 0;
-    in >> what >> secs;
+    in >> what;
+    m_animMore.clear();   // v0.21.219: animwatch <pawn> [<pawn> ...] [s]
+    while (in >> word) {
+        if (word.find_first_not_of("0123456789.") == std::string::npos) { secs = atof(word.c_str()); break; }
+        APawn* q = FindPawn(word);
+        if (q) m_animMore.push_back({ q, eb.Location(q) });
+        else Log("Probe: animwatch: no pawn called '" + word + "' here");
+    }
     if (Lower(what) == "off") { if (m_animUntilMs > 0) Log("Probe: animwatch: off"); m_animUntilMs = 0; m_animPawn = nullptr; return; }
     APawn* p = FindPawn(what);
     if (!p) { Log("Probe: animwatch <tag|name|player|shepard|off> [s]: no pawn called '" + what + "' here"); return; }
@@ -3395,14 +3443,21 @@ void Stage1Probe::AnimWatchTick(double now) {
         return;
     }
     if (now < m_animNextMs) return;
-    m_animNextMs = now + 500.0;
-    const FVector l = eb.Location(p);
+    m_animNextMs = now + (m_animMore.empty() ? 500.0 : 1000.0);
     const double dt = std::max(0.001, (now - m_animLastMs) / 1000.0);
-    FVector d = l - m_animLast;
+    m_animLastMs = now;
+    AnimWatchLine(p, m_animLast, dt);
+    for (auto& [q, last] : m_animMore)
+        if (eb.IsLiveObject(q) && !eb.IsPendingKill(q)) AnimWatchLine(q, last, dt);
+}
+
+void Stage1Probe::AnimWatchLine(APawn* p, FVector& last, double dt) {
+    EngineBridge& eb = EngineBridge::Get();
+    const FVector l = eb.Location(p);
+    FVector d = l - last;
     d.Z = 0;
     const double moved = d.Size() / dt;
-    m_animLast = l;
-    m_animLastMs = now;
+    last = l;
     const FVector v = Field<FVector>(p, Actor_Velocity);
     char b[200];
     snprintf(b, sizeof b, ": at (%.0f, %.0f, %.0f), moved %.0f u/s, velocity %.0f, physics %u, hidden %d, controller %s",
@@ -3449,7 +3504,65 @@ void Stage1Probe::AnimWatchTick(double now) {
         for (int i = ch.Count - 1; i >= 0 && ch.Data; --i)
             stack.push_back({ *reinterpret_cast<UObject* const*>(ch.Data + i * AnimBlendChild_Size + AnimBlendChild_Anim), depth + 1 });
     }
-    Log("Probe: animwatch " + eb.NameWithNumber(p) + b + "; sequences " + std::to_string(nSeq) + " [" + seqs + "]; lists [" + lists + "]" +
+    // v0.21.219 (me2-qa 003930): is a scene's anim set on the mesh, does its node play, is the mesh drawn and where, which matinees hold it
+    std::string draw;
+    if (root) {
+        char t[260];
+        const FVector o = Field<FVector>(mesh, PrimComp_Bounds);
+        UObject* beh = Field<UObject*>(p, BioPawn_Behavior);
+        const bool behOk = beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioPawnBehavior");
+        UObject* wi = eb.WorldInfo();
+        snprintf(t, sizeof t, "; drawn %.1f s ago around (%.0f, %.0f, %.0f), component flags 0x%x, updated when not drawn %d, in a matinee %d, anim sets [",
+                 wi ? Field<float>(wi, WorldInfo_TimeSeconds) - Field<float>(mesh, PrimComp_LastRenderTime) : -1.0f, o.X, o.Y, o.Z,
+                 Field<uint32_t>(mesh, PrimComp_Flags) & 0x34, (Field<uint32_t>(mesh, SkelMeshComp_Flags440) & 4) ? 1 : 0,
+                 behOk ? ((Field<uint32_t>(beh, PawnBehavior_Flags33C) & 4) ? 1 : 0) : -1);
+        draw = t;
+        const auto& sets = Field<TArray<UObject*>>(mesh, SkelMeshComp_AnimSets);
+        for (int i = 0; sets.Data && i < std::min(sets.Count, 5); ++i)
+            draw += (i ? " " : "") + (sets.Data[i] && eb.IsLiveObject(sets.Data[i]) ? eb.FullPath(sets.Data[i], 2) : std::string("none"));
+        const FVector mt = Field<FVector>(mesh, PrimComp_Translation);   // v0.21.221
+        const FVector pp = Field<FVector>(p, Actor_PrePivot);   // v0.21.222
+        snprintf(t, sizeof t, "] of %d, mesh offset (%.0f, %.0f, %.0f), PrePivot (%.0f, %.0f, %.0f)", sets.Count, mt.X, mt.Y, mt.Z, pp.X, pp.Y, pp.Z);
+        draw += t;
+        std::vector<UObject*> todo{ root }, done;
+        std::string node = "none";
+        while (!todo.empty() && done.size() < 1500) {   // the scene's node, whatever its weight
+            UObject* n = todo.back();
+            todo.pop_back();
+            if (!n || std::find(done.begin(), done.end(), n) != done.end() || !eb.IsLiveObject(n)) continue;
+            done.push_back(n);
+            if (eb.IsA(n, "AnimNodeSequence")) {
+                if (eb.FNameToString(Field<FNameRaw>(n, AnimNode_NodeName)) != "MatineeAnim") continue;
+                snprintf(t, sizeof t, " w%.2f t%.2f sequence %s", Field<float>(n, AnimNode_TotalWeight), Field<float>(n, AnimSeq_CurrentTime),
+                         Field<UObject*>(n, AnimSeq_AnimSeq) ? "found" : "NOT FOUND");
+                node = eb.FNameToString(Field<FNameRaw>(n, AnimSeq_Name)) + t;
+                break;
+            }
+            if (!eb.IsA(n, "AnimNodeBlendBase")) continue;
+            const auto& ch = Field<TArray<uint8_t>>(n, AnimBlend_Children);
+            for (int i = 0; ch.Data && i < std::min(ch.Count, 64); ++i)
+                todo.push_back(*reinterpret_cast<UObject* const*>(ch.Data + i * AnimBlendChild_Size + AnimBlendChild_Anim));
+        }
+        draw += ", MatineeAnim " + node;
+    }
+    if (UClass* giClass = eb.FindClass("InterpGroupInst")) {
+        std::string held;
+        const auto& latent = Field<TArray<UObject*>>(p, Actor_LatentActions);
+        TArray<UObject*>* all = eb.GObjects();
+        for (int i = 0; all && all->Data && i < all->Count; ++i) {
+            UObject* gi = all->Data[i];
+            if (!gi || !eb.IsA(gi, giClass) || Field<UObject*>(gi, InterpGroupInst_GroupActor) != p) continue;
+            UObject* op = Field<UObject*>(gi, Object_Outer);
+            if (!op || !eb.IsLiveObject(op) || !eb.IsA(op, "SeqAct_Interp") || !(Field<uint32_t>(op, Interp_Flags) & Interp_bIsPlaying)) continue;
+            UObject* g = Field<UObject*>(gi, InterpGroupInst_Group);
+            bool has = false;
+            for (int k = 0; latent.Data && k < std::min(latent.Count, 32); ++k) has = has || latent.Data[k] == op;
+            held += (held.empty() ? "" : "; ") + eb.NameWithNumber(op) + " group " + (g && eb.IsLiveObject(g) ? eb.FNameToString(Field<FNameRaw>(g, InterpGroup_GroupName)) : std::string("?")) +
+                    (has ? "" : " (NOT in its latent actions)");
+        }
+        draw += "; held by [" + held + "]";
+    }
+    Log("Probe: animwatch " + eb.NameWithNumber(p) + b + draw + "; sequences " + std::to_string(nSeq) + " [" + seqs + "]; lists [" + lists + "]" +
         (root ? "" : " (no anim tree)"));
 }
 
@@ -3830,6 +3943,7 @@ void Stage1Probe::Tick() {
     }
     if (m_outfitWaiting) OutfitLiveTick(now);   // v0.19.106
     InvulnerableTick(now);   // v0.19.47
+    FragileTick();   // v0.21.224: after it, so this one wins
     if (m_doorCheckAtMs > 0 && now >= m_doorCheckAtMs) {
         m_doorCheckAtMs = 0;
         if (m_doorCheck && eb.WorldEpoch() == m_doorCheckEpoch && !eb.IsPendingKill(m_doorCheck))

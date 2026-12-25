@@ -209,6 +209,7 @@ void RegisterSpecialSupport(const SpecialSupport* support);
 struct StandInSupport {
     std::string (*side)(APawn* pawn) = nullptr;                          // host: "" = none
     std::string (*join)(APawn* standIn, const std::string& side) = nullptr;   // client: what it did, for the log
+    bool (*joinHostile)(APawn* pawn, std::string& how) = nullptr;   // ME1 v0.21.347: into a squad hostile to the players
     std::string (*describe)(APawn* pawn) = nullptr;   // v0.20.68 (000874: a copy on the hostile squad still showed "Talk"): for the log
 };
 const StandInSupport* GetStandInSupport();

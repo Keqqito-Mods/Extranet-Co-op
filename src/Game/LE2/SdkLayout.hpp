@@ -43,6 +43,7 @@ constexpr uint64_t RF_PendingKill       = 0x0000000020000000ull;  // UE3 UnObjBa
 // --- Engine.Actor / Pawn / Controller / PlayerController / Camera / WorldInfo (Engine_classes.h) --------------
 constexpr size_t Actor_Location     = 0x0118;      // AActor (LE3 0x108)
 constexpr size_t Actor_Rotation     = 0x0124;
+constexpr size_t Actor_PrePivot     = 0x013C;   // FVector (v0.21.222): LocalToWorld takes it off the location
 constexpr size_t Actor_Velocity     = 0x0148;
 constexpr size_t Actor_WorldInfo    = 0x01B0;
 constexpr size_t Actor_Tag          = 0x01B8;      // FName
@@ -60,7 +61,18 @@ constexpr size_t BioPawn_VisorMesh          = 0x087C;
 constexpr size_t BioPawn_FacePlateMesh      = 0x0884;
 constexpr size_t Henchman_HelmetMesh        = 0x0B74;   // USkeletalMeshComponent* (ASFXPawn_Henchman)
 static_assert(SkelMeshComp_Animations == SkelMeshComp_SkeletalMesh + 0x18 && BioPawn_FacePlateMesh == BioPawn_HairMesh + 0x18, "LE2 mesh parts");
+// v0.21.219 (me2-qa 003930: Shepard missing in our shuttle scene), animwatch's drawing part (LE2 SDK Engine_classes.h, SFXGame_classes.h)
+constexpr size_t PrimComp_Bounds            = 0x008C;   // FBoxSphereBounds: Origin first (UPrimitiveComponent)
+constexpr size_t PrimComp_Flags             = 0x0168;   // HiddenGame 0x4, bOwnerNoSee 0x10, bOnlyOwnerSee 0x20
+constexpr size_t PrimComp_Translation       = 0x01E0;   // FVector (v0.21.221)
+constexpr size_t PrimComp_LastRenderTime    = 0x020C;   // float, WorldInfo.TimeSeconds
+constexpr size_t SkelMeshComp_AnimSets      = 0x0324;   // TArray<UAnimSet*>
+constexpr size_t SkelMeshComp_Flags440      = 0x0440;   // bUpdateSkelWhenNotRendered 0x4
+constexpr size_t PawnBehavior_Flags33C      = 0x033C;   // m_bInMatinee 0x4 (UBioPawnBehavior)
+static_assert(SkelMeshComp_Flags440 > SkelMeshComp_AnimSets && PrimComp_LastRenderTime == 0x020C, "LE2 animwatch");
+constexpr size_t AnimObject_SkelComponent   = 0x0060;   // USkeletalMeshComponent* (UAnimObject, before UAnimNode at 0x68; Engine_classes.h LE2)
 constexpr size_t AnimNode_NodeName          = 0x00C0;   // FName (UAnimNode)
+static_assert(AnimObject_SkelComponent == 0x0060 && AnimObject_SkelComponent + 8 == 0x0068 && AnimNode_NodeName > AnimObject_SkelComponent, "UAnimObject.SkelComponent (LE2)");
 constexpr size_t AnimNode_TotalWeight       = 0x00D0;   // float NodeTotalWeight
 constexpr size_t AnimBlend_Children         = 0x00E8;   // TArray<FAnimBlendChild> (UAnimNodeBlendBase)
 constexpr size_t AnimBlendChild_Size        = 0x0040;   // FAnimBlendChild: RootMotion 0x00, Name 0x20, Anim 0x28, Weight 0x30
@@ -69,6 +81,7 @@ constexpr size_t AnimBlendChild_Anim        = 0x0028;
 constexpr size_t AnimBlendChild_Weight      = 0x0030;
 constexpr size_t AnimBlendList_ActiveChild  = 0x0114;   // int ActiveChildIndex (UAnimNodeBlendList)
 constexpr size_t AnimSeq_Name               = 0x00E8;   // FName AnimSeqName (UAnimNodeSequence)
+constexpr size_t AnimSeq_AnimSeq            = 0x00F0;   // UAnimSequence* the one found by that name (UAnimNodeSequence)
 constexpr size_t AnimSeq_Rate               = 0x0110;   // float
 constexpr size_t AnimSeq_CurrentTime        = 0x0114;   // float
 constexpr size_t AnimSeq_Flags              = 0x0130;   // bPlaying 0x1
@@ -309,6 +322,10 @@ constexpr size_t BioWorldInfo_CurrentConversation = 0x0A4C;  // UBioConversation
 constexpr size_t BioWorldInfo_FlagsB0C = 0x0B0C;
 constexpr uint32_t BioWorldInfo_bPausedByFocusLoss = 0x00000400;
 constexpr size_t BioPawn_Squad = 0x0834;                     // ABioBaseSquad*
+// v0.21.247 (F4127-1): what BioPawn.IsHostile goes by (native, exe+0xaa4c00): the pawn's FactionClass, else its squad's SquadFaction, else not hostile
+constexpr size_t BioPawn_FactionClass = 0x0770;              // UClass* (ABioPawn; OldFactionClass follows)
+constexpr size_t BioBaseSquad_SquadFaction = 0x02BC;         // UClass* (ABioBaseSquad)
+static_assert(BioPawn_FactionClass == 0x770 && BioBaseSquad_SquadFaction == 0x2BC, "ABioPawn.FactionClass / ABioBaseSquad.SquadFaction (LE2)");
 constexpr size_t BioPawn_Behavior = 0x083C;                  // UBioPawnBehavior* m_oBehavior
 // v0.21.73 (C2, `cover key`): UBioEpicPawnBehavior.m_eCurrentActionState (EActionStateVariable: 0 explore, 1 combat), SDK LE2
 // SFXGame_classes.h; ABioPlayerController's flag word (CoverRespectsRotation 0x40)
@@ -320,6 +337,7 @@ constexpr uint32_t BioPC_CoverRespectsRotation = 0x00000040;
 constexpr size_t BioPawn_PowerManager = 0x090C;              // USFXPowerManager*
 constexpr size_t BioPawn_FlagsA94 = 0x0A94;
 constexpr uint32_t BioPawn_bIsDead = 0x20000000;
+constexpr uint32_t BioPawn_bDeathPowerUsed = 0x40000000;   // m_bDeathPowerUsed (SDK LE2, FlagsA94): state Downed sets it, no script clears it
 constexpr size_t BioBaseSquad_Members = 0x028C;              // TArray<FMemberData>
 constexpr size_t MemberData_SquadMember = 0x0018;            // APawn*
 constexpr size_t MemberData_Size = 0x003C;                   // array stride (confirmed in game 2026-10-17: 0x40 reads garbage)
@@ -336,6 +354,9 @@ constexpr size_t Shield_CurrentShields = 0x03E0;             // float (ASFXShiel
 // v0.19.94 (3 Nov C2): the regen delay ApplyDamage restarts (SFXGame.txt #31513: ShieldRegenTimer = GetShieldRegenDelay())
 constexpr size_t Shield_RegenTimer     = 0x03DC;             // float, transient (ASFXShield_Base)
 static_assert(Shield_RegenTimer + 4 == Shield_CurrentShields, "ShieldRegenTimer, CurrentShields (LE2 SDK)");
+// v0.21.233: MaxShields (FScaledFloat at 0x300, its Value +0x20; ASFXShield_Base, SFXGame_classes.h LE2)
+constexpr size_t Shield_MaxShieldsValue = 0x0300 + 0x20;
+static_assert(Shield_MaxShieldsValue == 0x0320 && Shield_MaxShieldsValue < Shield_RegenTimer, "ASFXShield_Base.MaxShields.Value (LE2)");
 // v0.19.10 (overnight Track 3 item 7, the slow co-op regen): USFXModule_DamageParty (SFXGame_classes.h LE2). Its Regen()
 // (SFXGame dump) adds MaxHealth * HealthRegenRate * DeltaTime each tick while bHealthRegenerates and no shield's
 // ShieldRegenTimer runs; HealthRegenTimeout is not read there. TimeLastHurt = WorldInfo.TimeSeconds of the last
@@ -507,6 +528,10 @@ constexpr size_t Power_TimeUntilNextUse = 0x0198;          // float
 // v0.19.16 (Track 3 item 5, fake casts; SFXGame_classes.h LE2): SFXPower wraps the old BioPower, whose transient flags are
 // what the native BioSeqAct_FakeUsePowerOn uses (bDisableAnimation / bDisableVFX / bDisableDamageAndEffects on the action).
 constexpr size_t Power_OldPower = 0x0160;                  // UBioPower* (USFXPower), transient
+constexpr size_t Power_CapabilityType = 0x01A9;            // v0.21.237: byte EBioCapabilityTypes (USFXPower, SFXGame_classes.h LE2)
+constexpr uint8_t BioCaps_Death = 9;
+constexpr uint32_t PawnBehavior_bCanUseDeathCapabilities = 0x00010000;   // v0.21.237: in PawnBehavior_Flags33C (UBioPawnBehavior)
+static_assert(Power_CapabilityType == 0x1A9 && Power_CapabilityType > Power_TimeUntilNextUse && PawnBehavior_Flags33C == 0x33C, "SFXPower.CapabilityType, BioPawnBehavior flags (LE2)");
 constexpr size_t PowerManager_SharedCooldownRemaining = 0x0090;   // float (USFXPowerManager), transient
 constexpr size_t BioPower_Script = 0x0088;                 // UBioPowerScript* (UBioPower)
 constexpr size_t BioPower_CooldownRemaining = 0x00A4;      // float m_fCooldownRemaining
@@ -525,7 +550,10 @@ constexpr size_t KeyBind_Flags = 0x0018;                   // v0.19.140: FKeyBin
 constexpr uint32_t KeyBind_bControl = 0x1, KeyBind_bShift = 0x2, KeyBind_bAlt = 0x4;
 static_assert(KeyBind_Flags + 4 == KeyBind_PackedStride, "FKeyBind (LE2)");
 constexpr size_t ActorFactory_SpawnPoints = 0x010C;        // TArray<AActor*> (USeqAct_ActorFactory, base of SFXSeqAct_AIFactory)
+constexpr size_t ActorFactory_Factory = 0x0150;            // UActorFactory* (USeqAct_ActorFactory; SDK LE2 Engine_classes.h)
+constexpr size_t BioActorFactory_ActorType = 0x00A8;       // UBioActorType* (UBioActorFactory; SDK LE2 SFXGame_classes.h), a pawn's PawnType
 constexpr size_t ActorFactory_SpawnCount = 0x0158;         // int
+static_assert(ActorFactory_Factory + 8 == ActorFactory_SpawnCount && BioActorFactory_ActorType == 0x00A8, "SeqAct_ActorFactory.Factory (LE2)");
 constexpr size_t ActorFactory_SpawnedCount = 0x0164;       // int
 // v0.21.114 (n18, me2-qa 002794): USeqAct_ActorFactory flags at 0x16C (bEnabled 0x1, bIsSpawning 0x2, bCheckSpawnCollision 0x4) and
 // USFXSeqAct_AIFactory flags at 0x18C (bTestSpawnVisibility 0x4, bAbortOnFailSpawn 0x8); SDK LE2 Engine_classes.h / SFXGame_classes.h
@@ -569,6 +597,10 @@ constexpr uint32_t SeqEvent_bEnabled   = 0x00000001;
 constexpr size_t Behavior_Flags14C     = 0x014C;           // UBioActorBehavior
 constexpr uint32_t Behavior_bMin1HealthOverride = 0x00000008;
 constexpr uint32_t Behavior_bMin1Health         = 0x00000010;
+// v0.21.248 (004144): BioActorBehavior.IsPlotProtected (native, exe+0x9af1f0): with the override set the first bit, else the actor type's. The game's
+// ModifyDamage makes every hit on such a pawn 0
+constexpr uint32_t Behavior_bPlotProtected         = 0x01000000;
+constexpr uint32_t Behavior_bPlotProtectedOverride = 0x02000000;
 constexpr size_t SFXEngine_HenchmanRecords = 0x0AF4;       // TArray<FHenchmanSaveRecord> (USFXEngine)
 constexpr size_t SaveGame_HenchmanRecords  = 0x0480;       // TArray<FHenchmanSaveRecord> (USFXSaveGame)
 constexpr size_t HenchRecord_Powers        = 0x0000;       // TArray<FPowerSaveRecord> (FHenchmanSaveRecord, SDK size 0xDE)
@@ -640,9 +672,12 @@ constexpr size_t SeqVarLink_Stride     = 0x004C;           // FSeqVarLink
 constexpr size_t SeqVarLink_LinkedVariables = 0x0000;      // TArray<USequenceVariable*>
 constexpr size_t SeqVarLink_LinkDesc   = 0x0010;           // FString
 constexpr size_t SeqVarObject_ObjValue = 0x00AC;           // UObject* (USeqVar_Object)
+constexpr size_t GetNearestObject_Flags = 0x00F8;          // UBioSeqAct_GetNearestObject (SDK LE2): bGetFurthest 0x1
 constexpr size_t Interp_InterpData     = 0x0144;           // UInterpData* (USeqAct_Interp)
 constexpr size_t Interp_Position       = 0x0158;           // float
 constexpr size_t Interp_PlayRate       = 0x0154;           // float (v0.21.202: probe hammer chase; Engine_classes.h USeqAct_Interp)
+constexpr size_t AttachToActor_Flags  = 0x0118;           // v0.21.229: bDetach 0x1 (USeqAct_AttachToActor, Engine_classes.h LE2)
+constexpr uint32_t AttachToActor_bDetach = 0x1u;
 constexpr size_t Interp_Flags170       = 0x0170;           // bIsPlaying 0x1, bPaused 0x2
 constexpr size_t SeqVarFloat_FloatValue = 0x0090;          // float (USeqVar_Float)
 static_assert(Interp_PlayRate + 4 == Interp_Position && Interp_Flags170 == Interp_Position + 0x18, "USeqAct_Interp (LE2)");
@@ -679,6 +714,9 @@ static_assert(SeqInputLink_LinkedOp + 0x10 == SeqInputLink_Flags, "LinkedOp, Que
 static_assert(SeqEvent_TriggerCount == 0x0110 && SeqEvent_Originator == 0x00FC, "SequenceEvent fields (LE2)");
 // The names the shared port modules use (each port game defines them).
 constexpr size_t Actor_HiddenFlags  = Actor_Flags278;
+constexpr uint32_t Actor_bTickIsDisabled = 0x00000040;  // v0.21.227: in Actor_Flags278 (Engine_classes.h LE2 AActor)
+constexpr uint32_t Actor_bNoTick    = 0x02000000;       // v0.21.227: in Actor_Flags280 (Engine_classes.h LE2 AActor)
+static_assert(Actor_Flags280 == Actor_Flags278 + 8, "LE2 actor flags");
 constexpr size_t Actor_CollideFlags = Actor_Flags27C;
 constexpr size_t Pawn_PickupFlags   = Pawn_Flags5E0;
 
@@ -975,6 +1013,7 @@ static_assert(offsetof(LineOfSightTo, bTryAlternateTargetLoc) == 0x14 && offseto
 struct DriverLeave { uint32_t bForceLeave; uint32_t ReturnValue; uint8_t pad[0x30]; };
 static_assert(offsetof(TryToDrive, ReturnValue) == 0x08 && offsetof(DriverLeave, ReturnValue) == 0x04, "vehicle parms (LE2)");
 // AActor_execSetBase_Parms (v0.19.1: undo a local attach of the squadmate a client controls)
+struct ForceUpdate { uint32_t bTransformOnly; };                                    // v0.21.227: ActorComponent.ForceUpdate (Engine_f_structs.h LE2)
 struct SetBase { void* NewBase; FVectorRaw NewFloor; void* SkelComp; FNameRaw AttachName; };
 static_assert(offsetof(SetBase, SkelComp) == 0x14 && offsetof(SetBase, AttachName) == 0x1C, "SetBase layout (LE2)");
 constexpr uint8_t PHYS_Falling = 2;
@@ -1000,6 +1039,9 @@ struct MoveTowardLocation { FVectorRaw vLocation; float fOffset; };
 struct TouchEvent { void* Other; void* OtherComp; FVectorRaw HitLocation; FVectorRaw HitNormal; };
 static_assert(sizeof(TouchEvent) == 0x28 && offsetof(TouchEvent, HitNormal) == 0x1C, "Actor.Touch parms (LE2)");
 struct UnTouchEvent { void* Other; };
+struct ForceUpdateComponents { uint32_t bCollisionUpdate; uint32_t bTransformOnly; };   // v0.21.222: AActor_execForceUpdateComponents_Parms (native)
+struct VolumeEncompasses { void* Other; uint32_t ReturnValue; uint32_t pad; };   // v0.21.220: AVolume_execEncompasses_Parms (native)
+static_assert(offsetof(VolumeEncompasses, ReturnValue) == 0x08, "Volume.Encompasses parms (LE2)");
 struct LocomotionSetAcceleration { FVectorRaw Acceleration; };
 struct LocomotionSetDesiredRotation { FRotatorRaw DesiredRotation; };
 static_assert(sizeof(LocomotionSetAcceleration) == 0xC && sizeof(LocomotionSetDesiredRotation) == 0xC, "SFXModule_Locomotion parms (LE2)");

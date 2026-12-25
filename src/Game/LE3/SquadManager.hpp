@@ -88,9 +88,15 @@ public:
     SquadmateID IdentifySquadmate(APawn* pawn);
     bool IsPartyPawn(APawn* pawn);                 // Shepard or any henchman
     bool HostInMission() const { return m_hostInMission; }
+    // v0.21.177 (E4099-1): client: the host is in a fight on the map we are on (for at least minMs), or left one there less than withinMs ago
+    bool HostFightsHere(double minMs = 0.0) const;
+    bool HostFightEndedHere(double withinMs) const;
+    // v0.21.178 (E4117-1): client: when the host's fight on this hub's own map (the arena) began, 0 when there is none
+    double HubFightSinceMs() const;
     std::string HostSpecialSection() const;      // v0.7.0 item 21: "Atlas mech" etc. while the host is in one, else ""
     std::string PossessionStatus() const { return m_possessionStatus; }
     const PlayerVitalsEntry& MyVitals() const { return m_myVitals; }
+    bool DownHere() const;                         // v0.21.165 (E3955-1): client: the squadmate we play is down (the host says so)
     bool IsPuppet(APawn* p) const { return m_puppetsWithAIDisabled.count(p) != 0; }
     // Host (game thread): true if this order targets a squadmate a connected player claimed (v0.6.0).
     bool BlockHostOrder(APawn* ordered, const char* orderEvent);
@@ -185,6 +191,15 @@ private:
     SquadmateID m_claims[kMaxPlayers] = {};
     std::vector<SquadmateID> m_available;
     bool m_hostInMission = false;       // v0.18.15: the host is in a pawn section (PawnSection), combat or not
+    double m_hostFightSinceMs = 0;      // v0.21.177 (E4099-1): client: when the host's roster first said so, and when it stopped
+    double m_hostFightEndMs = 0;
+    uint64_t m_hostFightEpoch = 0;      // our world when it stopped
+    std::string m_hostFightMap;
+    double m_fightReturnTryMs = 0;      // FollowHostOutOfFight
+    int m_fightReturnTries = 0;
+    bool m_fightDroneChecked = false;   // v0.21.178
+    void FollowHostOutOfFight(double now);
+    void RemoveScoreDrone();
     std::string m_claimWaitWhy;         // v0.18.28 (A3): why our claimed squadmate isn't ours yet (logged on change)
     int m_claimWaitLogs = 0;
     bool m_pawnSection = false;
@@ -280,6 +295,7 @@ private:
     APawn* m_hostShepardPuppet = nullptr;                      // client pawn mirroring the host's Shepard
     bool m_puppetHadCollide = true, m_puppetHadBlock = true;   // its collision before we turned it off
     PlayerVitalsEntry m_myVitals{};
+    APawn* m_downFireBlocked = nullptr;            // v0.21.165: our downed squadmate, whose fire input is off
 
     // v0.13.0 (stage 9 §1): story borrows a squadmate (SquadStoryBorrow.cpp).
     struct Lend {

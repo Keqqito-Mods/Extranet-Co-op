@@ -19,6 +19,7 @@
 #include "GameState.hpp"
 #include "PortSquad.hpp"
 #include "SdkLayout.hpp"
+#include "AnimRefLE1.hpp"
 #include "Stage1Probe.hpp"
 
 namespace ME3Coop {
@@ -165,10 +166,10 @@ GrenadePacket Make(GrenadeOp op, uint8_t id, uint8_t slot) {
 // 003795). So the child is played and weighted here, as CoverLE1::FollowBlends does while a node's own blend is idle; when the node
 // starts a blend of its own (a shot), it goes on from there.
 constexpr double kArmMs = 1130.0, kArmInMs = 150.0, kArmOutMs = 200.0;
-// v0.21.324: off by default until it has been seen to work in the game (003806, 003814); probe 'grenade arm on' (each copy)
-bool s_armOn = false;
+// v0.21.325: on (seen on both copies, 003830; off in v0.21.324 after 003806 and 003814); probe 'grenade arm off' (each copy)
+bool s_armOn = true;
 constexpr double kReleaseMs = 380.0;       // host: a co-op player's grenade leaves so long after its arm started
-struct Arm { APawn* p = nullptr; int32_t index = 0; UObject* node = nullptr; int32_t nodeIndex = 0; int child = 0, rest = 0; uint64_t epoch = 0; double atMs = 0; };
+struct Arm { APawn* p = nullptr; int32_t index = 0; UObject* node = nullptr; AnimRefLE1::NodeId id; int child = 0, rest = 0; uint64_t epoch = 0; double atMs = 0; };
 std::vector<Arm> s_arms;
 
 float* ChildWeight(UObject* node, int i) {
@@ -230,7 +231,7 @@ bool StartArm(APawn* p, std::string& how) {
     Parms::PlayAnim pa{ 0u, 1.0f, 0.0f };
     if (!eb.Call(seq, "PlayAnim", "AnimNodeSequence", &pa)) { how = "PlayAnim FAILED"; return false; }
     a.p = p; a.index = Field<int32_t>(p, Object_Index);
-    a.nodeIndex = Field<int32_t>(a.node, Object_Index);
+    a.id = AnimRefLE1::Of(a.node);   // v0.21.344
     a.epoch = eb.WorldEpoch(); a.atMs = EngineBridge::NowMs();
     HoldNode(a.node);
     s_arms.push_back(a);
@@ -242,7 +243,7 @@ void ArmTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     for (size_t i = 0; i < s_arms.size();) {
         const Arm a = s_arms[i];
-        const bool live = a.epoch == eb.WorldEpoch() && eb.IsLiveAt(a.p, a.index) && eb.IsLiveAt(a.node, a.nodeIndex);
+        const bool live = a.epoch == eb.WorldEpoch() && eb.IsLiveAt(a.p, a.index) && AnimRefLE1::Same(a.id);
         const double t = now - a.atMs;
         const uint32_t flags = live ? Field<uint32_t>(a.node, BioBlend_Flags) : 0;
         const int target = live ? Field<int32_t>(a.node, BioBlend_TargetChild) : 0;
@@ -271,7 +272,7 @@ void ArmTick(double now) {
 }
 
 // Host: our own Shepard's node turns to its ThrowGrenade child (his throw state leaves 3 only 0.14-0.28 s later, 003806)
-struct ShepNode { APawn* p = nullptr; int32_t index = 0; UObject* root = nullptr; UObject* node = nullptr; int32_t nodeIndex = 0; int child = -1; double triedMs = 0; } s_shepNode;
+struct ShepNode { APawn* p = nullptr; int32_t index = 0; UObject* root = nullptr; UObject* node = nullptr; AnimRefLE1::NodeId id; int child = -1; double triedMs = 0; } s_shepNode;
 
 bool ShepardThrows(APawn* shep, double now) {
     EngineBridge& eb = EngineBridge::Get();
@@ -279,14 +280,14 @@ bool ShepardThrows(APawn* shep, double now) {
     UObject* mesh = Field<UObject*>(shep, Pawn_Mesh);
     UObject* root = mesh && eb.IsLiveObject(mesh) && eb.IsA(mesh, "SkeletalMeshComponent") ? Field<UObject*>(mesh, SkelMeshComp_Animations) : nullptr;
     const int32_t index = Field<int32_t>(shep, Object_Index);
-    if (s.p != shep || s.index != index || s.root != root || (s.node && !eb.IsLiveAt(s.node, s.nodeIndex))) { s = ShepNode(); s.p = shep; s.index = index; s.root = root; }
+    if (s.p != shep || s.index != index || s.root != root || (s.node && !AnimRefLE1::Same(s.id))) { s = ShepNode(); s.p = shep; s.index = index; s.root = root; }
     if (!s.node) {
         if (s.triedMs > 0 && now - s.triedMs < 2000.0) return false;
         s.triedMs = now;
         UObject* seq = nullptr;
         std::string how;
         if (!FindThrow(shep, s.node, s.child, seq, how)) { s.node = nullptr; return false; }
-        s.nodeIndex = Field<int32_t>(s.node, Object_Index);
+        s.id = AnimRefLE1::Of(s.node);
     }
     return Field<int32_t>(s.node, BioBlend_TargetChild) == s.child;
 }

@@ -36,7 +36,10 @@ static bool IsNormandyMap(const std::string& map) { return Lower(map).rfind("bio
 static bool IsHubMap(const std::string& map) {
     const std::string l = Lower(map);
     // v0.10.0: + the Citadel DLC apartment and party (BioP_CitApt).
-    return l.rfind("biop_cithub", 0) == 0 || l.rfind("biop_citprs", 0) == 0 || l.rfind("biop_citapt", 0) == 0;
+    // v0.21.176 (me3-qa 004073: no body and no control for the client in the apartment): that DLC's hub is one map, BioP_CitHot; the
+    // apartment (BioP_CitApt), the Strip and the arena are levels of it, so BioP_CitApt is never the map's name. In the arena's fights
+    // Shepard is a combat pawn (SFXSeqAct_ToggleCombatPawn): InMission() is true then, and the bodies are off as in a mission
+    return l.rfind("biop_cithub", 0) == 0 || l.rfind("biop_citprs", 0) == 0 || l.rfind("biop_citapt", 0) == 0 || l.rfind("biop_cithot", 0) == 0;
 }
 
 bool WalkBodies::IsBodyMap(const std::string& map) { return IsNormandyMap(map) || IsHubMap(map); }

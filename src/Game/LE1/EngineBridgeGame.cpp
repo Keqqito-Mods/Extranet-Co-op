@@ -23,6 +23,7 @@
 #include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortHud.hpp"
+#include "PortCombat.hpp"
 #include "PortSquad.hpp"
 #include "StoreLE1.hpp"
 #include "CoverLE1.hpp"
@@ -98,6 +99,8 @@ std::atomic<uint32_t> s_sellAllJunkName{ 0xFFFFFFFFu };   // v0.21.2: BioSFHandl
 std::atomic<uint32_t> s_clearPathName{ 0xFFFFFFFFu };     // v0.21.6: BioSquadPlayer.ClearPathHistory (the +0xc856f6 guard)
 std::atomic<uint32_t> s_touchName{ 0xFFFFFFFFu };         // v0.21.11: Actor.Touch / UnTouch (the trigger-stream storm)
 std::atomic<uint32_t> s_untouchName{ 0xFFFFFFFFu };
+std::atomic<uint32_t> s_resurrectName{ 0xFFFFFFFFu };     // v0.21.331: BioBaseSquad.Resurrect
+std::atomic<uint32_t> s_isMin1Name{ 0xFFFFFFFFu };        // v0.21.330: BioActorBehavior.IsMin1Health
 std::atomic<void*> s_triggerStreamClass{ nullptr };       // BioTriggerStream
 // v0.21.233 (KNOWN_ISSUES "after the Eden Prime scene with Ashley, a co-op player's fire clicks fired the host's Shepard", the 23 Nov
 // session F2): BioPawn.Tick (SFXGame.txt #5782, no pawn class overrides it, fire handling is all it does) starts BioActiveShoot on any
@@ -268,6 +271,72 @@ int s_streamTouchSkips = 0;
 std::string g_mirrorTouchLet;
 static bool FrozenByUs(APawn* pawn);   // v0.21.300: SetAIEnabled(false) made its controller BioAI_Inactive (below)
 namespace {
+// v0.21.328 (E3836-1; me1-qa 003842/003848/003850: each screen drew black the squadmate it only mirrors, its light environment no longer
+// updated; its tick was on, and only DoStasis(true) of the trigger it stood in lit it): the game keeps, per pawn, the streaming triggers
+// it stands in (Pawn_StreamTriggers), and with the touches skipped a mirrored squadmate kept those of where it was last played here.
+// DoStasis adds or removes the trigger, updates the pawn's components, then decides on stasis only for a pawn with bCollideWorld
+// (+0xCD4CC0): that flag is off during the call, so the table follows the body and OnEnteringStasis (the 22 s stall, 001392) can't run
+bool HasStreamTrigger(APawn* pawn, const FNameRaw& name) {
+    const auto& map = Field<TArray<uint8_t>>(pawn, Pawn_StreamTriggers);
+    const uint32_t* bits = Field<uint32_t*>(pawn, Pawn_StreamTriggersBits + 0x10);
+    if (!bits) bits = &Field<uint32_t>(pawn, Pawn_StreamTriggersBits);
+    for (int i = 0; map.Data && i < std::min(map.Count, 128); ++i) {
+        if (!(bits[i / 32] & (1u << (i % 32)))) continue;
+        const FNameRaw& k = Field<FNameRaw>(map.Data + static_cast<size_t>(i) * StreamTriggerEntry_Size, 0);
+        if (k.Index == name.Index && k.Number == name.Number) return true;
+    }
+    return false;
+}
+// v0.21.335 (E3919-1; me1-qa 003919: on the host a client's downed squadmate was pitch black): a death turns the pawn's collision off
+// (BioPawnBehavior.ReactToDeath, SFXGame.txt #5144: m_bIsDead, then SetCollision(FALSE, TRUE, TRUE)), which untouches the trigger it lies in.
+// The game's own UnTouch (#24341) leaves a dead pawn's table alone, and so do we now. Up again somewhere else it would keep that trigger
+// (E3836-1's stale entry), so the kept ones are looked at again at its next touch, and go if it doesn't stand in them
+struct KeptTrigger { APawn* pawn; UObject* trigger; FNameRaw name; uint64_t epoch; };
+std::vector<KeptTrigger> s_keptTriggers;
+bool TouchesActor(APawn* pawn, const UObject* actor) {
+    const auto& touching = Field<TArray<UObject*>>(pawn, Actor_Touching);
+    for (int i = 0; touching.Data && i < std::min(touching.Count, 64); ++i) if (touching.Data[i] == actor) return true;
+    return false;
+}
+void KeepStreamTriggers(UObject* trigger, APawn* pawn, bool touch) {
+    EngineBridge& eb = EngineBridge::Get();
+    static int s_keptLogs = 0;
+    if (!touch && eb.IsDead(pawn)) {
+        if (!HasStreamTrigger(pawn, Field<FNameRaw>(trigger, Object_Name))) return;
+        for (const KeptTrigger& k : s_keptTriggers) if (k.pawn == pawn && k.trigger == trigger && k.epoch == eb.WorldEpoch()) return;
+        s_keptTriggers.push_back({ pawn, trigger, Field<FNameRaw>(trigger, Object_Name), eb.WorldEpoch() });
+        if (s_keptLogs++ < 40) Log("EngineBridge: " + eb.NameWithNumber(trigger) + " stays in the streaming triggers of our copy of " + eb.NameWithNumber(pawn) + ": it is dead or down (its light stays)");
+        return;
+    }
+    if (touch && !s_keptTriggers.empty() && !eb.IsDead(pawn)) {
+        std::vector<KeptTrigger> mine;
+        for (auto it = s_keptTriggers.begin(); it != s_keptTriggers.end();) {
+            const bool stale = it->epoch != eb.WorldEpoch();
+            if (!stale && it->pawn != pawn) { ++it; continue; }
+            if (!stale && it->trigger != trigger) mine.push_back(*it);
+            it = s_keptTriggers.erase(it);
+        }
+        for (const KeptTrigger& k : mine) {
+            if (!eb.IsLiveObject(k.trigger) || !eb.IsA(k.trigger, "BioTriggerStream")) continue;
+            const FNameRaw& n = Field<FNameRaw>(k.trigger, Object_Name);
+            if (n.Index != k.name.Index || n.Number != k.name.Number || TouchesActor(pawn, k.trigger)) continue;
+            if (s_keptLogs++ < 40) Log("EngineBridge: " + eb.NameWithNumber(pawn) + " is up again outside " + eb.NameWithNumber(k.trigger));
+            KeepStreamTriggers(k.trigger, pawn, false);   // it adds itself again if the pawn's touch of it is still to come
+        }
+    }
+    if (HasStreamTrigger(pawn, Field<FNameRaw>(trigger, Object_Name)) == touch) return;
+    uint32_t& flags = Field<uint32_t>(pawn, Actor_CollideFlags);
+    const uint32_t was = flags & Actor_bCollideWorld;
+    flags &= ~Actor_bCollideWorld;
+    Parms::DoStasis ds{ pawn, touch ? 1u : 0u };
+    const bool ok = eb.Call(trigger, "DoStasis", "BioTriggerStream", &ds);
+    flags |= was;
+    static int s_logs = 0;
+    if (s_logs < 40 || s_logs % 500 == 0)
+        Log("EngineBridge: " + eb.NameWithNumber(trigger) + (touch ? " added to" : " taken from") + " the streaming triggers of our copy of " + eb.NameWithNumber(pawn) +
+            " " + eb.FNameToString(eb.TagOf(pawn)) + " (its light follows it; no streaming, no stasis; " + std::to_string(s_logs + 1) + " so far)" + (ok ? "" : " (DoStasis FAILED)"));
+    ++s_logs;
+}
 bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void* parms) {
     if (!parms) return true;
     EngineBridge& eb = EngineBridge::Get();
@@ -328,6 +397,8 @@ bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void
                 ", not frozen by us (it takes the pawn in or out of stasis)");
         return true;
     }
+    if (PortSquad::Get().Identify(static_cast<APawn*>(other)) != 0)   // v0.21.328
+        KeepStreamTriggers(trigger, static_cast<APawn*>(other), fname.Index == s_touchName.load(std::memory_order_relaxed));
     if (s_streamTouchSkips < 20 || s_streamTouchSkips % 500 == 0)
         Log("EngineBridge: " + eb.NameWithNumber(trigger) + "'s touch by " + eb.NameWithNumber(other) + " (AI off, " + eb.NameWithNumber(c) +
             ") skipped: streaming triggers follow the players' own pawns (" + std::to_string(s_streamTouchSkips + 1) + " so far)");
@@ -859,6 +930,33 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         }
         g_origProcessEvent(object, function, parms, result);
         if (track && s_peDepth > 0) --s_peDepth;
+        // v0.21.331 (002357: Tali, dead at the host, was up on the client before the host's revive, 'Resurrect refused here'): log only, when
+        // the engine gets a whole squad up in a session, and whom the host still has down then
+        if (fname.Number == 0 && fname.Index == s_resurrectName.load(std::memory_order_relaxed) && GetCurrentThreadId() == s_peThread &&
+            NetManager::Get().IsActive() && EngineBridge::Get().IsA(object, "BioBaseSquad")) {
+            static int s_logs = 0;
+            if (s_logs < 40 && ++s_logs) {
+                EngineBridge& eb = EngineBridge::Get();
+                std::string who;
+                for (APawn* p : PortGame::SquadMembers())
+                    who += (who.empty() ? "" : ", ") + eb.NameWithNumber(p) + (eb.IsDownOrDead(p) ? " down" : " up") + (PortCombat::Get().HostSaysDead(p) ? " (the host has it down)" : "");
+                Log("EngineBridge: the engine ran " + eb.NameWithNumber(object) + ".Resurrect here: " + (who.empty() ? std::string("no members") : who));
+            }
+        }
+        // v0.21.330 (003838, 003864: a late joiner's Saren carried our 1-HP floor, so each hit at 60 % or less met the Joker scene's
+        // condition, IsMin1Health; the host's had lost its own when the scene ended): Kismet's question about a copy gets the host's
+        // answer. The damage code asks from script to script, which never comes here, so the floor still holds
+        if (parms && fname.Number == 0 && fname.Index == s_isMin1Name.load(std::memory_order_relaxed) && GetCurrentThreadId() == s_peThread &&
+            NetManager::Get().IsClient()) {
+            bool host = false;
+            uint32_t& ret = *static_cast<uint32_t*>(parms);
+            if (PortCombat::Get().HostMin1Health(object, host) && (ret != 0) != host) {
+                static int s_logs = 0;
+                if (s_logs < 20 && ++s_logs)
+                    Log("EngineBridge: IsMin1Health of " + EngineBridge::Get().NameWithNumber(object) + " asked here: " + (host ? "yes" : "no") + ", as at the host (ours says " + (ret ? "yes" : "no") + ")");
+                ret = host ? 1u : 0u;
+            }
+        }
         // v0.21.6 (+0xc856f6, five client crashes 13 Nov): the squad walk after ClearPathHistory casts each member's Controller
         if (track && fname.Number == 0 && fname.Index == s_clearPathName.load(std::memory_order_relaxed)) ConvEndGuardArm(object);
         // v0.21.244 (15 Dec people session note 1): a streaming trigger's touch that ran may have asked a player's body's room away;
@@ -924,7 +1022,7 @@ void EngineBridge::RefreshGameHooks() {
     if (s_classesDone && PortHooks::g_handleEventName.load() != 0xFFFFFFFFu && PortHooks::g_selectResponseName.load() != 0xFFFFFFFFu &&
         PortHooks::g_activatedName.load() != 0xFFFFFFFFu && PortHooks::g_updateCameraName.load() != 0xFFFFFFFFu &&
         PortHooks::g_sfUpdateName.load() != 0xFFFFFFFFu && s_fadeHolsterName.load() != 0xFFFFFFFFu && s_showMenuGuiName.load() != 0xFFFFFFFFu && s_showShopGuiName.load() != 0xFFFFFFFFu && s_beginAnimName.load() != 0xFFFFFFFFu && s_sellAllJunkName.load() != 0xFFFFFFFFu && s_pawnTickName.load() != 0xFFFFFFFFu && s_possessName.load() != 0xFFFFFFFFu &&
-        GalaxyLE1::g_travelConfirmName.load() != 0xFFFFFFFFu && s_clearPathName.load() != 0xFFFFFFFFu && s_touchName.load() != 0xFFFFFFFFu &&
+        GalaxyLE1::g_travelConfirmName.load() != 0xFFFFFFFFu && s_clearPathName.load() != 0xFFFFFFFFu && s_touchName.load() != 0xFFFFFFFFu && s_isMin1Name.load() != 0xFFFFFFFFu && s_resurrectName.load() != 0xFFFFFFFFu &&
         s_triggerStreamClass.load() != nullptr && s_setupMainMenuName.load() != 0xFFFFFFFFu && s_profileLoadedName.load() != 0xFFFFFFFFu &&
         s_spawnGameOverName.load() != 0xFFFFFFFFu) return;
     if (NowMs() < s_nextTryMs) return;   // a name not in the pools yet costs a whole walk: once every 2 s
@@ -990,6 +1088,14 @@ void EngineBridge::RefreshGameHooks() {
         FNameRaw n{};
         if (FindName("Tick", n)) s_pawnTickName.store(n.Index);
     }
+    if (s_resurrectName.load() == 0xFFFFFFFFu) {   // v0.21.331
+        FNameRaw n{};
+        if (FindName("Resurrect", n)) s_resurrectName.store(n.Index);
+    }
+    if (s_isMin1Name.load() == 0xFFFFFFFFu) {   // v0.21.330
+        FNameRaw n{};
+        if (FindName("IsMin1Health", n)) s_isMin1Name.store(n.Index);
+    }
     if (s_possessName.load() == 0xFFFFFFFFu) {   // v0.21.240
         FNameRaw n{};
         if (FindName("Possess", n)) s_possessName.store(n.Index);
@@ -1026,6 +1132,8 @@ static UObject* PlayerSquadOf(EngineBridge& eb) {
 
 // v0.19.0: "in a mission" for ME1 co-op = the player's squad has a second member here (missions, the Citadel). Members
 // are BioSquadPlayer entries at stride 0x74 (TESTING.md ME1 Stage 1).
+// A client that plays the only squadmate (Kaidan after Jenkins' death) is still in a mission: Shepard's copy is a BioPawn too
+// and counts here (003830). ME2's check takes henchmen only, so it needed its own rule (LE2 v0.21.231).
 bool EngineBridge::DetectInMission() {
     UObject* squad = PlayerSquadOf(*this);
     if (!squad) return false;

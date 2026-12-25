@@ -308,6 +308,7 @@ private:
     UClass* m_seqEventClass = nullptr;
 
     struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; };
+    double m_hubFightDropped = 0;       // v0.21.178 (E4117-1): client: the hub fight whose held events were dropped
     std::vector<Pending> m_pending;     // client: events not found / world not ready yet
     std::vector<UObject*> m_waitingEvts;   // v0.21.95: found here, still waiting to run (not touches); see WaitingHostEvents
 

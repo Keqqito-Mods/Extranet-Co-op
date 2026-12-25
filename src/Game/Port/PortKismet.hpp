@@ -120,10 +120,14 @@ private:
         bool barDone = false;            // its success ran here in this world (ours, or another player's result)
 #endif
     };
-    struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; bool waited = false; };
+    struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; bool waited = false;
+                        int raisers = -1; std::string raiserPkg{}; double sceneMs = 0; };   // ME1 v0.21.352 (SceneRaisesIt): -1 = not looked up yet
     struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; };   // v0.21.72: visibleMs 0 = level still hidden
 
     void ResetWorld();
+#if ME_GAME == 1
+    bool SceneRaisesIt(Entry& e, PendingEvt& pd, double now);   // v0.21.352 (E4053-1)
+#endif
     bool Alive(const Entry& e) const;
     void ScanSlice();
     void Snapshot(Entry& e) const;

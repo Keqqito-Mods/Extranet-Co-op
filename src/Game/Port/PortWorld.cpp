@@ -252,6 +252,7 @@ void PortWorld::HostTick(double now) {
     const bool cine = LocalCinematic();
     const bool change = cine != m_sentCinematic;
     const bool reliable = change || now - m_lastCinematicSendMs > 2000.0;
+    if (clients && cine) SceneTimeLog(now);   // v0.21.214: beside the client's
     if (clients && (reliable || (cine && now - m_lastCamSendMs >= 50.0))) {
         if (change) Log(std::string("PortWorld: host cutscene ") + (cine ? "started" : "ended") + " (game mode " +
                         PortGame::ModeName(eb.CurrentGameMode()) + ")");
@@ -339,6 +340,9 @@ void PortWorld::SendStreamStates(bool force) {
         p.enabledBits |= 1u << p.count;
         ++p.count;
     }
+    // ME3's E3956-1 (003956): a host whose world has just loaded may have no names at all yet; its empty list would switch the client's own
+    // off. Names with none on is a real answer (usual in ME1) and is still sent.
+    if (total == 0) return;
     const uint32_t hash = Crc32(reinterpret_cast<const uint8_t*>(&p), sizeof(p));
     const double now = EngineBridge::NowMs();
     if (!force && hash == m_streamStatesHash && now - m_streamStatesFullMs < 3000.0) return;
@@ -639,6 +643,37 @@ void PortWorld::ProbeDoors() {
 // v0.19.11 (overnight Track 3 item 8): the host's cutscene camera and black screen on clients (ME3's WorldSync
 // OnCameraUpdated / BlackScreenTick). The host's scene counts here on its map once our world has settled, in a mission
 // or while we watch its hub scene (PortScenes D1); elsewhere in a hub our own game goes on.
+void PortWorld::SceneTimeLog(double now) {
+#if ME_GAME == 2
+    EngineBridge& eb = EngineBridge::Get();
+    std::string scene;
+    float t = 0, fov = 0;
+    if (now - m_timeLogMs < 2000.0 || !PortScenes::Get().OurCinematicAt(&scene, &t)) return;
+    m_timeLogMs = now;
+    FVector at; FRotator r;
+    if (!eb.GetCameraPOV(at, r, fov)) return;
+    char line[260];
+    snprintf(line, sizeof line, "PortWorld: scene time: %s at %.2f s; camera (%.0f %.0f %.0f) yaw %d fov %.0f%s", scene.c_str(), t, at.X, at.Y, at.Z, r.Yaw & 0xFFFF, fov,
+             m_mirror ? " (the host's)" : "");
+    std::string out = line;
+    if (m_mirror) {
+        snprintf(line, sizeof line, ", ours (%.0f %.0f %.0f)", m_ownCamLoc.X, m_ownCamLoc.Y, m_ownCamLoc.Z);
+        out += line;
+    }
+    std::vector<APawn*> who{ PortSquad::Get().LocalShepard() };
+    for (uint8_t slot = 1; slot < kMaxPlayers; ++slot) who.push_back(PortSquad::Get().FindCompanion(PortSquad::Get().ClaimOf(slot)));
+    for (APawn* p : who) {
+        if (!p || !eb.IsLiveObject(p)) continue;
+        const FVector l = eb.Location(p);
+        snprintf(line, sizeof line, " (%.0f %.0f %.0f) yaw %d physics %d", l.X, l.Y, l.Z, Field<FRotator>(p, Actor_Rotation).Yaw & 0xFFFF, Field<uint8_t>(p, Actor_Physics));
+        out += "; " + eb.NameWithNumber(p) + line;
+    }
+    Log(out);
+#else
+    (void)now;
+#endif
+}
+
 void PortWorld::MirrorTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     const bool here = m_hostCinematic && eb.WorldSettled() && SameMapAsHost() && (eb.InMission() || PortScenes::Get().HubWatching());
@@ -648,7 +683,22 @@ void PortWorld::MirrorTick(double now) {
         if (here && m_cineSinceMs <= 0) m_cineSinceMs = now;
     }
     const bool fresh = m_camMs > 0 && now - m_camMs < 500.0;
-    const bool mirror = here && fresh && GameState::Get().Settings().cinematicMirror.load();
+    bool leads = false;
+#if ME_GAME == 2
+    // v0.21.214 (me2-qa 003896, the shuttle on Exp1Lvl3: a crate and an empty wall while the host saw Liara and Shepard): our own copy of the
+    // scene runs ahead of the host's, so its own camera is the one that fits our actors; the host's again once ours is over
+    std::string ownScene;
+    float ownTime = 0;
+    leads = here && PortScenes::Get().OurSceneLeads(&ownScene, &ownTime);
+    if (leads != m_ownLeads) {
+        m_ownLeads = leads;
+        char t[32];
+        snprintf(t, sizeof t, "%.1f s", ownTime);
+        Log(leads ? "PortWorld: our own " + ownScene + " runs ahead of the host's (at " + t + "): our own camera" : std::string("PortWorld: our own scene ahead of the host's is over"));
+    }
+    if (here) SceneTimeLog(now);
+#endif
+    const bool mirror = here && fresh && !leads && GameState::Get().Settings().cinematicMirror.load();
     UObject* pc = eb.PC();
     UObject* cam = (mirror && pc && eb.IsLiveObject(pc)) ? Field<UObject*>(pc, PC_PlayerCamera) : nullptr;
     if (cam && (!eb.IsLiveObject(cam) || eb.IsPendingKill(cam))) cam = nullptr;
@@ -707,6 +757,7 @@ void PortWorld::OnCameraUpdated() {
     if (!m_mirror || !NetManager::Get().IsClient()) return;
     EngineBridge& eb = EngineBridge::Get();
     if (!eb.WorldSettled()) return;
+    { FRotator r; float f = 0; eb.GetCameraPOV(m_ownCamLoc, r, f); }
     eb.SetCameraPOV(m_camLoc, m_camRot, m_camFov);
     ++m_mirrorFrames;
 }

@@ -273,16 +273,41 @@ int InCoverChild(UObject* nd, std::string* names) {
     }
     return pick >= 0 ? pick : (ch.Count > 1 ? 1 : 0);
 }
+// v0.21.235 (me1-code, ME1's crash 004014, E4014-1): the game can give a pawn a new anim tree while its mesh component stays; the old
+// nodes are freed and other objects take their addresses, and IsLiveObject says yes to those. A kept node counts only while its GObjects
+// slot, class, name and mesh component are what they were; the slot and class are read first, only then is it an anim node.
+struct KeptNode { UObject* node; int32_t index; const void* cls; FNameRaw name; const void* skel; };
+KeptNode KeepNode(UObject* n) {
+    return { n, Field<int32_t>(n, Object_Index), Field<const void*>(n, Object_Class), Field<FNameRaw>(n, AnimNode_NodeName), Field<const void*>(n, AnimObject_SkelComponent) };
+}
+bool SameNode(const KeptNode& k) {
+    if (!k.node || !EngineBridge::Get().IsLiveObject(k.node)) return false;
+    if (Field<int32_t>(k.node, Object_Index) != k.index || Field<const void*>(k.node, Object_Class) != k.cls) return false;
+    const FNameRaw& n = Field<FNameRaw>(k.node, AnimNode_NodeName);
+    return n.Index == k.name.Index && n.Number == k.name.Number && Field<const void*>(k.node, AnimObject_SkelComponent) == k.skel;
+}
+UObject* TreeRootOf(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* mesh = Field<UObject*>(p, Pawn_Mesh);
+    return (mesh && eb.IsLiveObject(mesh) && eb.IsA(mesh, "SkeletalMeshComponent")) ? Field<UObject*>(mesh, SkelMeshComp_Animations) : nullptr;
+}
 std::unordered_map<APawn*, bool> s_nodesLogged;
 void HoldCoverNodes(APawn* p, bool inCover) {
     EngineBridge& eb = EngineBridge::Get();
-    struct Cache { std::vector<UObject*> nodes; double ms = -1e18; uint64_t epoch = 0; };
+    struct Cache { std::vector<UObject*> nodes; std::vector<KeptNode> kept; UObject* root = nullptr; double ms = -1e18; uint64_t epoch = 0; };
     static std::unordered_map<APawn*, Cache> s_cache;   // the tree walked at most every 2 s per pawn
     Cache& c = s_cache[p];
     const double now = EngineBridge::NowMs();
     bool stale = c.epoch != eb.WorldEpoch() || now - c.ms > 2000.0;
-    for (UObject* nd : c.nodes) if (!eb.IsLiveObject(nd)) stale = true;
-    if (stale) { CoverNodes(p, c.nodes); c.ms = now; c.epoch = eb.WorldEpoch(); }
+    UObject* root = TreeRootOf(p);
+    if (root != c.root) stale = true;
+    for (size_t i = 0; !stale && i < c.kept.size(); ++i) stale = !SameNode(c.kept[i]);
+    if (stale) {
+        CoverNodes(p, c.nodes);
+        c.kept.clear();
+        for (UObject* nd : c.nodes) c.kept.push_back(KeepNode(nd));
+        c.root = root; c.ms = now; c.epoch = eb.WorldEpoch();
+    }
     const std::vector<UObject*>& nodes = c.nodes;
     bool& logged = s_nodesLogged[p];
     if (nodes.empty()) { if (!logged && inCover) { logged = true; Log("CoverLE2: " + Nm(p) + " has no BioAnimNodeCover2Type in its anim tree"); } return; }

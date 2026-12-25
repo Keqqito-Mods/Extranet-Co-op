@@ -412,6 +412,16 @@ void PortCastFx::OnPowerCast(UObject* pawnObj, void* parms) {
                 dropped(eb.NameWithNumber(pawn) + "'s " + eb.FNameToString(name) + ": a Shepard that isn't our player pawn (" +
                         (eb.PlayerPawn() ? eb.NameWithNumber(eb.PlayerPawn()) : std::string("none")) + ") and no squad member");
             else if (GameInfo::kGameId == 1) SendEnemyCast(pawn, eb.FNameToString(name), target, aim);   // v0.21.144 (ME1 G3): shown on the clients' copies
+#if ME_GAME == 2
+            // v0.21.244 (003676, 004062): an enemy's combat drone (engineers, geth primes) comes from its cast alone, so the clients' copies
+            // cast it too (no damage, impacts swallowed); PortCombat gives both drones the same id. Other enemy casts stay the host's.
+            else if (UObject* power = *static_cast<UObject**>(parms); power && cs->readCast(power, name, target, aim)) {
+                const std::string label = eb.FNameToString(name);
+                if (label.rfind("CombatDrone", 0) == 0 && label.find("Attack") == std::string::npos && label.find("Shock") == std::string::npos &&
+                    label.find("Death") == std::string::npos)
+                    SendEnemyCast(pawn, label, target, aim);
+            }
+#endif
             return;
         }
     }

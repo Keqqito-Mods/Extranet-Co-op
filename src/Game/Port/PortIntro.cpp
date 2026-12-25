@@ -17,6 +17,7 @@
 #include "PortHooks.hpp"
 #include "PortPlot.hpp"
 #include "PortSave.hpp"
+#include "PortScenes.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
 
@@ -52,6 +53,9 @@ std::string Pretty(std::string tag) {
     if (Lower(tag).rfind("hench_", 0) == 0) tag = tag.substr(6);
     if (!tag.empty()) tag[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(tag[0])));
     return tag.empty() ? std::string("-") : tag;
+}
+std::string PrettySquad(const std::string& t1, const std::string& t2) {   // for the lines players read: a one-pick squad names only its one
+    return t2.empty() ? Pretty(t1) : Pretty(t1) + " and " + Pretty(t2);
 }
 constexpr double kResendMs = 5000.0;
 constexpr double kStartWithoutAfterMs = 30000.0;
@@ -242,7 +246,11 @@ void PortIntro::OnFinalizeParty(UObject* handler, void* parms) {
     // v0.20.2 (ME1 WORKLIST_2026-10-27 item 3): the same member twice (ME1's "nothing picked" is members 0, 0) or an unset pick
     // isn't a squad: never held and replayed, the game decides on it as it is
     const std::string t1 = MemberTag(handler, m1), t2 = MemberTag(handler, m2);
-    if (net.IsHost() && m_host == HostState::Holding && (m1 < 0 || m2 < 0 || m1 == m2 || t1.empty() || t2.empty() || Lower(t1) == Lower(t2))) {
+    // v0.21.211 (ME2, me2-qa 003880: the Shadow Broker's ship, BioP_Exp1Lvl2-4): BioSeqAct_ShowPartySelectionOneGUI's screen takes one
+    // squadmate (SetMaxHenchmen 1) and HandleEvent then sets member 2 to -1 itself (SFXGame.txt #19835): that is a whole squad there.
+    // ME1's screen never does so (its "nothing picked" is 0, 0).
+    const bool onePick = GameInfo::kGameId == 2 && m1 >= 0 && m2 == -1 && !t1.empty();
+    if (net.IsHost() && m_host == HostState::Holding && !onePick && (m1 < 0 || m2 < 0 || m1 == m2 || t1.empty() || t2.empty() || Lower(t1) == Lower(t2))) {
         Log("PortIntro: the confirm [" + squad + "] (members " + std::to_string(m1) + ", " + std::to_string(m2) +
             ") isn't a squad of two: not held, passed to the game as it is");
         return;
@@ -406,7 +414,7 @@ void PortIntro::HostTick(double now) {
             return;
         }
         const int secs = static_cast<int>(held / 1000.0);
-        const std::string squad = m_held ? "Your squad (" + Pretty(MemberTag(open, m_heldMembers[0])) + ", " + Pretty(MemberTag(open, m_heldMembers[1])) + ") " : std::string();
+        const std::string squad = m_held ? "Your squad (" + PrettySquad(MemberTag(open, m_heldMembers[0]), MemberTag(open, m_heldMembers[1])) + ") " : std::string();
         m_line = allReady ? std::string("Everyone is ready: confirm your squad.")
                : m_startWithout ? "Not waiting (" + who + "): confirm your squad; late players follow after the launch."
                : m_held ? squad + "launches when every player is ready: " + who + " (" + std::to_string(secs) + " s)."
@@ -496,7 +504,7 @@ void PortIntro::ClientLaunch() {
     m_ownConfirmed = false;
     m_clientSinceMs = EngineBridge::NowMs();
     m_clientEpoch = EngineBridge::Get().WorldEpoch();
-    m_line = "The host launched the mission with " + Pretty(m_party[0]) + " and " + Pretty(m_party[1]) + ". You follow it in a moment.";
+    m_line = "The host launched the mission with " + PrettySquad(m_party[0], m_party[1]) + ". You follow it in a moment.";
     m_confirmPending = false;
     if (UObject* own = OpenScreen()) {
         EngineBridge& eb = EngineBridge::Get();
@@ -558,7 +566,7 @@ void PortIntro::LateScreenTick(double now) {
     Log("PortIntro: our own squad screen came up after the host's launch (the host is on " + hostMap + "): picking the host's squad [" +
         Pretty(m_party[0]) + ", " + Pretty(m_party[1]) + "] (members " + std::to_string(idx[0]) + ", " + std::to_string(idx[1]) + ")");
     Confirm(own, true, "the host's earlier launch");
-    m_line = "The host already launched the mission with " + Pretty(m_party[0]) + " and " + Pretty(m_party[1]) + ". You follow it in a moment.";
+    m_line = "The host already launched the mission with " + PrettySquad(m_party[0], m_party[1]) + ". You follow it in a moment.";
 }
 
 // v0.21.116 (ME2, me2-qa 002905: our confirm at the host's launch went to BioSFHandler_PCPartySelection_0, then our world settled
@@ -626,8 +634,11 @@ void PortIntro::ClientTick(double now) {
         // v0.20.104 (ME1): the mission goes on in this map once our own squad screen closed (the cover hid the launch movie)
         const bool ownClosed = GameInfo::kGameId == 1 && m_ownConfirmed && eb.WorldEpoch() == m_clientEpoch &&
                                now - m_clientSinceMs > 500.0 && !OpenScreen();
-        if (ownClosed || eb.WorldEpoch() != m_clientEpoch || now - m_clientSinceMs > kCoverAfterLaunchMs) {
-            Log(std::string("PortIntro: cover lifted (") + (ownClosed ? "our own squad screen closed; the mission goes on in this map" :
+        // v0.21.214 (ME2, me2-qa 003896: the cover hid the whole approach film, 30 s): a film or cutscene of our own plays in this map now
+        const bool ownFilm = GameInfo::kGameId == 2 && m_ownConfirmed && !m_confirmPending && eb.WorldEpoch() == m_clientEpoch && now - m_clientSinceMs > 1000.0 &&
+                             !OpenScreen() && (eb.CurrentGameMode() == 8 || PortScenes::Get().OurCinematicPlaying(nullptr));
+        if (ownFilm || ownClosed || eb.WorldEpoch() != m_clientEpoch || now - m_clientSinceMs > kCoverAfterLaunchMs) {
+            Log(std::string("PortIntro: cover lifted (") + (ownFilm ? "our own film or scene plays" : ownClosed ? "our own squad screen closed; the mission goes on in this map" :
                 eb.WorldEpoch() != m_clientEpoch ? "a new world" : "30 s after the launch") + ")");
             m_ownConfirmed = false;
             m_confirmPending = false;
@@ -819,7 +830,8 @@ void PortIntro::Probe(const std::string& args) {
                     else if (m2 < 0 && Lower(MemberTag(h, i)) != Lower(MemberTag(h, m1))) m2 = i;
                 }
             }
-            if (m1 < 0 || m2 < 0 || (m1 == m2 && !forced)) {
+            const bool one = GameInfo::kGameId == 2 && given && b.empty() && m1 >= 0;   // v0.21.211: `confirm <tag>` on a one-pick screen
+            if (!one && (m1 < 0 || m2 < 0 || (m1 == m2 && !forced))) {
                 Log("PortIntro: cooptest intro confirm" + (given ? " " + a + " " + b : std::string()) + ": no two different squadmates (" +
                     std::to_string(count) + " on the screen; `cooptest intro state` lists them" +
                     (given && m1 >= 0 && m1 == m2 ? "; the same one twice needs `force`: the game closes the screen without a launch" : "") + ")");
@@ -847,7 +859,7 @@ void PortIntro::Probe(const std::string& args) {
         if (!net.InjectPacket(0, bytes, why)) Log("PortIntro: cooptest intro " + cmd + " refused: " + why);
         return;
     }
-    Log("PortIntro: cooptest intro [state | open [nostream] | hold | ready <2|1|0> | without | confirm [m1 m2 [force]] | cancel | screen | launch <tag> [tag] | off | notready <s>]");
+    Log("PortIntro: cooptest intro [state | open [nostream] | hold | ready <2|1|0> | without | confirm [m1 [m2 [force]]] | cancel | screen | launch <tag> [tag] | off | notready <s>]");
 }
 
 } // namespace ME3Coop

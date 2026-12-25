@@ -1,15 +1,18 @@
 #include "ClientDeathLE2.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "Core/Log.hpp"
 #include "EngineBridge.hpp"
 #include "GameState.hpp"
 #include "Network/NetManager.hpp"
 #include "PortGame.hpp"
+#include "PortScenes.hpp"
 #include "PortWorld.hpp"
 #include "PortSquad.hpp"
 #include "HammerLE2.hpp"
@@ -41,6 +44,40 @@ struct CreateWeaponsParms { void* ChkLoadout; uint8_t pad[0x10]; };
 struct BestWeaponParms { uint32_t bForceADifferentWeapon; uint8_t pad[0x14]; };
 static_assert(offsetof(SetupForParms, pad) == 0x08 && offsetof(CreateWeaponsParms, pad) == 0x08, "SetupFor / CreateWeapons parms (SDK LE2)");
 bool s_invDone = false;                    // v0.21.58: this death's inventory looked at
+
+// v0.21.213 (me2-qa 003887, Exp1Lvl3's landing: our own copy of the scene ended 6 s after the host's, took the given-back Garrus back to
+// the world's origin and left him there; he fell out of the world, and so did the Shepard copy our PC sat on meanwhile: every get-up
+// 'beside the host's Shepard' came from that copy, dead at once, 5 min of black): the host's own position, as it sends it
+constexpr float kFarFromHost = 3000.0f;    // PortSquad's kMaxCompanionStartDistance
+bool FarFromHost(APawn* p, float& dist) {
+    EngineBridge& eb = EngineBridge::Get();
+    PortSquad& sq = PortSquad::Get();
+    TransformSample s;
+    if (!p || !eb.InMission() || !sq.HostInMission() || sq.HostSpecialMode() != 0 || !sq.RemoteSample(0, EngineBridge::NowMs(), s)) return false;
+    dist = (eb.Location(p) - FVector(s.pos[0], s.pos[1], s.pos[2])).Size();
+    return dist > kFarFromHost;
+}
+bool PutAtHost(APawn* p, float back, float side) {
+    TransformSample s;
+    if (!PortSquad::Get().RemoteSample(0, EngineBridge::NowMs(), s)) return false;
+    const double yaw = s.yaw * (6.283185307179586 / 65536.0);
+    Parms::SetLocation loc{ { s.pos[0] - static_cast<float>(std::cos(yaw) * back - std::sin(yaw) * side),
+                              s.pos[1] - static_cast<float>(std::sin(yaw) * back + std::cos(yaw) * side), s.pos[2] + 20.0f }, 0 };
+    Field<FVector>(p, Actor_Velocity) = FVector(0, 0, 0);
+    return EngineBridge::Get().Call(p, "SetLocation", "Actor", &loc) && loc.ReturnValue;
+}
+void KeepBodyAtHost(double now) {   // the Shepard copy our PC sits on while our squadmate is down
+    static double s_lastMs = 0;
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* body = eb.PlayerPawn();
+    float d = 0;
+    if (now - s_lastMs < 500.0 || !body || !eb.IsLiveObject(body) || eb.IsA(body, "Vehicle") || body != PortSquad::Get().LocalShepard()) return;
+    s_lastMs = now;
+    if (!FarFromHost(body, d)) return;
+    const bool ok = PutAtHost(body, 0.0f, 0.0f);
+    if (s_logs++ < 20) Log("ClientDeathLE2: the Shepard copy we look from was " + std::to_string(static_cast<int>(d)) + " units from the host's Shepard: put where he is: " + (ok ? "OK" : "REFUSED"));
+}
 
 APawn* s_last = nullptr;                   // our last live pawn (a BioPawn, not a vehicle)
 APawn* s_dead = nullptr;                   // the one that died here
@@ -219,6 +256,15 @@ bool GetUp(APawn* p, double now) {
         Log("ClientDeathLE2: " + Nm(p) + (called ? (r.ReturnValue ? " resurrected" : " not resurrected (Resurrect false)") : " Resurrect FAILED") +
             (hench ? " (a henchman: out of its ragdoll first)" : "") + "; alive " + (eb.IsDownOrDead(p) ? "no" : "yes") + ", physics " +
             std::to_string(Field<uint8_t>(p, Actor_Physics)));
+        float gone = 0;
+        if (hench && !eb.IsDownOrDead(p) && FarFromHost(p, gone)) {   // v0.21.213: out of the void before it dies there again
+            std::string how = "no ragdoll";
+            const bool out = Field<uint8_t>(p, Actor_Physics) != kPhysRigidBody || EndRagdollLE2(p, how);
+            const bool put = PutAtHost(p, 150.0f, 120.0f);
+            Log("ClientDeathLE2: " + Nm(p) + " fell " + std::to_string(static_cast<int>(gone)) + " units from the host's Shepard: ragdoll " + (out ? "ended" : "did NOT end") +
+                " (" + how + "), moved beside him: " + (put ? "OK" : "REFUSED"));
+            if (out && put) s_possessAtMs = now + 300.0;
+        }
         if (hench) return false;
     }
     if (now < s_possessAtMs) return false;
@@ -266,6 +312,12 @@ bool GetUp(APawn* p, double now) {
         if (APawn* copy = HammerLE2::HostCopy()) { HammerLE2::PlaceBeside(p, copy, 450.0f); where = "beside the host's Hammerhead"; }
         host = nullptr;
     }
+    float off = 0;
+    if (alive && host && host != p && eb.IsLiveObject(host) && FarFromHost(host, off)) {   // v0.21.213: our copy of him isn't where he is
+        const bool put = PutAtHost(p, 150.0f, 120.0f);
+        where = "beside the host's own position (our copy of his Shepard is " + std::to_string(static_cast<int>(off)) + " units off): " + (put ? "OK" : "REFUSED");
+        host = nullptr;
+    }
     if (alive && host && host != p && eb.IsLiveObject(host)) {
         const FVector h = eb.Location(host);
         const FRotator hr = eb.Rotation(host);
@@ -289,8 +341,117 @@ bool GetUp(APawn* p, double now) {
     Log("ClientDeathLE2: " + Nm(p) + (alive ? ": alive" : ": still dead") + (possessed ? ", ours" : ", NOT ours") + ", " + where +
         (modeOff ? ", the game-over GUI mode off" : "") + "; game mode now " + std::to_string(eb.CurrentGameMode()) +
         " (try " + std::to_string(s_tries) + ")");
+    if (!alive && eb.IsA(p, "SFXPawn_Henchman")) s_revived = false;   // v0.21.213: dead again since the Resurrect: once more
     if (alive && possessed) { s_upAtMs = now; s_upWhere = eb.Location(p); s_upFell = where == "where it fell"; }
     return alive && possessed;
+}
+// v0.21.213 (003887): our own scene that ends after our squadmate was given back leaves it where the scene had it. Once our own scene is
+// over (10 s at most after it), a squadmate we play that far from the host, who is in play, goes beside him.
+// v0.21.218 (me2-qa 003924, Exp1Lvl4's opening: Garrus was given back 0.14 s before our own copy of the scene ended; its end put him from
+// the origin to (-2123 582 -1539), where nothing holds him, and he fell 1027 units before the fall rule took him): the scene counts from
+// before we have him back too, and a squadmate that falls after it with no floor within 1000 units under it goes beside the host at once
+bool NoFloorBelow(APawn* p, bool falling = true) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || (falling && Field<uint8_t>(p, Actor_Physics) != Parms::PHYS_Falling)) return false;
+    const FVector at = eb.Location(p);
+    Parms::ActorTrace t{};
+    t.TraceStart = { at.X, at.Y, at.Z + 40.0f };
+    t.TraceEnd = { at.X, at.Y, at.Z - 1000.0f };
+    return eb.Call(pc, "Trace", "Actor", &t) && !t.ReturnValue;   // world only: no pawn under us counts as a floor
+}
+// v0.21.220 (me2-qa 003935: moved beside the host 0.5 s after the scene he fell again: the floor's own levels, BioA_Exp1Lvl4_051/_060/_080,
+// had gone here (003924's reading 1.3 s into the fall) and came back as he touched BioTriggerStream_6 again): put beside the host he is held
+// still, the stream triggers he stands in are touched again, and he walks once there is a floor under him, or after 8 s
+struct FloorWait { APawn* pawn = nullptr; uint64_t epoch = 0; double fromMs = 0, checkMs = 0; };
+FloorWait s_floorWait;
+void FloorWaitTick(double now) {
+    FloorWait& w = s_floorWait;
+    if (!w.pawn || now - w.checkMs < 50.0) return;
+    w.checkMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = static_cast<int>(eb.CurrentGameMode());
+    if (w.epoch != eb.WorldEpoch() || !eb.IsLiveObject(w.pawn) || eb.IsPendingKill(w.pawn)) { w.pawn = nullptr; return; }
+    const bool gone = PortSquad::Get().PossessedPawn() != w.pawn || eb.PlayerPawn() != w.pawn || eb.IsDownOrDead(w.pawn) ||
+                      PortGame::IsCinematicMode(mode) || PortGame::IsConversationMode(mode);
+    const bool floor = !gone && !NoFloorBelow(w.pawn, false), late = now - w.fromMs > 8000.0;
+    if (!gone && !floor && !late) {
+        if (Field<uint8_t>(w.pawn, Actor_Physics) != Physics_None) {
+            Parms::SetPhysics none{ Physics_None, {} };
+            eb.Call(w.pawn, "SetPhysics", "Actor", &none);
+        }
+        Field<FVector>(w.pawn, Actor_Velocity) = FVector(0, 0, 0);
+        return;
+    }
+    if (Field<uint8_t>(w.pawn, Actor_Physics) == Physics_None) {
+        Parms::SetPhysics walk{ Physics_Walking, {} };
+        eb.Call(w.pawn, "SetPhysics", "Actor", &walk);
+    }
+    Log("ClientDeathLE2: our " + Nm(w.pawn) + " walks again after " + std::to_string(static_cast<int>(now - w.fromMs)) + " ms: " +
+        (gone ? "it is in a scene or no longer ours" : floor ? "there is a floor under it" : "still NO floor under it"));
+    w.pawn = nullptr;
+}
+// v0.21.220: which levels stop or start being shown here within 5 s of a scene, to the frame
+void SceneLevelsLog(double now, double sceneMs) {
+    static std::vector<std::string> s_shown;
+    static int s_logs = 0;
+    static uint64_t s_epoch = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_logs = 0; s_shown.clear(); }
+    if (sceneMs <= 0 || now - sceneMs > 5000.0 || s_logs >= 20) { s_shown.clear(); return; }
+    std::vector<std::string> shown = PortWorld::Get().VisibleLevelList();
+    if (!s_shown.empty()) {
+        std::string gone, come;
+        for (const auto& s : s_shown) if (std::find(shown.begin(), shown.end(), s) == shown.end()) gone += " " + s;
+        for (const auto& s : shown) if (std::find(s_shown.begin(), s_shown.end(), s) == s_shown.end()) come += " " + s;
+        if (!gone.empty() || !come.empty()) {
+            ++s_logs;
+            Log("ClientDeathLE2: levels around a scene here:" + (gone.empty() ? std::string() : " no longer shown:" + gone) + (come.empty() ? std::string() : " shown now:" + come));
+        }
+    }
+    s_shown.swap(shown);
+}
+void AfterOwnSceneTick(double now) {
+    static double s_checkMs = 0, s_sceneMs = 0, s_levelsMs = 0;
+    static uint64_t s_epoch = 0;
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    FloorWaitTick(now);
+    if (eb.WorldSettled()) {
+        if (PortGame::IsCinematicMode(static_cast<int>(eb.CurrentGameMode()))) s_levelsMs = now;
+        SceneLevelsLog(now, s_levelsMs);
+    }
+    if (s_floorWait.pawn) return;
+    if (now - s_checkMs < 200.0) return;
+    s_checkMs = now;
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_sceneMs = 0; s_logs = 0; }
+    APawn* me = PortSquad::Get().PossessedPawn();
+    if (!eb.WorldSettled()) { s_sceneMs = 0; return; }
+    const int mode = static_cast<int>(eb.CurrentGameMode());
+    if (PortGame::IsCinematicMode(mode) || PortScenes::Get().OurCinematicPlaying(nullptr)) { s_sceneMs = now; return; }   // v0.21.218: lent or not
+    if (!me || !eb.IsLiveObject(me) || eb.IsPendingKill(me) || eb.PlayerPawn() != me) return;
+    if (s_sceneMs <= 0 || PortSquad::Get().HostInCinematic()) return;
+    if (now - s_sceneMs > 10000.0) { s_sceneMs = 0; return; }
+    float d = 0;
+    if (eb.IsDownOrDead(me)) return;
+    const bool far_ = FarFromHost(me, d);
+    if (!far_ && (d <= 0.0f || !NoFloorBelow(me))) return;   // d 0: the host's place isn't known
+    const bool ok = PutAtHost(me, 150.0f, 120.0f) || PutAtHost(me, 0.0f, 0.0f);
+    std::string held;
+    if (ok) {
+        const bool noFloor = NoFloorBelow(me, false);
+        Parms::SetPhysics ph{ noFloor ? Physics_None : Physics_Walking, {} };
+        eb.Call(me, "SetPhysics", "Actor", &ph);
+        s_sceneMs = 0;
+        if (noFloor) {
+            s_floorWait = FloorWait{ me, eb.WorldEpoch(), now, now };
+            LevelKeepLE2::StopHolding("our squadmate has no floor after a scene");
+            const std::string touched = LevelKeepLE2::TouchTriggersAround(me);
+            held = "; no floor there either: held still, stream triggers touched again: " + (touched.empty() ? std::string("none around it") : touched);
+        }
+    }
+    if (s_logs++ < 10) Log("ClientDeathLE2: our own scene ended with our " + Nm(me) + " " + std::to_string(static_cast<int>(d)) +
+                           " units from the host's Shepard, who is in play" + (far_ ? "" : ", falling with no floor under it") + ": moved beside him: " + (ok ? "OK" : "REFUSED") + held);
 }
 } // namespace
 
@@ -300,6 +461,7 @@ void Tick() {
     if (eb.MapName() != s_map) { s_map = eb.MapName(); s_last = nullptr; s_arm = nullptr; Reset(); }
     if (!net.IsClient() || !net.IsHandshaken() || !eb.WorldInfo()) { if (s_dead) Reset(); return; }   // not InGame(): a dead pawn may leave us none
     const double now = EngineBridge::NowMs();
+    if (!s_dead) AfterOwnSceneTick(now);   // v0.21.213
     {   // v0.21.63 (me2-qa 002156: after the launch the client's possessed Garrus held no weapon, with a rifle, a sniper rifle and the
         // NukeLauncher in its inventory): a possessed squadmate on foot, alive, outside scenes, empty-handed for 3 s takes its first weapon
         static APawn* s_emptyPawn = nullptr;
@@ -393,6 +555,7 @@ void Tick() {
                 PortSquad::Get().RemoteSample(0, now, hs) && hs.vel[2] > -500.0f) {   // not while the host falls too
                 LevelKeepLE2::StopHolding("our squadmate falls out of the level");
                 const float fell = s_topZ - z;
+                const FVector fellAt = eb.Location(mine);   // v0.21.229
                 const double yaw = (hs.yaw & 0xFFFF) * (6.283185307179586 / 65536.0);
                 const double back = (hs.flags & MovementFlags::HostVehicle) ? 450.0 : 150.0;
                 Parms::SetLocation loc{ { hs.pos[0] - static_cast<float>(std::cos(yaw) * back - std::sin(yaw) * 120.0),
@@ -410,7 +573,7 @@ void Tick() {
                 if (s_putLogs < 20) {
                     ++s_putLogs;
                     Log("ClientDeathLE2: our " + Nm(mine) + " fell " + std::to_string(static_cast<int>(fell)) + " units (z " + std::to_string(static_cast<int>(z)) +
-                        "): put beside the host: " + (ok ? "OK" : "REFUSED") + " (" + std::to_string(s_puts) + ")");
+                        ", at " + std::to_string(static_cast<int>(fellAt.X)) + ", " + std::to_string(static_cast<int>(fellAt.Y)) + "): put beside the host: " + (ok ? "OK" : "REFUSED") + " (" + std::to_string(s_puts) + ")");
                 }
             }
         }
@@ -514,6 +677,7 @@ void Tick() {
         Reset();
         return;
     }
+    KeepBodyAtHost(now);   // v0.21.213
     if (now - s_deadSinceMs < kGetUpMs || now < s_nextTryMs) return;
     if (s_revived && now < s_possessAtMs) return;
     s_nextTryMs = now + (s_revived ? kRetryMs : 250.0);

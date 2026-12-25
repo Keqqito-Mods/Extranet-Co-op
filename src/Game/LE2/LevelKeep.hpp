@@ -20,5 +20,8 @@ bool HoldTriggerEvent(UObject* object, const Sdk::FNameRaw& fname, void* parms);
 void ReplayTick();
 // v0.21.75 (me2-qa 002337): run what is held now and hold nothing for 15 s (our pawn fell out of the level meanwhile)
 void StopHolding(const char* why);
+// v0.21.220 (me2-qa 003935): the stream triggers our played pawn stands in are touched by it again, as the game's own
+// BioPlayerController.Possess does (SFXGame.txt #14080); the names of those touched
+std::string TouchTriggersAround(APawn* me);
 } // namespace LevelKeepLE2
 } // namespace ME3Coop

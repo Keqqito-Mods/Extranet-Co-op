@@ -138,11 +138,11 @@ static void TestRules() {
     mh->count = static_cast<uint8_t>(kMaxSubLevels);
     CHECK(CheckPacket(maxLevels.data(), maxLevels.size(), true, true) == PacketVerdict::Accept);
 #if ME_GAME == 3
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 461);   // v0.21.82: HostMissionFailed (0x6D) from the ME3 host. (460 = v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 462);   // v0.21.158: CutsceneStateSync kCinematicHostNoSceneCam. (461 = v0.21.82: HostMissionFailed (0x6D) from the ME3 host. (460 = v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
 #elif ME_GAME == 1
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 525);   // ME1 v0.21.321: GrenadeOp::Arm. (524 = ME1 v0.21.319: Grenade (0x6F). (523 = ME1 v0.21.307: ShepardLook kShepLookCrew. (522 = ME1 v0.21.294: KismetOpBind reserved[0] = the squadmate id. (521 = ME1 v0.21.290: KismetOpSeek (0x6E). (520 = ME1 v0.21.282: SquadRosterResponse.inMission bit 0x2 (the host's squad is Shepard alone). (518/519 are ME2's. (517 = ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 527);   // ME1 v0.21.347: EnemyFlags::Hostile. (526 = ME1 v0.21.330: EnemyFlags::Min1Health. (525 = ME1 v0.21.321: GrenadeOp::Arm. (524 = ME1 v0.21.319: Grenade (0x6F). (523 = ME1 v0.21.307: ShepardLook kShepLookCrew. (522 = ME1 v0.21.294: KismetOpBind reserved[0] = the squadmate id. (521 = ME1 v0.21.290: KismetOpSeek (0x6E). (520 = ME1 v0.21.282: SquadRosterResponse.inMission bit 0x2 (the host's squad is Shepard alone). (518/519 are ME2's. (517 = ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
 #else
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 519);   // ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 521);   // ME2 v0.21.248: EnemyFlags::PlotProtected. (520 = ME2 v0.21.247: EnemyFlags::Hostile. (519 = ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
     CHECK((MovementFlags::CoverActionMask & 0x03FF) == 0 && (MovementFlags::CoverActionMask >> MovementFlags::CoverActionShift) == 0xF && (MovementFlags::OwnVehicle & (MovementFlags::CoverActionMask | 0x03FF)) == 0);
     CHECK((MovementFlags::HostVehicle & (MovementFlags::OwnVehicle | MovementFlags::CoverActionMask | 0x03FF)) == 0 && MovementFlags::HostVehicle != 0);   // 518
 #endif
@@ -803,6 +803,7 @@ static void TestInject() {
         CHECK((cp.inCinematic & kCinematicHostBlackScreen) != 0 && (cp.inCinematic & 1) != 0);
         // ME3 protocol 459 (v0.21.19): the host's cinematic helmet option, a bit of its own
         CHECK((kCinematicHostHideHelmet & (1 | kCinematicHostBlackScreen)) == 0);
+        CHECK((kCinematicHostNoSceneCam & (1 | kCinematicHostBlackScreen | kCinematicHostHideHelmet)) == 0);   // v0.21.158 (protocol 462)
         CHECK(CheckPacket(reinterpret_cast<const uint8_t*>(&cp), sizeof(cp), /*fromHost=*/true, true) == PacketVerdict::Accept);
     }
     CHECK(BuildInjectPacket("hostsaved kind=1 career=John_11 file=Save_0004.pcsav", s, err));
@@ -1015,6 +1016,8 @@ static void TestInject() {
         EnemySnapshotEntry e{};
         e.flags = EnemyFlags::Dead | EnemyFlags::Ragdoll;
         CHECK((e.flags & EnemyFlags::Hidden) == 0 && (e.flags & EnemyFlags::Ragdoll) != 0);
+        // ME1 527: every flag its own bit
+        CHECK((EnemyFlags::Dead ^ EnemyFlags::Hidden ^ EnemyFlags::Ragdoll ^ EnemyFlags::Min1Health ^ EnemyFlags::Hostile ^ EnemyFlags::PlotProtected) == 0x3F);
     }
     // Protocol 416: log request client -> host; the response is header + exactly totalSizeBytes.
     CHECK(BuildInjectPacket("logreq", s, err));
@@ -1206,6 +1209,17 @@ static void TestInterpolation() {
     CHECK(buf.Push(b, 5100.0));
     CHECK(!buf.Push(old, 5150.0));                 // stale sequence rejected
     TransformSample out{};
+    {   // ME1 v0.21.353: a teleport isn't blended when asked, a normal step still is
+        InterpolationBuffer j;
+        TransformSample p, q, r;
+        p.sequence = 1; p.senderTimeMs = 0;
+        q.sequence = 2; q.senderTimeMs = 100; q.pos[0] = 94000.0f;
+        CHECK(j.Push(p, 0.0)); CHECK(j.Push(q, 100.0));
+        CHECK(j.Sample(50.0 + kInterpDelayMs, r, 3000.0f) && r.pos[0] == 0.0f);
+        CHECK(j.Sample(100.0 + kInterpDelayMs, r, 3000.0f) && r.pos[0] == 94000.0f);
+        CHECK(j.Sample(50.0 + kInterpDelayMs, r) && r.pos[0] > 46000.0f && r.pos[0] < 48000.0f);
+        CHECK(j.Sample(50.0 + kInterpDelayMs, r, 100000.0f) && r.pos[0] > 46000.0f && r.pos[0] < 48000.0f);
+    }
     CHECK(buf.Sample(5100.0 + kInterpDelayMs - 50.0, out));   // halfway between a and b
     CHECK(out.pos[0] > 40.0f && out.pos[0] < 60.0f);
     CHECK(out.yaw > 7000 && out.yaw < 9500);

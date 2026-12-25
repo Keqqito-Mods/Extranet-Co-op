@@ -188,6 +188,8 @@ void ObserveStuck() {
         return;
     }
     if (mode >= 0 && PortGame::IsCinematicMode(mode)) { StuckWatch::Observe(Kind::Cinematic, 0, std::string("mode ") + PortGame::ModeName(mode)); return; }
+    // ME2 v0.21.232 (me2-qa 004005: 10 STUCK menu lines in 10 min): a client at the title screen waits for the host's save there
+    if (NetManager::Get().IsClient() && _stricmp(eb.MapName().c_str(), "EntryMenu") == 0) { StuckWatch::Observe(Kind::None, 0, ""); return; }
     if (mode >= 0 && (PortGame::IsMenuMode(mode) || PortGame::IsGalaxyMode(mode))) { StuckWatch::Observe(Kind::Menu, 0, PortGame::ModeName(mode)); return; }
     float alpha = 0;
     int bsMode = 0;

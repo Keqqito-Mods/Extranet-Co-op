@@ -17,6 +17,8 @@
 // (over ~0.7 s; his look input is locked then) so his body lies in frame, and his own pitch comes back when he gets up.
 // v0.21.229 (me1-qa 002700: at -38 degrees the camera, pivoting above him, looked at the grass ahead; only a boot and the rifle at the
 // bottom edge): about -66 degrees, and 2 s in the pitch the game holds is logged once (its camera may clamp it).
+// v0.21.334 (me1-qa 003905, E3905-1: a co-op player's own squadmate, down, stood upright on its own screen, held at 1 health): the same for the pawn
+// a client plays while the host has it down (OwnTick), its view looking down at the body as the host's does.
 #include "DownPoseLE1.hpp"
 
 #include <algorithm>
@@ -42,6 +44,9 @@ int32_t s_pawnIndex = -1;     // its GObjects slot (liveness without a dereferen
 uint64_t s_epoch = 0;
 double s_reLayAtMs = 0;
 int s_logs = 0;
+APawn* s_own = nullptr;       // v0.21.334: client: our own squadmate, laid down the same way
+int32_t s_ownIndex = -1;
+double s_ownReLayAtMs = 0;
 // host camera while down (v0.21.228)
 constexpr int kDownPitch = -12000;  // FRotator units (65536 = 360 degrees): about -66 degrees (v0.21.229; -38 in v0.21.228 showed only a boot)
 bool s_camHeld = false, s_camChecked = false;
@@ -62,11 +67,11 @@ void HoldCamera(double now) {
         s_camLastMs = now;
         s_camStartMs = now;
         s_camChecked = false;
-        if (s_logs++ < 40) Log("DownPose: the host's view looks down at his body (pitch " + std::to_string(cur) + " -> " + std::to_string(kDownPitch) + ")");
+        if (s_logs++ < 40) Log("DownPose: our view looks down at the body (pitch " + std::to_string(cur) + " -> " + std::to_string(kDownPitch) + ")");
     }
     if (!s_camChecked && now - s_camStartMs > 2000.0) {   // what the game holds 2 s in (its camera may clamp the pitch)
         s_camChecked = true;
-        if (s_logs++ < 40) Log("DownPose: 2 s in, the host's view holds pitch " + std::to_string(cur) + " (wanted " + std::to_string(kDownPitch) + ")");
+        if (s_logs++ < 40) Log("DownPose: 2 s in, our view holds pitch " + std::to_string(cur) + " (wanted " + std::to_string(kDownPitch) + ")");
     }
     const double dt = std::min(0.1, std::max(0.0, (now - s_camLastMs) / 1000.0));
     s_camLastMs = now;
@@ -78,7 +83,7 @@ void ReleaseCamera() {
     if (!s_camHeld) return;
     s_camHeld = false;
     if (UObject* pc = EngineBridge::Get().PC()) Field<FRotator>(pc, Actor_Rotation).Pitch = s_camOldPitch;
-    if (s_logs++ < 40) Log("DownPose: the host's view back to his own pitch (" + std::to_string(s_camOldPitch) + ")");
+    if (s_logs++ < 40) Log("DownPose: our view back to its own pitch (" + std::to_string(s_camOldPitch) + ")");
 }
 
 UObject* BehaviorOf(APawn* p) {
@@ -88,7 +93,7 @@ UObject* BehaviorOf(APawn* p) {
     return beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioPawnBehavior") ? beh : nullptr;
 }
 
-const char* Who(APawn* p) { return p == EngineBridge::Get().PlayerPawn() ? "the host's Shepard (ours)" : "our copy of the host's Shepard"; }
+const char* Who(APawn* p) { return p == s_own ? "our own squadmate" : p == EngineBridge::Get().PlayerPawn() ? "the host's Shepard (ours)" : "our copy of the host's Shepard"; }
 
 void Feign(APawn* p, bool down, const char* why) {
     EngineBridge& eb = EngineBridge::Get();
@@ -116,7 +121,7 @@ void Feign(APawn* p, bool down, const char* why) {
 }
 
 void Release(const char* why) {
-    ReleaseCamera();
+    if (!s_own) ReleaseCamera();   // v0.21.334: a client's view is held for its own squadmate only
     if (!s_pawn) return;
     APawn* p = s_pawn;
     const bool live = EngineBridge::Get().IsLiveAt(p, s_pawnIndex) && !EngineBridge::Get().IsPendingKill(p);
@@ -132,15 +137,54 @@ int32_t SlotOf(APawn* p) {
     return -1;
 }
 
+void ReleaseOwn(const char* why) {
+    if (!s_own) return;
+    ReleaseCamera();
+    APawn* p = s_own;
+    if (EngineBridge::Get().IsLiveAt(p, s_ownIndex) && !EngineBridge::Get().IsPendingKill(p)) Feign(p, false, why);
+    s_own = nullptr;   // after Feign: its log names the pawn
+    s_ownIndex = -1;
+}
+
+// v0.21.334: client: the squadmate we play, while the host has it down
+void OwnTick(bool setting) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = NetManager::Get().IsClient() ? eb.PlayerPawn() : nullptr;
+    if (me && (!eb.IsA(me, "BioPawn") || eb.IsA(me, "SFXPawn_Player"))) me = nullptr;
+    const bool down = PortSquad::Get().MyDownSeen();
+    if (!setting || !down || !me || !eb.InGame() || (s_own && s_own != me)) {
+        ReleaseOwn(!setting ? "the setting is off" : !down ? "up again" : "another pawn now");
+        return;
+    }
+    const double now = EngineBridge::NowMs();
+    if (!s_own) {
+        UObject* beh = BehaviorOf(me);
+        if (!beh || (Field<uint32_t>(beh, PawnBehavior_MatineeFlags) & PawnBehavior_bIsFeigningDeath)) return;   // the game's own feign: not ours to end
+        s_own = me;
+        s_ownIndex = SlotOf(me);
+        s_ownReLayAtMs = now + 1000.0;
+        Feign(me, true, "the host has it down");
+        return;
+    }
+    HoldCamera(now);
+    if (now >= s_ownReLayAtMs && Field<uint8_t>(me, Actor_Physics) != Physics_RigidBody) {   // a recovery the game had already started
+        s_ownReLayAtMs = now + 1000.0;
+        Parms::BoolReturn r{};
+        const bool ok = eb.Call(me, "InitRagdoll", "BioPawn", &r);
+        if (s_logs++ < 40) Log(std::string("DownPose: our own squadmate stood up while still down; down again (InitRagdoll ") + (ok && r.ReturnValue ? "ok" : "refused") + ")");
+    }
+}
+
 } // namespace
 
 void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
-    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_pawn = nullptr; s_pawnIndex = -1; s_camHeld = false; }   // that pawn went with its world
-    if (!net.IsActive()) { Release("no session"); return; }
+    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_pawn = nullptr; s_pawnIndex = -1; s_own = nullptr; s_ownIndex = -1; s_camHeld = false; }   // that pawn went with its world
+    if (!net.IsActive()) { ReleaseOwn("no session"); Release("no session"); return; }
     PortRevive& rv = PortRevive::Get();
     const bool setting = GameState::Get().Settings().downedRagdoll.load();
+    OwnTick(setting);
     APawn* target = nullptr;
     bool down = false;
     if (net.IsHost()) { target = eb.PlayerPawn(); down = rv.HostDowned(); }
@@ -150,7 +194,7 @@ void Tick() {
             // a death leaves him lying: the game over runs, and FeignDeath(false) would stand a dead Shepard up
             const bool dead = net.IsClient() ? rv.HostDiedSeen()
                                              : eb.IsLiveAt(s_pawn, s_pawnIndex) && (eb.IsDead(s_pawn) || eb.GetHealth(s_pawn) <= 0.0f);
-            if (dead) { s_pawn = nullptr; s_pawnIndex = -1; s_camHeld = false; if (s_logs++ < 40) Log("DownPose: Shepard died: he stays lying"); }
+            if (dead) { s_pawn = nullptr; s_pawnIndex = -1; if (net.IsHost()) s_camHeld = false; if (s_logs++ < 40) Log("DownPose: Shepard died: he stays lying"); }
             else Release(!setting ? "the setting is off" : !down ? "revived" : "no pawn here now");
         }
         return;

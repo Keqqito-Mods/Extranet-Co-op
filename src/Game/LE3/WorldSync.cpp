@@ -88,6 +88,7 @@ void WorldSync::Initialize() {
             m_camFov = (p.fov > 10.0f && p.fov < 170.0f) ? p.fov : 70.0f;
         }
         m_hostBlack = active && (p.inCinematic & kCinematicHostBlackScreen) != 0;   // v0.18.18 (N3)
+        m_hostNoSceneCam = active && (p.inCinematic & kCinematicHostNoSceneCam) != 0;   // v0.21.158 (E3910-1)
         if (p.inCinematic & 1) ApplyHostHelmetOption((p.inCinematic & kCinematicHostHideHelmet) != 0);   // v0.21.19
         if (active != m_remoteCinematic) {
             m_remoteCinematic = active;
@@ -95,6 +96,7 @@ void WorldSync::Initialize() {
             m_blackSinceMs = 0;
             m_sceneEndMs = active ? 0 : EngineBridge::NowMs();   // v0.18.28 (A1)
             m_sceneEndNextMs = m_sceneEndMs + 1500.0;
+            m_leftCineMs = 0;   // v0.21.161
             m_sceneEndViewFixed = m_sceneEndBlackFixed = m_sceneEndFadeFixed = false;
             EngineBridge::Get().SetInputLocked(active || SquadManager::Get().ShouldLockInput());
         }
@@ -384,6 +386,9 @@ void WorldSync::SendStreamStates(uint8_t toSlot, bool force) {
         p.enabledBits |= 1u << p.count;
         ++p.count;
     }
+    // v0.21.166 (E3956-1, me3-qa 003956: the host's world had just settled after a slow load and had no state names yet; the client
+    // switched all of its own off in the middle of the shuttle scene, its squad's levels went, and its game crashed 2 s later)
+    if (total == 0) return;
     const uint32_t hash = Crc32(reinterpret_cast<const uint8_t*>(&p), sizeof(p));
     const double now = EngineBridge::NowMs();
     if (!force && hash == m_streamStatesHash && now - m_streamStatesFullMs < 3000.0) return;
@@ -429,7 +434,12 @@ static std::string RetouchStreamTriggers() {
 void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     // the same rule as the skipped SetStreamingState ops: in a settled mission with streaming sync on, the host's names win
-    if (!eb.InMission() || !eb.WorldSettled() || !GameState::Get().Settings().streamingSync.load()) return;
+    // v0.21.177 (E4099-1): also while the host fights on our map and we aren't in it yet (the Citadel DLC's arena: BioP_Global_CitSim is
+    // only shown under the name stream_citsim, so our own trigger took it out each time our level sync put it in), and for 10 s after,
+    // so the arena's names go off here too
+    const SquadManager& squad = SquadManager::Get();
+    if (!eb.InMission() && !squad.HostFightsHere() && !squad.HostFightEndedHere(10000.0)) return;
+    if (!eb.WorldSettled() || !GameState::Get().Settings().streamingSync.load()) return;
     UObject* wi = eb.WorldInfo();
     if (!wi || !eb.PC() || !eb.IsA(wi, "BioWorldInfo") || !SameMap(SafeString(p.mapName), eb.MapName())) return;
     const int count = std::min<int>(p.count, kMaxWorldStreamStates);
@@ -444,6 +454,14 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         }
         m_streamStatesRecvHash = h;
     }
+    // v0.21.166 (E3956-1): a client that loaded faster is ahead in the mission's opening scene; the host turns the same names on some
+    // seconds later (003956: LevelTransGlobal, LandingComplete). While our own scene runs, a name the host has never had on in this
+    // world stays on here, for 30 s from its first list; the list comes again every 3 s.
+    const double nowMs = EngineBridge::NowMs();
+    if (m_hostNamedEpoch != eb.WorldEpoch()) { m_hostNamedEpoch = eb.WorldEpoch(); m_hostNamedSinceMs = nowMs; m_hostNamedStates.clear(); }
+    for (int k = 0; k < count; ++k) if ((p.enabledBits >> k) & 1u) m_hostNamedStates.insert(SafeString(p.names[k]));
+    const bool hostBehind = nowMs - m_hostNamedSinceMs < kHostBehindMs && (LocalConversationRunning() || CutsceneWatch::LocalSceneRunning());
+    std::string kept;
     std::string changes;
     bool changed = false;   // v0.21.140: a name really changed here (not only "no such name" notes)
     std::vector<bool> seen(static_cast<size_t>(count), false);
@@ -460,6 +478,7 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         if (host >= 0) seen[static_cast<size_t>(host)] = true;
         const bool want = host >= 0 ? ((p.enabledBits >> host) & 1u) != 0 : (p.truncated ? ours : false);
         if (want == ours) continue;
+        if (!want && hostBehind && !m_hostNamedStates.count(name)) { kept += " " + name; continue; }   // v0.21.166
         flags = want ? (flags | 1u) : (flags & ~1u);
         changes += " " + name + (want ? "(on)" : "(off)");
         changed = true;
@@ -484,6 +503,10 @@ void WorldSync::ApplyStreamStates(const WorldStreamStatesPacket& p) {
         if (ok) changed = true;
         changes += " " + name + (ok ? "(added, on" : "(SetStreamingState FAILED") +
                    (from.empty() ? std::string(")") : "; FindName missed it, the name from " + from + ")");
+    }
+    if (!kept.empty() && m_streamStateLogs < 40) {
+        ++m_streamStateLogs;
+        Log("WorldSync: our streaming states stay on although the host's list lacks them (our opening scene runs, the host is behind):" + kept);
     }
     // v0.21.140: as the host's op does after its name change, the triggers we stand in pick again now
     const std::string retouch = changed ? RetouchStreamTriggers() : std::string();
@@ -629,6 +652,10 @@ void WorldSync::SendCinematic(double now) {
         UObject* pri = pc && eb.IsLiveObject(pc) ? Field<UObject*>(pc, Controller_PlayerReplicationInfo) : nullptr;
         if (pri && eb.IsA(pri, "SFXPRI_NativeBase") && (Field<uint32_t>(pri, SFXPRI_Flags34C) & SFXPRI_bHideCinematicHelmetPreference))
             p.inCinematic |= kCinematicHostHideHelmet;
+        // v0.21.158 (protocol 462, E3910-1): while a movie track covers the screen the view target is our own pawn
+        UObject* cam = pc && eb.IsLiveObject(pc) ? Field<UObject*>(pc, PC_PlayerCamera) : nullptr;
+        UObject* vt = cam && eb.IsLiveObject(cam) ? Field<UObject*>(cam, Camera_ViewTargetActor) : nullptr;
+        if (vt && (vt == pc || vt == reinterpret_cast<UObject*>(eb.PlayerPawn()))) p.inCinematic |= kCinematicHostNoSceneCam;
     }
     p.camX = loc.X; p.camY = loc.Y; p.camZ = loc.Z;
     p.pitch = rot.Pitch; p.yaw = rot.Yaw; p.roll = rot.Roll;
@@ -1678,12 +1705,92 @@ void WorldSync::ProbeCamBreak(UObject* cam, bool black, bool fade, bool hold) {
         (NetManager::Get().IsClient() ? "" : " (on clients only: we aren't one, so nothing will put it back)") + "; now: " + CameraState());
 }
 
+// v0.21.162 (E3934-1, me3-qa 003940): the host's Shepard, moved on by the end of Cit004's car scene, touched a stream trigger on
+// our screen, and our own game unloaded 280CarScene 0.4 s after the host's scene ended, before our later copy of it had. Its last
+// ops (BioSeqAct_SetActive_2: the squad active again; BlackScreen_0 -> BioToggleCinematicMode_0: off) never ran, so Liara and EDI
+// stayed hidden here and Liara neither walked nor shot.
+// v0.21.163 (003945: the same line came after the scene had ended the normal way, whose last step moves the player into the trigger;
+// and 003917: the host still had the level, so ours was put back, freshly loaded, with its scene not running): the steps are checked
+// in both cases, and only what is still undone is done.
+void WorldSync::NoteLevelUnloaded(const std::string& level, const char* who, bool gone) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || !eb.InMission()) return;
+    const double now = EngineBridge::NowMs();
+    bool squadOff = false;
+    std::string state;
+    if (!CutsceneWatch::Get().SceneCutByUnload(level, now, gone, squadOff, state)) return;
+    m_sceneCutSquad = squadOff || (m_sceneCutSquad && m_sceneCutMs > 0 && now - m_sceneCutMs < kSceneCutMaxMs);
+    m_sceneCutMs = now;
+    m_sceneCutLevel = level;
+    Log("WorldSync: " + level + " was unloaded (" + who + ") during its cutscene here or right after it (its matinee: " + state + ")" +
+        (squadOff ? "; it had switched actors off" : "") + "; once the host's scene is over we check that its last steps ran");
+}
+
+int WorldSync::ShowSquadAfterCut() {
+    EngineBridge& eb = EngineBridge::Get();
+    int n = 0;
+    for (int id = 0; id < 256; ++id) {
+        if (!GetSquadmateInfo(static_cast<SquadmateID>(id))) continue;
+        APawn* p = SquadManager::Get().FindCompanion(static_cast<SquadmateID>(id));
+        if (!p || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !SquadManager::Get().IsPartyPawn(p)) continue;
+        const uint32_t f1 = Field<uint32_t>(p, Actor_Flags25C), f2 = Field<uint32_t>(p, Actor_Flags260);
+        if (!(f1 & Actor_bHidden)) continue;
+        Parms::SetActive a{ 1u };
+        const bool ok = eb.Call(p, "SetActive", "Actor", &a);
+        const bool still = (Field<uint32_t>(p, Actor_Flags25C) & Actor_bHidden) != 0;
+        if (still) {
+            Parms::SetHidden sh{ 0 };
+            eb.Call(p, "SetHidden", "Actor", &sh);
+        }
+        char line[220];
+        snprintf(line, sizeof(line), "WorldSync: %s was still switched off by the cut scene of %s; SetActive(true) %s%s; flags %08X/%08X -> %08X/%08X",
+                 eb.NameWithNumber(p).c_str(), m_sceneCutLevel.c_str(), ok ? "called" : "FAILED", still ? ", still hidden: shown" : "",
+                 f1, f2, Field<uint32_t>(p, Actor_Flags25C), Field<uint32_t>(p, Actor_Flags260));
+        Log(line);
+        ++n;
+    }
+    return n;
+}
+
 void WorldSync::SceneEndTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     if (now < m_sceneEndNextMs) return;
-    m_sceneEndNextMs = now + 1000.0;
+    const bool cut = m_sceneCutMs > 0 && now - m_sceneCutMs < kSceneCutMaxMs && now - std::max(m_sceneCutMs, m_sceneEndMs) < kSceneCutKeepMs;   // v0.21.163
+    m_sceneEndNextMs = now + (cut ? 250.0 : 1000.0);
     const double since = now - m_sceneEndMs;
-    if (since > 12000.0 || !NetManager::Get().IsClient() || !eb.WorldSettled()) { m_sceneEndMs = 0; return; }
+    UObject* cpc = eb.PC();
+    const bool cine = eb.InMission() && cpc && eb.IsLiveObject(cpc) && eb.IsA(cpc, "BioPlayerController") && eb.CurrentGameMode() == 8 &&
+                      (Field<uint32_t>(cpc, PC_Flags77C) & PC_bCinematicMode) != 0;
+    if (since > (cine ? 40000.0 : 12000.0) || !NetManager::Get().IsClient() || !eb.WorldSettled()) { m_sceneEndMs = 0; m_leftCineMs = 0; return; }
+    // v0.21.161 (E3934-1): the host's scene is over, but our own chain never switched its cinematic mode off (its level went, or its
+    // last ops didn't run): no combat HUD, the scene's view, the squadmate back only after 80 s. With no scene or conversation left
+    // on either screen for 3 s it is ended the game's own way (as BioSeqAct_BioToggleCinematicMode's "Disable" does).
+    if ((cine || cut) && !m_remoteDialogue.active && !LocalConversationRunning() && !CutsceneWatch::Get().SceneOfLevelRuns("", now) &&
+        !MissionIntro::Get().ClientIntroBusy()) {
+        if (m_leftCineMs <= 0) m_leftCineMs = now;
+        else if (now - m_leftCineMs >= (cut ? 500.0 : 3000.0)) {
+            if (cine) {
+            Parms::SetCinematicMode p{};
+            p.bInCinematicMode = 0; p.bAffectsHUD = 1; p.bAffectsMovement = 1; p.bAffectsTurning = 1; p.bAffectsButtons = 1;
+            const bool ok = eb.Call(cpc, "SetCinematicMode", "BioPlayerController", &p);
+            // v0.21.162: the "off" of a scene's own op also draws the squad's weapons (SFXGame, BioPlayerController.SetCinematicMode)
+            Parms::NoParms np{};
+            eb.Call(cpc, "SquadDrawWeapons", "BioPlayerController", &np);
+            char line[200];
+            snprintf(line, sizeof(line), "WorldSync: the host's scene ended %.1f s ago and no scene runs here, but our cinematic mode was still on; ended it: %s, game mode now %d",
+                     since / 1000.0, ok ? "called" : "FAILED", eb.CurrentGameMode());
+            Log(line);
+            }
+            if (cut) {
+                const int shown = m_sceneCutSquad ? ShowSquadAfterCut() : 0;   // v0.21.162
+                if (!cine && !shown) Log("WorldSync: the scene of " + m_sceneCutLevel + " left nothing undone (cinematic mode off, no squad member hidden)");
+            }
+            m_sceneCutMs = 0;
+            m_sceneCutSquad = false;
+            m_leftCineMs = 0;
+            m_sceneEndMs = now;              // the camera, black screen and fade checks below get their full window now
+        }
+    } else m_leftCineMs = 0;
     // our own scene, the host's conversation or anything else that owns the camera here: not now (the window runs on)
     SquadManager& sm = SquadManager::Get();
     if (m_remoteDialogue.active || LocalConversationRunning() || eb.CurrentGameMode() != 0 || sm.ClientLent() ||
@@ -2060,11 +2167,13 @@ void WorldSync::LogLocalStreamingChanges() {
                              ((!e.shouldBeLoaded && (host->second & 1)) || (!e.shouldBeVisible && (host->second & 2)));
         if (reduces && EngineBridge::Get().InMission() && GameState::Get().Settings().streamingSync.load() && RestoreHostLevel(name, host->second)) {
             names += "[put back: the host has it]";
+            if (!first && !e.shouldBeLoaded) NoteLevelUnloaded(name, "our own game; put back", false);   // v0.21.163
             m_localStreaming[name] = host->second;
             ++changed;
             continue;
         }
         m_localChangeMs[name] = EngineBridge::NowMs();   // v0.17.0: our game owns this level for kOwnChangeHoldMs
+        if (!first && !e.shouldBeLoaded) NoteLevelUnloaded(name, "our own game");   // v0.21.162
         ++changed;
     }
     if (!m_localStreamingBaselined) {
@@ -2273,6 +2382,15 @@ void WorldSync::ApplyStreaming(const uint8_t* data, size_t size) {
                     else if (own != m_ownStreamLoadMs.end() && EngineBridge::NowMs() - own->second < 120000.0 && !m_remoteCinematic && !m_remoteDialogue.active &&
                              mine && FarFromHostShepard(mine, 2500.0f))
                         why = "our game loaded it and our character is far from the host's Shepard (the host streams for its own spot)";
+                    // v0.21.161 (E3934-1, me3-qa 003926-003934: the client stayed in cinematic mode after Cit004's car scene): our copy of a
+                    // host cutscene runs up to 1.5 s behind; the host's unload took its level before the ops after the matinee ran
+                    // (BlackScreen_0 -> BioToggleCinematicMode_0, off)
+                    if (why.empty() && CutsceneWatch::Get().SceneOfLevelRuns(want, nowMs)) {
+                        SceneHold& sh = m_sceneHolds[want];
+                        if (sh.sinceMs <= 0 || nowMs - sh.lastMs > 5000.0) sh.sinceMs = nowMs;
+                        sh.lastMs = nowMs;
+                        if (nowMs - sh.sinceMs < kSceneLevelHoldMs) why = "its cutscene still runs here";   // the host re-sends its list every 3 s
+                    }
                     if (!why.empty()) {
                         if (m_streamHoldWhy[want] != why) {
                             m_streamHoldWhy[want] = why;
@@ -2287,6 +2405,7 @@ void WorldSync::ApplyStreaming(const uint8_t* data, size_t size) {
                                                       entries[i].shouldBeVisible ? 1u : 0u, 0u };
                 eb.Call(eb.PC(), "LevelStreamingStatusChanged", "PlayerController", &p);
                 m_localStreaming[want] = StreamState(entries[i].shouldBeLoaded != 0, entries[i].shouldBeVisible != 0);
+                if (!entries[i].shouldBeLoaded) NoteLevelUnloaded(want, "the host's list");   // v0.21.162
                 names +=" " + want + (entries[i].shouldBeVisible ? "(+vis)" : entries[i].shouldBeLoaded ? "(+load)" : "(-)");
                 ++changed;
             }
@@ -2621,8 +2740,26 @@ void WorldSync::MirrorCosmeticsRestore(bool pawnToo, const char* why) {
 }
 
 void WorldSync::OnCameraUpdated() {
-    if (!m_remoteCinematic || !NetManager::Get().IsClient() || !EngineBridge::Get().WorldSettled()) return;
-    EngineBridge::Get().SetCameraPOV(m_camLoc, m_camRot, m_camFov);
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_remoteCinematic || !NetManager::Get().IsClient() || !eb.WorldSettled()) { m_ownSceneCamMs = 0; return; }
+    // v0.21.158 (E3910-1, me3-qa 003910/003917/003921: the end of the clone's shot in Cit004's car scene showed Shepard's copy from
+    // behind): that scene cuts between movies and live shots. While a movie plays, the host's camera is its gameplay view, and our
+    // copy of the scene runs 1-2 s behind, so its live shot ended on that view. Our own scene's camera stays meanwhile, 5 s at most.
+    UObject* pc = eb.PC();
+    UObject* cam = pc && eb.IsLiveObject(pc) ? Field<UObject*>(pc, PC_PlayerCamera) : nullptr;
+    UObject* vt = cam && eb.IsLiveObject(cam) ? Field<UObject*>(cam, Camera_ViewTargetActor) : nullptr;
+    if (CutsceneWatch::Get().LateSceneCamera(vt)) { m_ownSceneCamMs = 0; return; }   // v0.21.160 (E3932-1)
+    if (m_hostNoSceneCam) {
+        if (vt && eb.IsLiveObject(vt) && !eb.IsPendingKill(vt) && eb.IsA(vt, "CameraActor")) {
+            const double now = EngineBridge::NowMs();
+            if (m_ownSceneCamMs == 0) {
+                m_ownSceneCamMs = now;
+                if (m_ownSceneCamLogs++ < 30) Log("WorldSync: the host's scene has no camera of its own now; ours stays on our scene's " + eb.NameWithNumber(vt));
+            }
+            if (now - m_ownSceneCamMs < 5000.0) return;
+        } else m_ownSceneCamMs = 0;
+    } else m_ownSceneCamMs = 0;
+    eb.SetCameraPOV(m_camLoc, m_camRot, m_camFov);
 }
 
 } // namespace ME3Coop

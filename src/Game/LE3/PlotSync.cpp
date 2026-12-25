@@ -211,6 +211,8 @@ void PlotSync::SendFull(uint8_t slot) {
 }
 
 // Client: does this host bool guard a run-once gate of a mission level in our world, and is it still off here? Then it waits.
+// v0.21.153 (E3855-1, Cit004's upper dock: conditional 3495 = 24075 && !24076): the level data now also names the plot checks
+// (PMCheckState, PMCheckConditional) with spawners behind them whose own path sets the bool (docs/research/run_once_checks_le3.py).
 bool PlotSync::HoldForGate(int32_t index) {
     EngineBridge& eb = EngineBridge::Get();
     if (!m_gateHoldOn || !NetManager::Get().IsClient() || !eb.InMission() || !eb.WorldSettled()) return false;

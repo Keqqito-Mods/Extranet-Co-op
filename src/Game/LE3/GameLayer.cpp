@@ -115,6 +115,7 @@ void Tick() {
     PlotSync::Get().Tick();
     CombatSync::Get().Tick();
     HotbarSync::Get().Tick();                 // v0.17.0 (P6)
+    CutsceneWatch::Get().SettleSceneShepard();   // v0.21.159 (E3910-2)
     KismetSync::Get().Tick();
     OpNet::Tick();                            // v0.18.94 (census #4)
     StateReport::Get().Tick();                // v0.21.23 (automation item 1): our tracked actors to the state net

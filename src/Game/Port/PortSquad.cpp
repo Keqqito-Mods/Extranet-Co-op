@@ -616,15 +616,16 @@ void PortSquad::AutoClaim(double now) {
     // v0.21.307 (me1-qa 003642: the host's last snapshot had both squadmates down, and the claim took one of them): one the host
     // reports as down only when there is no other
     uint8_t pick = 0, downPick = 0;
+    bool downAtHost = false;
     for (uint8_t id : m_available) {
         APawn* body = IsClaimed(id) ? nullptr : FindCompanion(id);
         if (!body) continue;
         bool dead = false;
-        const bool down = (PortCombat::Get().HostHas(PortCombat::Get().NetIdOf(body), &dead) && dead) || eb.IsDownOrDead(body);
-        if (!down) { pick = id; break; }
-        if (!downPick) downPick = id;
+        const bool hostDown = PortCombat::Get().HostHas(PortCombat::Get().NetIdOf(body), &dead) && dead;
+        if (!hostDown && !eb.IsDownOrDead(body)) { pick = id; break; }
+        if (!downPick) { downPick = id; downAtHost = hostDown; }
     }
-    if (downPick) Log(std::string("PortSquad: ") + NameOf(downPick) + " is down on the host; " + (pick ? std::string("claiming ") + NameOf(pick) + " instead" : "no other squadmate is free"));
+    if (downPick) Log(std::string("PortSquad: ") + NameOf(downPick) + (downAtHost ? " is down on the host; " : " is down here (not on the host); ") + (pick ? std::string("claiming ") + NameOf(pick) + " instead" : "no other squadmate is free"));
     if (!pick) pick = downPick;
     if (const uint8_t id = pick) {
         m_autoClaimEpoch = eb.WorldEpoch();
@@ -929,9 +930,33 @@ void PortSquad::UpdatePossession(double now) {
                                     hostPos.Y - static_cast<float>(std::sin(yaw) * 150.0 + std::cos(yaw) * 120.0), hostPos.Z);
                 Parms::SetLocation loc{ { start.X, start.Y, start.Z }, 0 };
                 eb.Call(comp, "SetLocation", "Actor", &loc);
+#if ME_GAME == 1   // ME2 takes the spots after the 24 Dec package (me2-code)
+                // v0.21.356 (me1-qa E4077-1: after Saren's talk the one spot was refused, and Kaidan was given back 5500 units away): other
+                // spots around him, each only with nothing between him and it
+                int spot = 1;
+                static const float kSpots[][2] = { { -150, 0 }, { -150, -120 }, { 0, 150 }, { 0, -150 }, { 150, 0 }, { -300, 0 }, { 0, 0 } };
+                for (const auto& s : kSpots) {   // forward, right of the host's facing
+                    if (loc.ReturnValue) break;
+                    ++spot;
+                    const FVector to(hostPos.X + static_cast<float>(std::cos(yaw) * s[0] - std::sin(yaw) * s[1]),
+                                     hostPos.Y + static_cast<float>(std::sin(yaw) * s[0] + std::cos(yaw) * s[1]), hostPos.Z);
+                    Parms::ActorTrace t{};
+                    t.TraceStart = { hostPos.X, hostPos.Y, hostPos.Z };
+                    t.TraceEnd = { to.X, to.Y, to.Z };
+                    t.bTraceActors = 0;
+                    UObject* tpc = eb.PC();
+                    if ((s[0] != 0 || s[1] != 0) && (!tpc || !eb.Call(tpc, "Trace", "Actor", &t) || t.ReturnValue)) continue;
+                    loc = Parms::SetLocation{ { to.X, to.Y, to.Z }, 0 };
+                    eb.Call(comp, "SetLocation", "Actor", &loc);
+                }
+                char line[240];
+                snprintf(line, sizeof(line), "PortSquad: %s was %.0f units from the host's Shepard (parked%s); moved beside him: %s (spot %d)",
+                         eb.NameWithNumber(comp).c_str(), dist, parkedInHub ? ", in a hub, after the possession" : "", loc.ReturnValue ? "OK" : "REFUSED", spot);
+#else
                 char line[220];
                 snprintf(line, sizeof(line), "PortSquad: %s was %.0f units from the host's Shepard (parked%s); moved beside him: %s",
                          eb.NameWithNumber(comp).c_str(), dist, parkedInHub ? ", in a hub, after the possession" : "", loc.ReturnValue ? "OK" : "REFUSED");
+#endif
                 Log(line);
             };
             // ME2 v0.21.189 (me2-qa 003578, PtyMtL vault: the give-back moved Kasumi beside the host, but our copy hadn't shown the
@@ -981,6 +1006,9 @@ void PortSquad::UpdatePossession(double now) {
                 const std::vector<APawn*> squadBefore = PortGame::SquadMembers();
                 m_compWasInSquad = std::find(squadBefore.begin(), squadBefore.end(), comp) != squadBefore.end();
             }
+#if ME_GAME == 1
+            PortCombat::Get().ReviveIfDeadOnlyHere(comp, "we take it now", true);   // v0.21.341 (E3994-1)
+#endif
             PortGame::BeforePossess(comp);
             if (eb.PossessWithPlayerController(comp)) {
                 m_possessed = comp;
@@ -1969,6 +1997,16 @@ void PortSquad::WeaponTick(double now) {
 
 // Our copy of another player's pawn holds the weapon that player's game says (checked once a second; switching takes a
 // moment). Nothing if the pawn's inventory has no such weapon (logged once).
+#if ME_GAME == 2
+// v0.21.223 (me2-qa 003947: Shepard's copy held the rifle on the shuttle's bench, the host's Shepard had empty hands): the game takes a
+// pawn's weapon away for a scene, and the weapon sync gave it back 0.1 s later. Empty hands in a matinee stay empty until it is over
+static bool EmptyHandsInScene(APawn* pawn, const std::string& held) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!held.empty() || !eb.IsA(pawn, "BioPawn")) return false;
+    UObject* b = Field<UObject*>(pawn, BioPawn_Behavior);
+    return b && eb.IsLiveObject(b) && eb.IsA(b, "BioPawnBehavior") && (Field<uint32_t>(b, PawnBehavior_Flags33C) & 4) != 0;
+}
+#endif
 void PortSquad::ApplyRemoteWeapon(uint8_t slot, APawn* pawn, double now) {
     EngineBridge& eb = EngineBridge::Get();
     if (slot >= kMaxPlayers || m_remoteWeapon[slot].empty() || now - m_weaponAppliedMs[slot] < 1000.0) return;
@@ -1980,6 +2018,17 @@ void PortSquad::ApplyRemoteWeapon(uint8_t slot, APawn* pawn, double now) {
         m_weaponMisses[slot] = 0;
         return;
     }
+#if ME_GAME == 2
+    if (EmptyHandsInScene(pawn, HeldWeapon(pawn))) {
+        static int s_sceneLogs = 0;
+        static APawn* s_sceneLast[kMaxPlayers] = {};
+        if (s_sceneLast[slot] != pawn && s_sceneLogs++ < 20)
+            Log("PortSquad: " + eb.NameWithNumber(pawn) + " has empty hands in a scene: its weapon waits until the scene is over");
+        s_sceneLast[slot] = pawn;
+        m_weaponMisses[slot] = 0;
+        return;
+    }
+#endif
     if (TakeWeapon(pawn, m_remoteWeapon[slot])) {
         m_weaponMisses[slot] = 0;
         if (m_weaponLogs++ < 40) Log("PortSquad: " + eb.NameWithNumber(pawn) + " switched to " + m_remoteWeapon[slot] + " (" + (slot == 0 ? std::string("the host's Shepard") : PlayerName(slot)) + ")");
@@ -2120,10 +2169,16 @@ void PortSquad::ApplyRemoteTransforms(double now) {
                 continue;   // ME2 v0.21.74: HammerLE2's HoldHostCopy moves it (two movers: this one ignored its hold)
             }
             SetShepardMirror(pawn);
+#if ME_GAME == 2
+            // v0.21.214 (003896): our own scene runs ahead of the host's and moves our copy of the host's Shepard itself
+            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortScenes::Get().OurSceneLeads(nullptr, nullptr)) continue;
+#endif
 #if ME_GAME == 1
             // v0.21.59 (me1-qa 001576): our scene's player group plays on our copy of the host's Shepard now (EngineBridgeGame's
             // player group swap); while that matinee moves it, the host's transforms wait
-            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortGame::IsCinematicMode(eb.CurrentGameMode())) continue;
+            // v0.21.346 (E4014-1, me1-qa 004014/004019: Saren's death scene played here in mode Default): whatever the mode, while a cutscene of ours plays
+            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && !PortScenes::Get().LateSceneDrives(now) &&
+                (PortGame::IsCinematicMode(eb.CurrentGameMode()) || PortScenes::Get().OurCinematicPlaying(nullptr))) continue;
             // v0.21.224 (DownPoseLE1): while our copy of the downed host's Shepard lies in its ragdoll, the host's transforms wait
             if (DownPoseLE1::HoldsTransforms(pawn)) continue;
             // v0.21.254 (me1-qa 003110): our copy of the host's Mako, still our PC's pawn after the host got out, took the host's walking
@@ -2144,9 +2199,15 @@ void PortSquad::ApplyRemoteTransforms(double now) {
             // v0.21.57 (ME1, me1-qa 001557/001568: the Eden Ashley intro's copy here took our lent Kaidan, and he sat at (0, 0, 0)
             // with the scene's anim stopped while the host's transforms were put on him every frame): in a mission too, our own scene
             // places and animates our lent squadmate (ME1 only for now; ME2 as before)
-            const bool sceneHere = PortGame::IsCinematicMode(eb.CurrentGameMode()) || PortGame::IsConversationMode(eb.CurrentGameMode());
+            bool sceneHere = PortGame::IsCinematicMode(eb.CurrentGameMode()) || PortGame::IsConversationMode(eb.CurrentGameMode());
 #if ME_GAME == 1
             const bool sceneRule = true;
+            // v0.21.346 (E4014-1): lent before our own copy of the scene began, she was still driven in mode Default while our matinee moved her
+            // (its start gives her a new anim tree). Probe latescene drives her on purpose, as before this
+            if (slot == me && net.IsClient()) {
+                if (PortScenes::Get().LateSceneDrives(now)) sceneHere = false;
+                else if (!sceneHere && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating) sceneHere = PortScenes::Get().OurCinematicPlaying(nullptr);
+            }
 #else
             const bool sceneRule = !eb.InMission();
 #endif
@@ -2154,6 +2215,9 @@ void PortSquad::ApplyRemoteTransforms(double now) {
                 if (eb.InMission() && !m_lentSceneLogged) { m_lentSceneLogged = true; Log("PortSquad: our lent " + eb.NameWithNumber(pawn) + " is in a scene of ours: our scene moves it, not the host's transforms"); }
                 continue;
             }
+#if ME_GAME == 2
+            if (slot == me && net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortScenes::Get().OurSceneLeads(nullptr, nullptr)) continue;   // v0.21.214
+#endif
             if (slot == me) m_lentSceneLogged = false;
             if (net.IsHost() && PortGame::HubBodyMode() && !eb.InMission()) StationTick(pawn, now);   // v0.20.35 (F2)
             // v0.20.82 (ME1 QA's 000957: a joiner held at the main menu by CantSaveHere claimed Garrus, and the host's Garrus lost
@@ -2163,7 +2227,11 @@ void PortSquad::ApplyRemoteTransforms(double now) {
             SetPuppet(pawn, true);
         }
         TransformSample s;
-        if (!m_remote[slot].Sample(now, s)) continue;
+        // ME1 v0.21.353 (E4053-1, me1-qa 004064: the client lost Saren's talk on Virmire): as a scene ends the host's Shepard goes from the
+        // scene's (0, 0, 0) back to the arena, 94000 units off; blended over 0.1 s our copy touched BioTriggerStream_149 and _141 on the way. We
+        // play that copy while our squadmate is lent, so our streaming followed it: 4.4 s of loading, and the level with the talk was let go
+        const float snap = ME_GAME == 1 && slot == 0 && net.IsClient() ? 3000.0f : 0.0f;
+        if (!m_remote[slot].Sample(now, s, snap)) continue;
         if (slot != 0 && net.IsHost()) {
             APawn* shep = eb.PlayerPawn();
             const FVector want(s.pos[0], s.pos[1], s.pos[2]);

@@ -1,6 +1,7 @@
 // v0.20.133: see FallGuardLE1.hpp. Dump references (E:\ME LE 1 Dump): SFXGame.txt BioVehicleBase.SetExitingSquadLocation #24671 and
 // BioVehicleBehaviorBase.SquadExit #24511 (native: the host's own unload), Engine.txt Pawn.FellOutOfWorld #17997; SDK LE1
 // Engine_classes.h AActor bCollideWorld (0x274, 0x20000000), AZoneInfo.KillZ (0x28C).
+#include "PortScenes.hpp"
 #include "FallGuardLE1.hpp"
 
 #include <algorithm>
@@ -748,24 +749,62 @@ static void ClientEndGameTick() {
 static uint64_t s_intoEpoch = 0;
 static int s_intoTries = 0;
 static double s_intoSectionMs = 0;
+static double s_intoFirstMs = 0;
+static bool s_intoWaited = false;
+static APawn* s_intoMako = nullptr;   // the Mako near us as the host got in (a wait can outlast the host's start)
 static void ClientIntoHostMako(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     PortSquad& squad = PortSquad::Get();
-    if (s_intoEpoch != eb.WorldEpoch()) { s_intoEpoch = eb.WorldEpoch(); s_intoTries = 0; s_intoSectionMs = 0; }
+    if (s_intoEpoch != eb.WorldEpoch()) { s_intoEpoch = eb.WorldEpoch(); s_intoTries = 0; s_intoSectionMs = 0; s_intoFirstMs = 0; }
     const bool section = net.IsClient() && eb.InMission() && squad.HostSpecialMode() == 1 && MakoGunnerLE1::MsSinceHostInMako() < 1500.0;
-    if (!section) { s_intoSectionMs = 0; return; }
+    if (!section) {
+        s_intoSectionMs = 0;
+        if (squad.HostSpecialMode() != 1) s_intoFirstMs = 0;   // a short gap in the host's reports doesn't start the wait's limit again
+        return;
+    }
+    auto nearMako = [&](APawn* from, float& best) {
+        APawn* v = nullptr;
+        for (APawn* p : eb.CollectPawns()) {
+            if (!p || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !eb.IsA(p, "BioVehicleWheeled")) continue;
+            const float d = (eb.Location(p) - eb.Location(from)).Size();
+            if (d < best) { best = d; v = p; }
+        }
+        return v;
+    };
     if (s_intoSectionMs <= 0) s_intoSectionMs = now;
+    if (s_intoFirstMs <= 0) { s_intoFirstMs = now; s_intoWaited = false; s_intoMako = nullptr; }
+    // E4102-1 (004102: a black screen after the X57 landing): our landing scene ends 1.1-1.3 s after the host's and puts the player in the
+    // Mako itself (EnterVehicle); with our PC inside already its chain stopped before 'black off'. The 1 s counts from our own scene's end.
+    // v0.21.355 (E4110-1, Ilos: a background matinee with a director track played on in normal play, and the wait kept the client out of the
+    // Mako): only a scene our game shows as one counts (the Cinematic or Movie mode; X57's landing holds it to its end), 8 s at most.
+    std::string scene;
+    if (now - s_intoFirstMs < 8000.0 && PortGame::IsCinematicMode(eb.CurrentGameMode()) && PortScenes::Get().OurCinematicPlaying(&scene)) {
+        if (!s_intoWaited) {
+            float d = 2000.0f;
+            APawn* from = eb.PlayerPawn();
+            s_intoMako = from && eb.IsLiveObject(from) ? nearMako(from, d) : nullptr;
+            FLog("the host got into the Mako while our own " + scene + " still plays (game mode " + std::to_string(eb.CurrentGameMode()) +
+                 "): our PC waits for its end; " + (s_intoMako ? eb.NameWithNumber(s_intoMako) + " " + std::to_string(static_cast<int>(d)) + " units away" : std::string("no Mako near")));
+        }
+        s_intoSectionMs = now;
+        s_intoWaited = true;
+    } else if (s_intoWaited) {
+        s_intoWaited = false;
+        const bool over = now - s_intoFirstMs >= 8000.0;
+        if (!over) s_intoMako = nullptr;
+        FLog("our own scene " + std::string(over ? "still plays, no longer waited for, " : "ended ") + std::to_string(static_cast<int>(now - s_intoFirstMs)) +
+             " ms after the host got into the Mako; our pawn now: " + (eb.PlayerPawn() ? eb.NameWithNumber(eb.PlayerPawn()) : std::string("none")));
+    }
     if (now - s_intoSectionMs < 1000.0 || s_intoTries >= 3 || squad.PossessedPawn() || PortGame::OnFootInSpecial(net.MySlot())) return;
     APawn* me = eb.PlayerPawn();
     if (!me || !eb.IsLiveObject(me) || eb.IsPendingKill(me) || eb.IsA(me, "BioVehicleBase") || !eb.IsA(me, "BioPawn")) return;
     if (me == s_switchDriver) return;   // the G3 way back below takes its own Mako again
-    APawn* v = nullptr;
     float best = 2000.0f;
-    for (APawn* p : eb.CollectPawns()) {
-        if (!p || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !eb.IsA(p, "BioVehicleWheeled")) continue;
-        const float d = (eb.Location(p) - eb.Location(me)).Size();
-        if (d < best) { best = d; v = p; }
+    APawn* v = nearMako(me, best);
+    if (!v && s_intoMako && eb.IsLiveObject(s_intoMako) && !eb.IsPendingKill(s_intoMako) && eb.IsA(s_intoMako, "BioVehicleWheeled")) {
+        v = s_intoMako;
+        best = (eb.Location(v) - eb.Location(me)).Size();
     }
     if (!v) {
         if (s_intoTries == 0) { s_intoTries = 3; FLog("the host drives the Mako, but no wheeled vehicle stands within 2000 units of our Shepard copy: it stays our pawn"); }

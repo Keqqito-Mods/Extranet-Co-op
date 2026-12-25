@@ -474,8 +474,17 @@ void PortProbe::RunTest(const std::string& arg) {
 #if ME_GAME == 1
     // v0.21.312 (me1-qa 003715: two timing faults of 003707 that a plain run rarely meets). "settle [ms]": the host waits this long (60)
     // before it sends a fired level event; set just before the Mako exit, 900 puts the send after the camp has become a hub.
+    // "latescene <ms> <part of the matinee's path>" (v0.21.345; client; "latescene 0" = off): PortScenes::LateSceneTick
     // "holdlate [ms]": a client's story talks found from now on (a new level's) are held this much later than usual (0), so the level
     // starts one by itself first.
+    if (what == "latescene") {
+        double ms = 0;
+        std::string filter;
+        if (!(in >> ms)) ms = 0;
+        in >> filter;
+        PortScenes::Get().ProbeLateScene(std::min(20000.0, std::max(0.0, ms)), ms > 0 ? filter : std::string());
+        return;
+    }
     if (what == "settle" || what == "holdlate") {
         const bool settle = what == "settle";
         const double normal = settle ? 60.0 : 0.0;

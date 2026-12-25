@@ -27,6 +27,7 @@
 #include "PuppetFx.hpp"
 #include "WalkBodies.hpp"
 #include "RecipeSteps.hpp"
+#include "ShieldLayers.hpp"
 #include "Util/KeyNames.hpp"
 #include "Gamepad.hpp"
 #include "LootSync.hpp"
@@ -68,7 +69,7 @@ BodyProbe& BodyProbe::Get() {
     return instance;
 }
 
-bool BodyProbe::Ready(const char* action) {
+bool BodyProbe::Ready(const char* action, bool clientInSession) {
     EngineBridge& eb = EngineBridge::Get();
     if (eb.WorldEpoch() != m_epoch) {           // new world: every pointer we held is gone
         m_epoch = eb.WorldEpoch();
@@ -89,7 +90,7 @@ bool BodyProbe::Ready(const char* action) {
         m_mbStage = 0;
     }
     std::string why;
-    if (NetManager::Get().IsActive()) why = "stop the co-op session first (single player only)";
+    if (NetManager::Get().IsActive() && !(clientInSession && NetManager::Get().IsClient())) why = "stop the co-op session first (single player only)";
     else if (!eb.InGame() || !eb.WorldSettled()) why = "load a save and wait for the world to settle";
     if (why.empty()) return true;
     m_status = std::string(action) + ": " + why + ".";
@@ -2169,6 +2170,59 @@ void BodyProbe::RunCommand(const std::string& line) {
         const bool ok = game && eb.IsA(game, "SFXGame") && eb.Call(game, "SignalEndGame", "SFXGame", &p);
         Log(std::string("BodyProbe: gameover: SFXGame.SignalEndGame on our game: ") + (ok ? "called (game mode now " + std::to_string(eb.CurrentGameMode()) + ")" : "NOT called (no SFXGame)"));
     }
+    else if (cmd == "falldeath") {               // v0.21.171 (E3981-1): "[bounds]": the engine's own event on our Shepard body, client only
+        EngineBridge& eb = EngineBridge::Get();
+        APawn* shep = SquadManager::Get().HostShepardPuppet();
+        if (!shep) shep = SquadManager::Get().OriginalShepard();
+        if (!shep) shep = eb.PlayerPawn();
+        if (!NetManager::Get().IsClient() || !shep || !eb.IsLiveObject(shep) || !eb.IsA(shep, "SFXPawn_Player")) Log("BodyProbe: falldeath: only on a client with a Shepard body");
+        else {
+            struct { UObject* dmgType; uint8_t locals[0x38]; } p{ nullptr, {} };
+            const bool ok = eb.Call(shep, arg == "bounds" ? "OutsideWorldBounds" : "FellOutOfWorld", "Actor", &p);
+            Log("BodyProbe: falldeath: " + std::string(arg == "bounds" ? "OutsideWorldBounds" : "FellOutOfWorld") + " on " + eb.NameWithNumber(shep) +
+                (ok ? "" : " NOT called") + "; dead now: " + (eb.IsDead(shep) ? "yes" : "no") + ", game mode " + std::to_string(eb.CurrentGameMode()));
+        }
+    }
+    else if (cmd == "hotkey") {                  // v0.21.172 (me3-qa): "<1..4>": what the window thread does for Alt+1..4, without the key itself
+        const int idx = std::atoi(arg.c_str()) - 1;
+        const bool client = NetManager::Get().IsClient(), on = GameState::Get().Settings().powerHotkeys.load();
+        if (idx < 0 || idx > 3 || !client || !on) Log("HOTKEY FAILED " + arg + ": " + (idx < 0 || idx > 3 ? "1 to 4" : !client ? "only on a client" : "the power hotkeys are off in the settings"));
+        else {
+            APawn* me = SquadManager::Get().PossessedPawn();
+            Log("HOTKEY " + arg + ": sent as Alt+" + arg + " (we play " + (me ? EngineBridge::Get().NameWithNumber(me) : std::string("nobody")) + ")");
+            CombatSync::Get().RequestPower(idx);
+            Log("HOTKEY " + arg + " result: " + CombatSync::Get().LastPowerResult());
+        }
+    }
+    else if (cmd == "addshield") {               // v0.21.172 (E4009-1): "<target> [points]": one more shield on that pawn; no points = list its shields
+        EngineBridge& eb = EngineBridge::Get();
+        std::istringstream in(arg);
+        std::string who;
+        float points = 0.0f;
+        in >> who >> points;
+        int matches = 0;
+        UObject* t = who.empty() ? nullptr : who == "nearest" ? RecipeSteps::NearestHostEnemy() : FindActorArg(who, &matches);
+        UObject* inv = t && eb.IsLiveObject(t) && eb.IsA(t, "BioPawn") ? Field<UObject*>(t, Pawn_InvManager) : nullptr;
+        if (!inv || !eb.IsLiveObject(inv)) { Log("ADDSHIELD FAILED " + who + ": no such pawn, or it has no inventory (nearest, ActorName_N, tag=<tag>)"); return; }
+        APawn* pawn = static_cast<APawn*>(t);
+        std::vector<UObject*> layers = ShieldLayers(eb, pawn);
+        if (points > 0.0f && points <= 100000.0f) {
+            UClass* cls = eb.FindClass("SFXShield_TempEnergy");
+            if (!cls) cls = eb.FindClass("SFXShield_Energy");
+            if (!cls && !layers.empty()) cls = eb.ClassOf(layers.front());
+            UObject* item = nullptr;
+            if (cls) {
+                Parms::CreateInventory c{ cls, 0u, {}, {} };
+                if (eb.Call(inv, "CreateInventory", "InventoryManager", &c)) std::memcpy(&item, c.ReturnValue, sizeof(item));
+            }
+            if (!item || !eb.IsLiveObject(item) || !eb.IsA(item, "SFXShield_Base")) { Log("ADDSHIELD FAILED " + who + ": " + (cls ? "CreateInventory made nothing" : "no shield class loaded")); return; }
+            struct { float NewMaxShields; } im{ points };
+            eb.Call(item, "InitializeMaxShields", "SFXShield_Base", &im);
+            layers = ShieldLayers(eb, pawn);
+        }
+        Log("ADDSHIELD OK " + eb.NameWithNumber(pawn) + ": the game's total " + std::to_string(static_cast<int>(eb.GetShields(pawn))) + ", " +
+            std::to_string(layers.size()) + " shields:" + ShieldLayersText(eb, layers));
+    }
     else if (cmd == "selection") {               // v0.18.24 (S8 data): what the Use prompt is on, its class, tag and Kismet events
         EngineBridge& eb = EngineBridge::Get();
         UObject* pc = eb.PC();
@@ -3628,8 +3682,10 @@ void BodyProbe::SetFollowOffset(const std::string& args) {
 }
 
 void BodyProbe::UnstreamLevel(const std::string& name) {
-    if (!Ready("Unstream")) return;
+    // v0.21.164 (me3-qa 003948: refused in a session; E3934-1's repair needs a client whose own game unloads a level mid-scene)
+    if (!Ready("Unstream", true)) return;
     EngineBridge& eb = EngineBridge::Get();
+    if (!eb.WorldInfo() || !eb.PC()) { Log("BodyProbe: Unstream: no world or controller"); return; }
     auto& levels = Field<TArray<UObject*>>(eb.WorldInfo(), WorldInfo_StreamingLevels);
     const std::string want = Lower(name);
     for (int i = 0; levels.Data && i < std::min(levels.Count, 4096); ++i) {

@@ -57,6 +57,7 @@ public:
     APawn* PossessedPawn() const { return m_possessed; }
     APawn* HubBody() const { return m_body; }   // ME1 v0.21.265: client, ME1 hubs: the squadmate that follows our hidden Shepard (else nullptr)
     AController* CompanionAI() const { return m_companionAI; }   // ME1 v0.21.6: client: the AI our possessed squadmate had
+    bool MyDownSeen() const { return m_downLocked; }   // ME1 v0.21.334 (DownPoseLE1): client: the host has our squadmate down
     APawn* ShepardMirror() const { return m_mirror; }   // ME1 v0.21.3: client: our Shepard while it mirrors the host's (else nullptr)
     bool IsLivePawn(const APawn* p) const;
     bool IsPuppet(APawn* p) const { return m_puppets.count(p) != 0; }

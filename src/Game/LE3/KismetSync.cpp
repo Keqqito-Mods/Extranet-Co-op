@@ -1092,14 +1092,37 @@ void KismetSync::HandleEvent(const KismetEventPacket& p) {
     }
 }
 
+// v0.21.178 (E4117-1): the arena's match is the host's: its start and end chains (black screen, loading picture, pawn swap, teleports)
+// hang on these four events of BioD_CitSim_Loader (dump: RE_SHOW_CHALLENGE, RE_END_JACK_ROMANCE, RE_Challenge_Complete,
+// RE_UPDATE_LOADER). A client gets the levels, the pawns and the way back from the host's own state.
+static bool IsArenaMatchEvent(const std::string& path) {
+    static const std::string kPre = "BioD_CitSim_Loader.TheWorld.PersistentLevel.Main_Sequence.SeqEvent_RemoteEvent_";
+    if (path.compare(0, kPre.size(), kPre) != 0) return false;
+    const std::string n = path.substr(kPre.size());
+    return n == "2" || n == "3" || n == "7" || n == "8";
+}
+
 void KismetSync::ClientApplyPending(double now) {
     EngineBridge& eb = EngineBridge::Get();
     m_waitingEvts.clear();
+    // v0.21.178 (E4117-1, me3-qa 004117): in the arena we are "in mission" only once we have our squadmate, a minute into the match. The
+    // events held until then ran at once: RE_SHOW_CHALLENGE started the arena's loading sequence again (its picture stayed up to the end)
+    // and its pawn swap made our own Shepard a combat pawn for good. Our levels ran their own chains meanwhile
+    const double hubFight = SquadManager::Get().HubFightSinceMs();
+    if (hubFight > 0 && hubFight != m_hubFightDropped && eb.InMission()) {
+        m_hubFightDropped = hubFight;
+        if (!m_pending.empty()) Log("KismetSync: " + std::to_string(m_pending.size()) + " host events from before we joined the fight here dropped");
+        m_pending.clear();
+    }
     if (m_pending.empty()) return;
     if (!SameMapName(WorldSync::Get().HostMap(), eb.MapName())) return;   // not in the host's mission yet
     std::vector<Pending> keep;
     for (auto& pd : m_pending) {
         const std::string path = pd.pkt.path;
+        if (IsArenaMatchEvent(path)) {                                    // v0.21.178 (E4117-1)
+            Log("KismetSync: host event " + path + " runs the arena's match; not fired here");
+            continue;
+        }
         Entry* e = FindByHash(pd.pkt.pathHash, path);
         if (!e) e = FindAttachDup(path, std::string(pd.pkt.originator));   // v0.11.0
         if (!e) e = FindNormalized(path, std::string(pd.pkt.originator), pd.pkt.triggerCount);   // v0.17.0 (P3.2)
@@ -1228,6 +1251,7 @@ void KismetSync::FiredCheckTick(double now) {
                 Log("KismetSync: host event " + c.path + " fired here, its next ops didn't run, but the host's start of " + eb.NameWithNumber(ran) +
                     " (which its chain leads to) already ran here; not started again");
             }
+            CutsceneWatch::Get().ChainWontRun(c.evt, now);   // v0.21.172 (E3984-1)
             continue;
         }
         UObject* parent = Field<UObject*>(c.evt, SeqObj_ParentSequence);

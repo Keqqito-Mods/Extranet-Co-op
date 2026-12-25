@@ -34,6 +34,10 @@ namespace ME3Coop {
 class PortScenes {
 public:
     static PortScenes& Get();
+    void ProbeLateScene(double ms, const std::string& filter);   // ME1 v0.21.345 (cooptest latescene)
+#if ME_GAME == 1
+    bool LateSceneDrives(double now) const { return m_lateOp != nullptr || now < m_lateDriveMs; }   // v0.21.346: the lent squadmate is driven all the same
+#endif
     void ProbeHoldLate(double ms) { m_holdLateMs = ms; }   // v0.21.312 (cooptest holdlate): a talk found from now on is held this much later
     // v0.20.29 (ME1 QA's 000636): a conversation op this game has seen play as ambient (kept local) since the world loaded
     bool KnownAmbientOp(UObject* op) const { return m_ambientLogged.count(op) != 0; }
@@ -61,6 +65,13 @@ public:
     void ProbeLoops(const std::string& args);   // v0.19.80: "[release <pawn name>]": playing looping matinees and their actors
     // v0.19.83 (000785): a director cutscene of our own Kismet playing here (our copy of the host's scene runs on our chain)
     bool OurCinematicPlaying(std::string* name);
+#if ME_GAME == 1
+    bool OurSceneNearEnd(const std::string& pkg, float withinS, std::string* name);   // v0.21.352 (E4053-1)
+#endif
+    // v0.21.214 (ME2 client, me2-qa 003896): a cutscene of ours plays in the sequence whose scene or film ran here by itself before the
+    // host's: the host's camera belongs to another moment of it. position: the matinee's own time
+    bool OurSceneLeads(std::string* name, float* position);
+    bool OurCinematicAt(std::string* name, float* position);   // any director cutscene playing here, with its time (log)
     // v0.19.137 (ME2): a matinee of ours still playing here whose output leads to `op`'s input (the host's op waits for it)
     bool OurPlayingMatineeFeeds(UObject* op, uint8_t input, std::string& name);
     void ProbeInjectStart(const std::string& filter, int input);
@@ -84,8 +95,11 @@ private:
         bool holdLogged = false;
         bool activeLogged = false;   // v0.21.279 (ME1 ConvHoldTick)
         int playClears = 0;          // v0.21.280 (ME1 ConvHoldTick)
+        double seenMs = 0;             // v0.21.231 (ME2): when our scan first saw it, and a spawner's runs before that not yet taken for a host's
+        int32_t unseenRuns = 0;
         bool everHeld = false;         // v0.21.156 (ME2): held on this client at some point: its runs here are the host's we started
         double hostStartMs = 0;        // v0.21.158 (ME2): when we last started a host run of this factory here
+        int32_t leadTaken = 0;         // v0.21.217 (ME2): a toggle's ActivateCount already taken as a host run, while our scene leads
         double holdSeenMs = 0;       // v0.21.312 (cooptest holdlate): when ConvHoldTick first saw this talk
         double releaseUntilMs = 0;     // v0.21.99: the host's run is being started here: not held until then
         int32_t releaseCount = -1;     // v0.21.146: its ActivateCount when released; held again as soon as one run went by
@@ -96,7 +110,7 @@ private:
                           bool lendWaitLogged = false;   // ME1 v0.21.205
                           bool spawnWaitLogged = false;  // ME2 v0.21.195
                           double levelAskMs = 0; };      // ME1 v0.21.289: when we last asked its level shown
-    struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; uint8_t squadId = 0; };   // hostShown: v0.19.82; squadId: ME1 v0.21.294
+    struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; uint8_t squadId = 0; double atMs = 0; };   // atMs: v0.21.351, when it came; hostShown: v0.19.82; squadId: ME1 v0.21.294
 
     bool Alive(const Op& o) const;
     void ScanSlice();
@@ -149,12 +163,39 @@ private:
     std::vector<SeekWatch> m_seekWatch;
     void HostLiveSceneTick(double now);
     void SeekWatchTick(double now);
+    // v0.21.326 (E3838-1): a player that comes into a world the host has been in for a while (a join, a reload) is told which cutscenes
+    // are over there (KismetOpSeek at kSeekOver); when its own chain starts one of them and the host doesn't, it runs through fast
+    static constexpr float kSeekOver = 3600.0f;
+    double m_worldSinceMs = 0;
+    double m_overAskedMs[kMaxPlayers] = {};
+    std::unordered_set<uint32_t> m_overSent[kMaxPlayers];
+    std::unordered_set<uint32_t> m_overAtHost;
+    struct FastScene { UObject* op = nullptr; double seenMs = 0; float rateWas = 1.0f; bool fast = false; };
+    std::vector<FastScene> m_fastScenes;
+    void HostScenesOverTick(double now);
+    void ClientScenesOverTick(double now);
+    // v0.21.329 (E3838-1/E3854-1): the world's SeqAct_Gates; such a player is told once which of ours are shut, too (then hash 0: all told)
+    struct GateOp { int32_t gobjIndex = -1; uint32_t hash = 0; };
+    std::unordered_map<UObject*, GateOp> m_gates;
+    bool m_gatesTold[kMaxPlayers] = {};
+    int m_scanPasses = 0;
+    double m_gatesMs = 0, m_gateHoldMs = 0;   // client: when hash 0 came; since when a damage event waits for it
+    bool m_gatesDone = false;
+    std::unordered_set<uint32_t> m_gatesWanted;   // client: the host's shut gates not found here yet (for the log only)
+    void ResetGates();
+    bool GateAlive(UObject* op, const GateOp& g) const;
+public:
+    bool HostGatesKnown(double now);   // client: the host's shut gates are shut here too (or 6 s went by)
+private:
 #endif
     // Client: the host's talk with our squadmate plays here; where our (ME1 body mode) Shepard stood goes back after it.
     struct HubWatch { bool active = false; double startMs = 0, quietSinceMs = 0; APawn* shepard = nullptr; FVector pos; int32_t yaw = 0; uint64_t epoch = 0; };
     HubWatch m_hubWatch;
     double m_hubHoldMs = 0;   // v0.20.5: client: since when we hold our squadmate back for the host's hub talk (0 none)
     double m_possessedSeenMs = -1e12;   // ME1 v0.21.205 (E2442-1): client: when we last played our squadmate, while a talk waited
+    UObject* m_leadSequence = nullptr;   // v0.21.214: compared only, never read
+    uint64_t m_leadEpoch = 0;
+    double m_leadMs = 0;
     double m_oursSceneMs = 0;          // v0.19.93 (ME2 client): when our own chain last had a movie or a cutscene playing
     std::string m_oursSceneName;
     void ClientHubWatchTick(double now);
@@ -165,7 +206,28 @@ private:
     UObject* ResolveActor(const Bind& b, const std::vector<UObject*>& used, float* dist = nullptr) const;
     int ApplyBindings(UObject* op, std::vector<Bind>& binds);
     void GuardPossessed(Op& o);
+#if ME_GAME == 1
+    struct CastWatch { UObject* op = nullptr; int32_t idx = -1; uint64_t epoch = 0; uint32_t hash = 0; double startMs = 0; APawn* mine = nullptr;
+                       bool done = false; bool shepIn = false; int physics = 0; };
+    std::vector<CastWatch> m_castWatch;   // v0.21.351 (E4055-1): client: our playing cutscenes, their parts checked against the host's
+    int m_castLogs = 0;
+    void CastFixTick(double now);
+    void CastHoldTick(APawn* shep);   // v0.21.353 (E4057-1): Shepard's copy keeps what a playing scene gave him when an earlier one ends
+#endif
+#if ME_GAME == 2
+    bool ReadsPlayer(UObject* op, const std::string& group);   // v0.21.215: that group's variable is the player's
+    bool GivePlayerGroupToShepard(Op& o, APawn* mine);
+    void PlayerGroupTick();
+    struct PlayerGroup { UObject* op = nullptr; int32_t idx = -1; UObject* inst = nullptr; uint64_t epoch = 0; int fixes = 0; };
+    PlayerGroup m_playerGroup;
+    void ScenePivotTick();   // v0.21.222
+    bool m_copyInScene = false;       // v0.21.216: Shepard's copy got the player's part; until that scene's levels are no longer kept
+    uint64_t m_copyInSceneEpoch = 0;
+#endif
 public:
+#if ME_GAME == 2
+    bool ShepardCopyInOurScene() const;   // v0.21.216: his stream-trigger events are the scene's, not a player's walk (LevelKeep)
+#endif
     bool GuardPlayerOp(UObject* object, const void* parms);   // v0.19.118 (census N2), PortHooks
     void OnSkippedOp(UObject* op);                            // v0.19.118 (census N4), PortHooks
 private:
@@ -247,6 +309,16 @@ private:
     bool m_convHoldOn = false;     // v0.21.277 (ME1)
     double m_convHoldPollMs = 0;
     double m_holdLateMs = 0;   // v0.21.312 (cooptest holdlate)
+#if ME_GAME == 1
+    // v0.21.345 (E4014-1, me1-qa: the crash needs the lend before our own scene): the next host cutscene matching the filter starts here so
+    // much after its word; our own chain can't start it meanwhile (its input links off). Once per arming.
+    void LateSceneTick(double now);
+    void LateSceneEnd(const char* why);
+    double m_lateMs = 0;
+    std::string m_lateFilter;
+    UObject* m_lateOp = nullptr;
+    double m_lateDriveMs = 0;   // v0.21.346: until then after the scene was let go
+#endif
     double m_soloWheelMs = 0;   // v0.21.311 (ME1): since when a held talk of ours waits on its wheel without the host
     int m_soloEnds = 0;
 #if ME_GAME == 1
@@ -258,5 +330,9 @@ private:
     int m_sent = 0, m_started = 0;
     bool m_sawActivated = false, m_forced = false;
 };
+
+#if ME_GAME == 2
+int32_t PropertyOffsetLE2(EngineBridge& eb, UClass* cls, const char* name);   // v0.21.245: PortCombat too; -1: not found
+#endif
 
 } // namespace ME3Coop

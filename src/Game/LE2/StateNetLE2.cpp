@@ -188,8 +188,12 @@ void ReportPlaceables() {
     for (const Placeable& p : s_placeables) {
         if (!eb.IsLiveAt(p.o, p.index) || eb.IsPendingKill(p.o)) continue;
         const bool hidden = (Field<uint32_t>(p.o, Actor_HiddenFlags) & Actor_bHidden) != 0;
-        bool destroyed = false;
-        if (p.physics) destroyed = hidden || !(Field<float>(p.o, BioPhysicsActor_CurrentHealth) > 0.0f);   // v0.21.70
+        // v0.21.236 (me2-qa 004015/004020: a crate the level had destroyed read as whole or broken by its last health): Destroy sets
+        // bDeleteMe at once; the object stays, not pending kill, until nothing refers to it
+        const bool gone = (Field<uint32_t>(p.o, Actor_Flags278) & Actor_bDeleteMe) != 0;
+        bool destroyed = gone;
+        if (gone) {}
+        else if (p.physics) destroyed = hidden || !(Field<float>(p.o, BioPhysicsActor_CurrentHealth) > 0.0f);   // v0.21.70
         else {
             FNameRaw d{};
             if (!Destructible(p.o, &d)) continue;
@@ -234,6 +238,7 @@ void FollowDamage() {
     if (!dmgCls) return;
     for (const Placeable& p : s_placeables) {
         if (!p.physics || !eb.IsLiveAt(p.o, p.index) || eb.IsPendingKill(p.o)) continue;
+        if (Field<uint32_t>(p.o, Actor_Flags278) & Actor_bDeleteMe) continue;   // v0.21.236
         const float maxHealth = Field<float>(p.o, BioPhysicsActor_Health);
         float& cur = Field<float>(p.o, BioPhysicsActor_CurrentHealth);
         auto& evs = Field<TArray<UObject*>>(p.o, Actor_GeneratedEvents);

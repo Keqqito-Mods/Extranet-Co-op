@@ -97,6 +97,8 @@ private:
     void Min1(const std::string& args);
     void Invulnerable(const std::string& args);   // v0.19.47: squad health and shields held full
     void InvulnerableTick(double now);
+    void Fragile(const std::string& args);   // v0.21.224: one living pawn held at 1 health, no shields
+    void FragileTick();
     void PawnState(const std::string& tag);
     void Revive(const std::string& tag);
     void Possess(const std::string& tag);
@@ -175,7 +177,9 @@ private:
     double m_petUntilMs = 0, m_petNextMs = 0;
     std::string m_petLast;
     void AnimWatchTick(double now);
+    void AnimWatchLine(APawn* p, FVector& last, double dt);   // v0.21.219: one pawn's line
     APawn* m_animPawn = nullptr;
+    std::vector<std::pair<APawn*, FVector>> m_animMore;   // v0.21.219: the other pawns watched, with where each was last
     uint64_t m_animEpoch = 0;
     double m_animUntilMs = 0, m_animNextMs = 0, m_animLastMs = 0;
     FVector m_animLast;
@@ -221,6 +225,9 @@ private:
     double m_castReapplyAtMs = 0;           // v0.19.44: ApplyTacticalOrders again (the first only leaves the explore state)
     int m_castReapplies = 0;
     bool m_invulnerable = false;                // v0.19.47
+    APawn* m_fragile = nullptr;                 // v0.21.224
+    uint64_t m_fragileEpoch = 0;
+    int m_fragileHeld = 0;
     double m_invulnerableLogMs = 0;
     int m_invulnerableRefills = 0;
     APawn* m_castPawn = nullptr;
