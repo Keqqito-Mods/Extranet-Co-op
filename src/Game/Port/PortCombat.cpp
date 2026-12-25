@@ -447,18 +447,22 @@ void PortCombat::WakeCopy(APawn* pawn) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* beh = eb.IsA(pawn, "BioPawn") ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
     if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioActorBehavior")) return;
-    if (Field<uint32_t>(beh, Behavior_Flags274) & Behavior_bActive) return;
+    // v0.21.360 (E4054-1, me1-qa 004178): our own scene put Saren's flyer to sleep a moment before the host's did, and we woke it for good.
+    // A copy that was active here less than 1.5 s ago waits: the host's may be about to sleep too
+    const double now = EngineBridge::NowMs();
+    if (Field<uint32_t>(beh, Behavior_Flags274) & Behavior_bActive) { m_activeHereMs[pawn] = now; return; }
     if (eb.IsDownOrDead(pawn)) return;
+    if (auto it = m_activeHereMs.find(pawn); it != m_activeHereMs.end() && now - it->second < 1500.0) return;
     int& tries = m_wakeTries[pawn];
     if (tries >= 3) return;
     ++tries;
     Parms::BehaviorSetActive a{ 1u };
     const bool called = eb.Call(beh, "SetActive", "BioActorBehavior", &a);
     eb.SetAIEnabled(pawn, false);
-    const bool now = (Field<uint32_t>(beh, Behavior_Flags274) & Behavior_bActive) != 0;
+    const bool awake = (Field<uint32_t>(beh, Behavior_Flags274) & Behavior_bActive) != 0;
     if (m_wakeLogs < 60 && ++m_wakeLogs)
         Log("PortCombat: " + eb.NameWithNumber(pawn) + " is active and shown on the host, inactive here: SetActive(true) " +
-            (called ? (now ? "took" : "ran, still inactive") : "FAILED") + " (try " + std::to_string(tries) + "; AI off again)");
+            (called ? (awake ? "took" : "ran, still inactive") : "FAILED") + " (try " + std::to_string(tries) + "; AI off again)");
 }
 #endif
 // v0.21.348 (E4031-1, me1-qa 004031: our shot took Saren's copy from 1.1 to -42.8 health, his death event ran here and we saw his last scene 21.5 s
@@ -600,24 +604,36 @@ void PortCombat::KeepHidden(APawn* pawn, RemoteEnemy& r, double now) {
     const bool fought = r.fought;
     const double holdMs = matinee ? 3000.0 : 1000.0;
 #else
-    const bool fought = r.hostile;
-    const double holdMs = 1000.0;
+    // v0.21.360 (E4054-1 again, 004178, 004140, 004148, 004077: the host's flyer hidden, ours never): as in ME2, what counts is that the host's
+    // was an enemy while shown, and a copy held by a matinee of ours waits 5 s (our scenes run up to 4 s behind) instead of for ever
+    if (r.foughtPawn != pawn) { r.foughtPawn = pawn; r.fought = false; }
+    if (r.hostile && !r.hidden) r.fought = true;
+    const bool fought = r.fought || r.hostile;
+    const double holdMs = matinee ? 5000.0 : 1000.0;
 #endif
-    if (!r.hidden || r.dead || (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden) || (ME_GAME == 1 && matinee)) {
+    if (!r.hidden || r.dead || (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden)) {
         r.shownHereMs = 0;
         return;
     }
     if (r.shownHereMs <= 0) { r.shownHereMs = now; return; }
     if (now - r.shownHereMs < holdMs || r.hideTries >= 10) return;
     r.shownHereMs = now;   // asked again after the same time
-    if (eb.IsDownOrDead(pawn) || PortSquad::Get().Identify(pawn) != 0 || PortGame::IsPartyPawn(pawn) || !(fought || (t && t(pawn) == 1))) return;
+    if (eb.IsDownOrDead(pawn) || PortSquad::Get().Identify(pawn) != 0 || PortGame::IsPartyPawn(pawn) || !(fought || (t && t(pawn) == 1))) {
+#if ME_GAME == 1
+        static int s_left = 0;
+        if (m_leftShown.insert(pawn).second && s_left < 40 && ++s_left)
+            Log("PortCombat: " + eb.NameWithNumber(pawn) + " in " + PackageOf(pawn) + " is hidden on the host, left shown here: " +
+                (eb.IsDownOrDead(pawn) ? "down or dead here" : PortSquad::Get().Identify(pawn) != 0 || PortGame::IsPartyPawn(pawn) ? "a squadmate" : "never an enemy of ours"));
+#endif
+        return;
+    }
     ++r.hideTries;
     r.shownHereMs = 0;
     Hide(pawn, true);
     m_hidden.insert(pawn);
     static int s_logs = 0;
     if (s_logs < 60 && ++s_logs)
-        Log("PortCombat: hid " + eb.NameWithNumber(pawn) + " in " + PackageOf(pawn) + ": hidden on the host for " + (holdMs > 1000.0 ? "3" : "1") + " s, shown here (time " + std::to_string(r.hideTries) + (matinee ? "; a matinee has ours" : "") + ")");
+        Log("PortCombat: hid " + eb.NameWithNumber(pawn) + " in " + PackageOf(pawn) + ": hidden on the host for " + std::to_string(static_cast<int>(holdMs / 1000.0)) + " s, shown here (time " + std::to_string(r.hideTries) + (matinee ? "; a matinee has ours" : "") + ")");
 }
 #if ME_GAME == 1
 // v0.21.345 (E4018-1, me1-qa 004018: four of Saren's geth and Saren himself ran their own AI here for 11 to 37 s and shot the host's Shepard's
@@ -851,7 +867,7 @@ void PortCombat::Tick() {
         m_epoch = eb.WorldEpoch();
         m_idCache.clear();
 #if ME_GAME == 1
-        m_wakeTries.clear(); m_meshBack.clear(); m_stasis.clear(); m_aiBack.clear();
+        m_wakeTries.clear(); m_activeHereMs.clear(); m_meshBack.clear(); m_stasis.clear(); m_aiBack.clear();
         m_early.clear(); m_earlyFloor.clear();   // v0.21.341
 #endif
         m_factoryKey.clear();

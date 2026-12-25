@@ -660,6 +660,9 @@ constexpr size_t GlobalVars_IntVariables = 0x0070;         // TArray<int> (UBioG
 constexpr size_t GlobalVars_FloatVariables = 0x0080;       // TArray<float>
 constexpr size_t SeqOp_OutputLinks     = 0x0098;           // TArray<FSeqOpOutputLink> (USequenceOp)
 constexpr size_t SeqOp_ActivateCount   = 0x00CC;           // int, transient
+constexpr size_t Gate_Flags            = 0x0100;           // v0.21.250: USeqAct_Gate.bOpen 0x1 (AutoCloseCount 0xF8, CurrentCloseCount 0xFC; open by default)
+constexpr uint32_t Gate_bOpen          = 0x00000001;
+constexpr int Gate_InputClose          = 2;                // its inputs: In, Open, Close, Toggle
 // v0.19.1 PortScenes (ME3's CutsceneWatch scene ops, WORKLIST_2026-10-20 R1): op inputs and variables, matinee data
 constexpr size_t SeqOp_InputLinks      = 0x0088;           // TArray<FSeqOpInputLink> (USequenceOp)
 constexpr size_t SeqOp_VariableLinks   = 0x00A8;           // TArray<FSeqVarLink>

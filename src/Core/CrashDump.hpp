@@ -34,6 +34,10 @@ void NoteExiting(const char* why);
 // v0.20.52 (ME1 QA's 000757: a crash in game script under our detour, reproducible): a game layer may add lines to the
 // .crash.txt (ME1: the ProcessEvent calls in progress). Called inside the crash filter: it must not lock or allocate much.
 void SetReportExtra(void (*fn)(std::FILE* f));
+// v0.21.179 (ME3 E4117-4: two crashes whose dumps lacked the memory they worked on): test switch, off at every start: a crash also
+// writes <Mod>_<time>.full.dmp with all memory (about 6 GB, ~30 s) after the usual files, then <Mod>_<time>.full.crash.txt.
+// Returns whether it is on now: refused under 16 GB free on the logs' disk.
+bool SetFullCrashDump(bool on);
 
 } // namespace CrashDump
 } // namespace ME3Coop

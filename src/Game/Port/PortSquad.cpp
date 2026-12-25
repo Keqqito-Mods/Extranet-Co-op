@@ -900,6 +900,9 @@ void PortSquad::UpdatePossession(double now) {
     if (canAcquire && !m_possessed && now >= m_nextPossessMs) {
         m_nextPossessMs = now + 2000.0;
         APawn* comp = FindCompanion(mine);
+#if ME_GAME == 1
+        if (LevelLeaves(comp)) comp = nullptr;   // v0.21.360
+#endif
         TransformSample host;
         const bool haveHost = !m_remote[0].Empty() && m_remote[0].Sample(now, host);
         if (!comp) m_status = std::string("Waiting for ") + NameOf(mine) + " to appear here...";
@@ -930,7 +933,6 @@ void PortSquad::UpdatePossession(double now) {
                                     hostPos.Y - static_cast<float>(std::sin(yaw) * 150.0 + std::cos(yaw) * 120.0), hostPos.Z);
                 Parms::SetLocation loc{ { start.X, start.Y, start.Z }, 0 };
                 eb.Call(comp, "SetLocation", "Actor", &loc);
-#if ME_GAME == 1   // ME2 takes the spots after the 24 Dec package (me2-code)
                 // v0.21.356 (me1-qa E4077-1: after Saren's talk the one spot was refused, and Kaidan was given back 5500 units away): other
                 // spots around him, each only with nothing between him and it
                 int spot = 1;
@@ -946,17 +948,21 @@ void PortSquad::UpdatePossession(double now) {
                     t.bTraceActors = 0;
                     UObject* tpc = eb.PC();
                     if ((s[0] != 0 || s[1] != 0) && (!tpc || !eb.Call(tpc, "Trace", "Actor", &t) || t.ReturnValue)) continue;
+#if ME_GAME == 2   // v0.21.249: ME2 takes the spots too, each only with a floor under it (its squadmates fell out of levels before)
+                    if (s[0] != 0 || s[1] != 0) {
+                        Parms::ActorTrace f{};
+                        f.TraceStart = { to.X, to.Y, to.Z + 40.0f };
+                        f.TraceEnd = { to.X, to.Y, to.Z - 400.0f };
+                        f.bTraceActors = 0;
+                        if (!eb.Call(tpc, "Trace", "Actor", &f) || !f.ReturnValue) continue;
+                    }
+#endif
                     loc = Parms::SetLocation{ { to.X, to.Y, to.Z }, 0 };
                     eb.Call(comp, "SetLocation", "Actor", &loc);
                 }
                 char line[240];
                 snprintf(line, sizeof(line), "PortSquad: %s was %.0f units from the host's Shepard (parked%s); moved beside him: %s (spot %d)",
                          eb.NameWithNumber(comp).c_str(), dist, parkedInHub ? ", in a hub, after the possession" : "", loc.ReturnValue ? "OK" : "REFUSED", spot);
-#else
-                char line[220];
-                snprintf(line, sizeof(line), "PortSquad: %s was %.0f units from the host's Shepard (parked%s); moved beside him: %s",
-                         eb.NameWithNumber(comp).c_str(), dist, parkedInHub ? ", in a hub, after the possession" : "", loc.ReturnValue ? "OK" : "REFUSED");
-#endif
                 Log(line);
             };
             // ME2 v0.21.189 (me2-qa 003578, PtyMtL vault: the give-back moved Kasumi beside the host, but our copy hadn't shown the
@@ -1843,6 +1849,32 @@ void PortSquad::EndLentPuppet(const char* why) {
         Log(std::string("PortSquad: our ") + EngineBridge::Get().NameWithNumber(pawn) + " stops following the host's copy (" + why + ")");
     }
 }
+
+#if ME_GAME == 1
+// v0.21.360 (ME3 v0.21.180, E4117-4: a played squadmate's level unloaded, the game destroyed it with the controller on it and crashed): a
+// precaution. ME1's mission squadmates are spawned into the map's main level; one added from a streaming level (AddToParty) is handed back first
+bool PortSquad::LevelLeaves(APawn* pawn) const {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.WorldInfo() || !IsLivePawn(pawn)) return false;
+    UObject* level = Field<UObject*>(pawn, Object_Outer);
+    const auto& levels = Field<TArray<UObject*>>(eb.WorldInfo(), WorldInfo_StreamingLevels);
+    if (!level || !levels.Data) return false;
+    for (int i = 0; i < std::min(levels.Count, 1024); ++i) {
+        UObject* s = levels.Data[i];
+        if (!s || Field<UObject*>(s, LevelStreaming_LoadedLevel) != level) continue;
+        const uint32_t both = LevelStreaming_bShouldBeLoaded | LevelStreaming_bShouldBeVisible;
+        return (Field<uint32_t>(s, LevelStreaming_Flags) & both) != both;
+    }
+    return false;
+}
+
+void PortSquad::ReleaseIfLevelLeaves() {
+    if (!m_possessed || !NetManager::Get().IsClient() || !LevelLeaves(m_possessed)) return;
+    Log("PortSquad: the level of " + EngineBridge::Get().NameWithNumber(m_possessed) + " is being unloaded; handing it back first");
+    Release("its level is being unloaded");
+    m_nextPossessMs = EngineBridge::NowMs() + 2000.0;
+}
+#endif
 
 void PortSquad::Release(const char* why) {
     EngineBridge& eb = EngineBridge::Get();

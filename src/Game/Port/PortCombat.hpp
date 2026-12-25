@@ -126,6 +126,8 @@ private:
 #if ME_GAME == 1
     void WakeCopy(APawn* pawn);                   // v0.21.7 (D10): client: a copy the host shows active, woken here
     std::unordered_map<APawn*, int> m_wakeTries;
+    std::unordered_map<APawn*, double> m_activeHereMs;   // v0.21.360: when a copy was last seen active here
+    std::unordered_set<APawn*> m_leftShown;   // v0.21.360 (KeepHidden): logged once
     void KeepAIOff(APawn* pawn, double now);      // v0.21.345 (E4018-1): client: a copy the game gave its own AI back
     struct AIBack { double sinceMs = 0, nextMs = 0; int times = 0; };
     std::unordered_map<APawn*, AIBack> m_aiBack;

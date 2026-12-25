@@ -91,6 +91,12 @@ void PortKismet::Initialize() {
         p.path[kMaxKismetPath - 1] = 0;
         p.originator[kMaxKismetPath - 1] = 0;
         const double now = EngineBridge::NowMs();
+#if ME_GAME == 2
+        if (SafeString(p.originator) == kGateShutMark) {   // v0.21.250
+            if (m_shutGates.size() < 64) m_shutGates.push_back({ SafeString(p.path), now, now });
+            return;
+        }
+#endif
         m_pending.push_back({ p, now, now + kApplyDelayMs, 0 });
         if (m_pending.size() > 2048) m_pending.erase(m_pending.begin());
     });
@@ -135,6 +141,9 @@ void PortKismet::ResetWorld() {
 #if ME_GAME == 1
     m_noSquadSinceMs = 0; m_noSquadStage = 0;
     m_lastMissionMs = 0;
+#endif
+#if ME_GAME == 2
+    m_shutGates.clear();
 #endif
     m_hostAsks.clear();
     m_cursor = 0;
@@ -548,6 +557,9 @@ void PortKismet::Tick() {
     if (net.IsClient()) {
         if (now >= m_touchNextMs) { m_touchNextMs = now + 500.0; TouchBlock(PortSquad::Get().IsPossessing() && GameState::Get().Settings().hostOnlyTriggers.load()); }
         ClientApplyPending(now);
+#if ME_GAME == 2
+        ClientShutGates(now);
+#endif
         ClientReportUses(now);
 #if ME_GAME == 1
         BarTick(now);
@@ -645,6 +657,9 @@ void PortKismet::HostPoll(double now, bool hubJustBegan) {
             // cap had run out in a long session) and checked 1.5 s and 6 s on, as a client's own
             Log("PortKismet: the host used " + e.path + ": a personal screen (" + personal + "), not sent (outputs 0x" + [&] { char b[16]; snprintf(b, sizeof(b), "%X", mask); return std::string(b); }() + ")");
             m_ownUse = OwnUseCheck{ e.path, FiredOps(e, mask), mask, now, 0 };
+#if ME_GAME == 2
+            if (send && !e.poiStory.empty()) HostSendShutGates(e, mask, 0xFF);
+#endif
             continue;
         }
         if (m_logged < kMaxLogged && ((send && !e.localOnly) || m_watch)) {
@@ -656,6 +671,76 @@ void PortKismet::HostPoll(double now, bool hubJustBegan) {
         }
     }
 }
+
+// ME2 v0.21.250 (F4166-1, me2-qa 004172: the host's use of Tuchanka's keystone, BioD_KroKgL Artifact_and_Streaming_and_Crater_Ambients
+// .SeqEvent_Used_0, shuts Gate_0 and Gate_2, which end Grunt's "use it" reminder, a talk every 15 s; the client's copy had them open, so the
+// reminder went on there and displaced the host's lines). The use stays unsent: what it starts reaches the clients by itself (remote events,
+// scenes, talk, plot), and would run twice. The gates it closes by a link of its own don't, so those that are shut here now are named to the
+// clients. A scan of the dump's levels: 21 such links in 10 levels, nearly all of them the end of a reminder or of radio chatter.
+void PortKismet::HostTellShutGates(uint8_t slot) {
+#if ME_GAME == 2
+    if (!NetManager::Get().IsHost() || slot == 0 || slot >= kMaxPlayers || !EngineBridge::Get().InMission()) return;
+    for (auto& e : m_events)
+        if (e.isUsed && e.evt && Alive(e) && Field<int32_t>(e.evt, SeqEvent_TriggerCount) > 0 && PersonalOf(e).empty() && !e.poiStory.empty())
+            HostSendShutGates(e, 0, slot);
+#else
+    (void)slot;
+#endif
+}
+
+#if ME_GAME == 2
+// mask 0 = all of its outputs; slot 0xFF = every client
+void PortKismet::HostSendShutGates(const Entry& e, uint32_t mask, uint8_t slot) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<UObject*> gates;
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    for (int i = 0; outs.Data && i < outs.Count && i < 16; ++i) {
+        if (mask && !(mask & (1u << i))) continue;
+        auto& targets = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+        for (int k = 0; targets.Data && k < targets.Count && k < 32; ++k) {
+            uint8_t* link = targets.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride;
+            UObject* t = Field<UObject*>(link, SeqOutputInputLink_LinkedOp);
+            if (Field<int32_t>(link, SeqOutputInputLink_InputLinkIdx) != Gate_InputClose || !t || !eb.IsLiveObject(t) || !eb.IsA(t, "SeqAct_Gate")) continue;
+            if ((Field<uint32_t>(t, Gate_Flags) & Gate_bOpen) || std::find(gates.begin(), gates.end(), t) != gates.end()) continue;
+            gates.push_back(t);
+        }
+    }
+    std::string names;
+    for (UObject* g : gates) {
+        KismetEventPacket p{};
+        const std::string path = eb.FullPath(g, 12);
+        if (path.size() >= kMaxKismetPath) continue;
+        CopyToField(p.path, path);
+        CopyToField(p.originator, kGateShutMark);
+        p.pathHash = Fnv1a32(p.path);
+        if (slot == 0xFF) NetManager::Get().Broadcast(CH_WORLD, p, true);
+        else NetManager::Get().SendToSlot(slot, CH_WORLD, p, true);
+        names += (names.empty() ? "" : ", ") + eb.NameWithNumber(g);
+    }
+    if (!names.empty())
+        Log("PortKismet: told " + (slot == 0xFF ? std::string("the clients") : PortSquad::Get().PlayerName(slot) + ", new in our world,") + " that " + e.path + " shut " + names);
+}
+
+// Client: shut them here too; one in a level not loaded yet is looked for every 2 s, for two minutes
+void PortKismet::ClientShutGates(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < m_shutGates.size();) {
+        ShutGate& g = m_shutGates[i];
+        if (now < g.nextTryMs) { ++i; continue; }
+        g.nextTryMs = now + 2000.0;
+        UObject* op = eb.FindObjectByPath(g.path, "SeqAct_Gate");
+        if (!op && now - g.firstMs < 120000.0) { ++i; continue; }
+        if (op) {
+            uint32_t& f = Field<uint32_t>(op, Gate_Flags);
+            Log("PortKismet: " + g.path + " is shut at the host: " + ((f & Gate_bOpen) ? "shut here too now" : "shut here already"));
+            f &= ~Gate_bOpen;
+        } else {
+            Log("PortKismet: " + g.path + " is shut at the host; not found here in 120 s");
+        }
+        m_shutGates.erase(m_shutGates.begin() + i);
+    }
+}
+#endif
 
 // v0.19.107 (ME2; ME3's "benches off for clients, the Squad menu only"; me2-qa O7-1, 000888: a client's mission weapon locker
 // opened the game's own loadout screen on the client alone, listing its hidden Shepard and the host's squadmates, so a pick would

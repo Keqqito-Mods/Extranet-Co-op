@@ -161,6 +161,11 @@ private:
     struct SeekWatch { UObject* op = nullptr; float want = 0; double startMs = 0; uint32_t forceFlagWas = 0; float forceWas = 0;
                        bool restored = false, checked = false; std::string path; };
     std::vector<SeekWatch> m_seekWatch;
+    // v0.21.357 (E4083-1): a host cutscene started here 0.8-4 s late plays faster until it is level with the host's
+    struct CatchUp { UObject* op = nullptr; std::string path; float lateS = 0, rateWas = 1.0f, rateSet = 0; double startMs = 0, lastMs = 0; };
+    std::vector<CatchUp> m_catchUps;
+    void CatchUpTick(double now);
+    void CatchUpsStop();
     void HostLiveSceneTick(double now);
     void SeekWatchTick(double now);
     // v0.21.326 (E3838-1): a player that comes into a world the host has been in for a while (a join, a reload) is told which cutscenes

@@ -43,6 +43,9 @@ public:
     // start reads); our own chain started the same talk 0.8 s later, found 5123 on and began at the next start, entry 9: a dead end,
     // and our drop ran 17 s before the host's. In a hub the host's bools wait until our copy of its talk has begun (8 s after the
     // talk's start at most, 15 s while our own cutscene still plays).
+    // v0.21.359 (E4053-1, me1-qa 004163, 004064, 004055: no Saren talk on a client at Virmire): in a mission too. That talk (778) sets
+    // 4275 as it begins, and its first start (entry 0, a dead end) needs 4275: the host's 1 s plot poll fell between its start and
+    // ours in exactly the 3 runs of 9 without the talk. In a mission 3 s at most, 8 s around a cutscene of ours.
     bool WaitForOurTalk(double now) const;
     void TalkHoldTick(double now);
 #endif
@@ -81,6 +84,7 @@ private:
     void LateIntsTick(double now);
     std::map<int32_t, int32_t> m_talkHeld;   // v0.21.306: bool index -> the host's newest value
     double m_talkHeldSinceMs = 0;
+    double m_ownSceneMs = -1e12, m_ownSceneCheckMs = -1e12;   // v0.21.359: a cutscene of ours was playing here then
 #endif
 };
 

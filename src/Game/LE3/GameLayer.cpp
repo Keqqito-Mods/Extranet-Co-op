@@ -117,6 +117,7 @@ void Tick() {
     HotbarSync::Get().Tick();                 // v0.17.0 (P6)
     CutsceneWatch::Get().SettleSceneShepard();   // v0.21.159 (E3910-2)
     KismetSync::Get().Tick();
+    SquadManager::Get().ReleaseIfLevelLeaves();   // v0.21.180 (E4117-4): after everything that streams levels
     OpNet::Tick();                            // v0.18.94 (census #4)
     StateReport::Get().Tick();                // v0.21.23 (automation item 1): our tracked actors to the state net
     StateNet::Tick();

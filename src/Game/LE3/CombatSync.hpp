@@ -58,6 +58,7 @@ public:
     Stats GetStats() const { return m_stats; }
     const std::vector<std::string>& MyPowers() const { return m_myPowers; }
     static bool IsFriendly(APawn* pawn);       // a squadmate (SFXPawn_Henchman)
+    bool IsOnlyOurs(APawn* pawn) const { return m_hidden.count(pawn) != 0; }   // v0.21.179: client: hidden, the host has no such enemy
     const std::string& LastPowerResult() const { return m_lastPowerResult; }
 
 public:

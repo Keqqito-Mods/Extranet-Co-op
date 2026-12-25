@@ -102,6 +102,9 @@ void Tick() {
     PortFx::Get().Tick();                  // after the combat mirror: the puppets it replays on are indexed
     PortKismet::Get().Tick();
     PortScenes::Get().Tick();             // after the Kismet mirror: a mirrored event may have run an op already
+#if ME_GAME == 1
+    PortSquad::Get().ReleaseIfLevelLeaves();   // v0.21.360
+#endif
     OpNet::Tick();                        // v0.19.119 (census #4)
     PortStateNet::Tick();                 // ME1 v0.21.147 (automation item 1): our reports, round robin
     StateNet::Tick();                     // then the digests and comparisons

@@ -898,8 +898,8 @@ void PowerCastFx::EndReplay(size_t i, const char* why) {
     EngineBridge& eb = EngineBridge::Get();
     Replay r = m_replays[i];
     m_replays.erase(m_replays.begin() + i);
-    if (!eb.IsLiveObject(r.pawn) || eb.IsPendingKill(r.pawn)) return;
-    if (eb.IsLiveObject(r.power)) {
+    if (!SquadManager::Get().IsLivePawn(r.pawn) || !eb.IsLiveObject(r.pawn) || eb.IsPendingKill(r.pawn)) return;   // v0.21.181: not another object at its address
+    if (eb.IsLiveObject(r.power) && eb.IsA(r.power, "SFXPowerCustomActionBase")) {
         uint32_t noReplication[2] = { 0u, 0u };   // TurnOffSingularity(optional bDoReplication) / StopStasisBubble(bReplicate)
         if (eb.IsA(r.power, "SFXPowerCustomAction_Singularity")) eb.Call(r.power, "TurnOffSingularity", "SFXPowerCustomAction_Singularity", noReplication);
         if (eb.IsA(r.power, "SFXPowerCustomAction_Stasis")) eb.Call(r.power, "StopStasisBubble", "SFXPowerCustomAction_Stasis", noReplication);

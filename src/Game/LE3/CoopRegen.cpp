@@ -62,11 +62,18 @@ UObject* CoopRegen::DamageModuleOf(APawn* pawn) {
     return nullptr;
 }
 
+// v0.21.181 (E4117-4, the host's crashes of 004117 and 004181): a squadmate that went with its level leaves a module address that a
+// new object can have by the next tick. IsLiveObject says yes to that one too, and the delay (3.0) went into a mesh component's
+// UmbraObjectHandle (+0x214): the game's Umbra thread crashed when that component was detached (exe+0xDFB550, +0xDFE812).
+bool CoopRegen::OwnModule(APawn* pawn, const UObject* module) {
+    return module && SquadManager::Get().IsLivePawn(pawn) && EngineBridge::Get().IsA(pawn, "BioPawn") && DamageModuleOf(pawn) == module;
+}
+
 void CoopRegen::RestoreAll(const char* why) {
-    EngineBridge& eb = EngineBridge::Get();
+    int n = 0;
     for (const Applied& a : m_applied)
-        if (eb.IsLiveObject(a.module)) Field<float>(a.module, DamageParty_HealthRegenDelay) = a.origDelay;
-    if (!m_applied.empty()) Log(std::string("CoopRegen: the game's health regen back on ") + std::to_string(m_applied.size()) + " squadmate(s) (" + why + ")");
+        if (OwnModule(a.pawn, a.module)) { Field<float>(a.module, DamageParty_HealthRegenDelay) = a.origDelay; ++n; }
+    if (!m_applied.empty()) Log(std::string("CoopRegen: the game's health regen back on ") + std::to_string(n) + " of " + std::to_string(m_applied.size()) + " squadmate(s) (" + why + ")");
     m_applied.clear();
     m_ramps.clear();
 }
@@ -101,9 +108,12 @@ void CoopRegen::Tick() {
     const std::vector<APawn*> targets = (eb.InGame() && eb.WorldSettled()) ? Targets() : std::vector<APawn*>{};
     for (auto it = m_applied.begin(); it != m_applied.end();) {
         if (std::find(targets.begin(), targets.end(), it->pawn) != targets.end()) { ++it; continue; }
-        if (eb.IsLiveObject(it->module)) {
+        if (OwnModule(it->pawn, it->module)) {
             Field<float>(it->module, DamageParty_HealthRegenDelay) = it->origDelay;
             Log("CoopRegen: " + eb.NameWithNumber(it->pawn) + " is no player's squadmate now: the game's regen delay back (" + std::to_string(it->origDelay) + " s)");
+        } else if (m_goneLogs++ < 40) {
+            Log(std::string("CoopRegen: a player's squadmate left this world; nothing put back (its module's address is ") +
+                (eb.IsLiveObject(it->module) ? "another object's now" : "free") + ")");
         }
         m_ramps.erase(std::remove_if(m_ramps.begin(), m_ramps.end(), [&](const Ramp& r) { return r.pawn == it->pawn; }), m_ramps.end());
         it = m_applied.erase(it);
@@ -126,7 +136,7 @@ void CoopRegen::Tick() {
     // The refills under way
     for (auto it = m_ramps.begin(); it != m_ramps.end();) {
         Ramp& r = *it;
-        if (!eb.IsLiveObject(r.pawn) || eb.IsPendingKill(r.pawn) || !eb.IsLiveObject(r.module) || eb.IsDead(r.pawn)) { it = m_ramps.erase(it); continue; }
+        if (!OwnModule(r.pawn, r.module) || eb.IsPendingKill(r.pawn) || eb.IsDead(r.pawn)) { it = m_ramps.erase(it); continue; }
         const float h = eb.GetHealth(r.pawn), maxH = eb.GetMaxHealth(r.pawn);
         if (h < r.lastSet - 1.0f) {                       // hit again: the game's timer starts over
             if (m_logs++ < 20) Log("CoopRegen: " + eb.NameWithNumber(r.pawn) + " was hit during its refill; it waits for the next one");
@@ -162,7 +172,7 @@ bool CoopRegen::OnRegenFullHealth(UObject* module) {
     EngineBridge& eb = EngineBridge::Get();
     if (!eb.IsOnGameThread() || !module || m_refillSec <= 0) return true;
     auto it = std::find_if(m_applied.begin(), m_applied.end(), [&](const Applied& a) { return a.module == module; });
-    if (it == m_applied.end() || !eb.IsLiveObject(it->pawn)) return true;   // an AI squadmate: the game's own
+    if (it == m_applied.end() || !OwnModule(it->pawn, module)) return true;   // an AI squadmate: the game's own
     // Downed (a revive sets its own health) or already full: the game's own. CurrentBleedoutState is not "downed": every
     // shield breach puts it in InBleedOut (OnShieldBreached) until RegenFullHealth clears it (one-PC run 000149).
     const float h = eb.GetHealth(it->pawn), maxH = eb.GetMaxHealth(it->pawn);

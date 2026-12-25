@@ -10,6 +10,7 @@
 #include "GameState.hpp"
 #include "LevelData.hpp"
 #include "PortGame.hpp"
+#include "PortKismet.hpp"
 #include "PortScenes.hpp"
 #include "PortTalk.hpp"
 #include "PortWorld.hpp"
@@ -39,6 +40,7 @@ void PortPlot::Initialize() {
         if (NetManager::Get().IsHost() && slot != 0 && slot < kMaxPlayers) {
             SendAll(slot);
             PortScenes::Get().NoteClientWorld(slot);   // v0.21.293 (ME1): a player in a new world joins our running scene
+            PortKismet::Get().HostTellShutGates(slot);   // v0.21.250 (ME2)
         }
     });
 }
@@ -52,6 +54,7 @@ void PortPlot::OnSessionEnded() {
 #if ME_GAME == 1
     m_tookInts.clear(); m_lateInts.clear(); m_lateIntsUntilMs = 0;
     m_talkHeld.clear();
+    m_ownSceneMs = m_ownSceneCheckMs = -1e12;
 #endif
 }
 
@@ -118,6 +121,10 @@ void PortPlot::Tick() {
     HoldTick(now);
 #if ME_GAME == 1
     LateIntsTick(now);
+    if (now - m_ownSceneCheckMs >= 250.0) {   // v0.21.359
+        m_ownSceneCheckMs = now;
+        if (eb.InMission() && (PortWorld::Get().LocalCinematic() || PortScenes::Get().OurCinematicPlaying(nullptr))) m_ownSceneMs = now;
+    }
     TalkHoldTick(now);
 #endif
     // Client: after every load, the host's whole table (our save may be older than the host's world).
@@ -239,9 +246,11 @@ void PortPlot::HoldForLanding(const PlotDeltaPacket& p) {
 #if ME_GAME == 1
 bool PortPlot::WaitForOurTalk(double now) const {
     const double hostFor = PortTalk::Get().HostTalkForMs(now);
-    if (hostFor < 0 || EngineBridge::Get().InMission() || !PortWorld::Get().SameMapAsHost()) return false;
+    if (hostFor < 0 || !PortWorld::Get().SameMapAsHost()) return false;
     PortGame::ConvState c;
     if (PortGame::ReadConversation(c) && c.active && c.entry >= 0 && PortTalk::Get().HostTalkIs(c.resRef)) return false;   // begun
+    // v0.21.359 (E4053-1): in a mission 3 s, or 8 s while a cutscene of ours plays or ended in the last 3 s (the talk follows from it)
+    if (EngineBridge::Get().InMission()) return hostFor < 3000.0 || (hostFor < 8000.0 && now - m_ownSceneMs < 3000.0);
     return hostFor < 8000.0 || (hostFor < 15000.0 && PortWorld::Get().LocalCinematic());
 }
 

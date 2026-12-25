@@ -103,6 +103,12 @@ private:
     void ClientTick(double now);
     void UpdatePossession(double now);
     void Release(const char* why);
+#if ME_GAME == 1
+    bool LevelLeaves(APawn* pawn) const;   // v0.21.360: its streaming level is to be unloaded or hidden
+public:
+    void ReleaseIfLevelLeaves();   // v0.21.360: client, after everything that streams levels
+private:
+#endif
     void BodyTick();                  // R2 (ME1 hubs): our squadmate as a body following our hidden Shepard
     void HostBodyTick(double now);    // v0.20.45 (ME1 F3): the host's Shepard as a body on a client's screen in ME1's hubs
     void EndBody(const char* why, bool keepUnselectable = false);

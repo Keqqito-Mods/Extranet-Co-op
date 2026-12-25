@@ -25,6 +25,9 @@ namespace ME3Coop {
 // R1.6 (v0.19.1): a client's door press goes to the host as a KismetUseRequest with this path, the door's full path as
 // the originator and the state the client's door moved to (0 closed, 1 open) as triggerCount. No wire change.
 constexpr const char* kDoorUsePath = "#door";
+// ME2 v0.21.250 (F4166-1): host -> client: a KismetEventFired whose path is a SeqAct_Gate and whose originator is this: that gate is shut on
+// the host. No wire change.
+constexpr const char* kGateShutMark = "#shut";
 
 class PortKismet {
 public:
@@ -32,6 +35,7 @@ public:
     void Initialize();
     void Tick();
     void OnSessionEnded();
+    void HostTellShutGates(uint8_t slot);   // ME2 v0.21.250: a player in a new world: the gates our story uses have shut so far
     void SetWatch(bool on) { m_watch = on; }
     void ProbeSettle(double ms) { m_settleMs = ms; }   // v0.21.312 (cooptest settle): how long the host waits before it sends a fired event
     void ProbeList(const std::string& filter);
@@ -265,6 +269,12 @@ private:
     OwnUseCheck m_ownUse;
     void OwnUseTick(double now);
     static std::string FiredOps(const Entry& e, uint32_t mask);
+#if ME_GAME == 2
+    struct ShutGate { std::string path; double firstMs = 0, nextTryMs = 0; };
+    std::vector<ShutGate> m_shutGates;   // v0.21.250: client: the host's shut gates not found here yet
+    void HostSendShutGates(const Entry& e, uint32_t mask, uint8_t slot);
+    void ClientShutGates(double now);
+#endif
 };
 
 } // namespace ME3Coop

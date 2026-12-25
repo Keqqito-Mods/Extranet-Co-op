@@ -10,6 +10,7 @@
 #include <cstring>
 #include <sstream>
 
+#include "Core/CrashDump.hpp"
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "Network/PacketInject.hpp"
@@ -3081,6 +3082,12 @@ void BodyProbe::RunCommand(const std::string& line) {
         APawn* target = (m_body && m_bodyIsPawn) ? m_body : eb.PlayerPawn();
         Log(std::string("BodyProbe: equip ") + arg + " on " + eb.NameWithNumber(target) + " -> " +
             (eb.EquipWeaponByClass(target, arg) ? "ok" : "not in inventory"));
+    }
+    else if (cmd == "fulldump") {               // "on" | "off" (v0.21.179, E4117-4): a crash also writes a full-memory dump (~6 GB)
+        const bool want = Lower(arg) == "on";
+        const bool is = CrashDump::SetFullCrashDump(want);
+        Log(std::string("FULLDUMP ") + (is ? "ON: a crash also writes <time>.full.dmp, then <time>.full.crash.txt"
+                                           : want ? "REFUSED: under 16 GB free on the logs' disk, or no dbghelp" : "OFF"));
     }
     else if (cmd == "quit") {                   // clean exit between probe builds (any map, no session)
         if (NetManager::Get().IsActive()) {

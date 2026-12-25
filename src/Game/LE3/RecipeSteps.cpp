@@ -54,6 +54,7 @@ UObject* RecipeSteps::NearestHostEnemy() {   // as `face nearest` picks it (v0.1
     float best = 1e30f;
     for (auto& [id, pawn] : CombatSync::Get().BuildLocalIndex()) {
         if (!me || !pawn || !eb.IsLiveObject(pawn) || eb.IsDownOrDead(pawn) || eb.IsA(pawn, "SFXPawn_PlayerParty")) continue;
+        if (CombatSync::Get().IsOnlyOurs(pawn)) continue;   // v0.21.179 (004126: Trooper_5, hidden and without collision, was "the nearest")
         const float d = (eb.Location(pawn) - eb.Location(me)).Size();
         if (d < best) { best = d; target = pawn; }
     }
@@ -88,6 +89,7 @@ UObject* RecipeSteps::ClearHostEnemy(int* tried) {
     std::vector<std::pair<float, APawn*>> list;
     for (auto& [id, pawn] : CombatSync::Get().BuildLocalIndex()) {
         if (!pawn || !eb.IsLiveObject(pawn) || eb.IsDownOrDead(pawn) || eb.IsA(pawn, "SFXPawn_PlayerParty")) continue;
+        if (CombatSync::Get().IsOnlyOurs(pawn)) continue;   // v0.21.179
         list.push_back({ (eb.Location(pawn) - eb.Location(me)).Size(), pawn });
     }
     std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });

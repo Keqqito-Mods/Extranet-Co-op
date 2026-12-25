@@ -33,10 +33,12 @@ private:
     std::vector<APawn*> Targets();
     UObject* DamageModuleOf(APawn* pawn);
     void RestoreAll(const char* why);
+    bool OwnModule(APawn* pawn, const UObject* module);   // v0.21.181: the pawn is in this world and the module is still its own
     void HandleRules(const SquadRegenRulesPacket& p);
 
     struct Applied { APawn* pawn; UObject* module; float origDelay; };
     std::vector<Applied> m_applied;
+    int m_goneLogs = 0;
     struct Ramp { APawn* pawn; UObject* module; float from; double startMs; double durMs; float lastSet; };
     std::vector<Ramp> m_ramps;
     int m_delaySec = 0, m_refillSec = 0;          // in effect (host: its settings; client: the host's)

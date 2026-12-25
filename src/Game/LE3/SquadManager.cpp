@@ -468,6 +468,33 @@ APawn* SquadManager::FindCompanion(SquadmateID id) {
     return best;
 }
 
+// v0.21.180 (E4117-4, the full dump of 004174): a squadmate that is part of a streaming level (the arena's BioH_Liara_CitSim) goes with
+// it, and the game destroys the controller on it as well. On a client that is our PlayerController: LocalPlayer.Actor was null and
+// SFXGUI_Markers read through it (exe+0xBC5CD9). Until now only the host's roster (every 2 s) took us off in time: 5 of 7 unloads.
+// Called after every module's tick, when WorldSync has put back the levels the host still has.
+bool SquadManager::LevelLeaves(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.WorldInfo() || !eb.IsLiveObject(pawn)) return false;
+    UObject* level = Field<UObject*>(pawn, Object_Outer);
+    if (!level) return false;
+    const auto& levels = Field<TArray<UObject*>>(eb.WorldInfo(), WorldInfo_StreamingLevels);
+    if (!levels.Data || levels.Count <= 0) return false;
+    for (int i = 0; i < std::min(levels.Count, 512); ++i) {
+        UObject* s = levels.Data[i];
+        if (!s || Field<UObject*>(s, LevelStreaming_LoadedLevel) != level) continue;
+        const uint32_t both = LevelStreaming_bShouldBeLoaded | LevelStreaming_bShouldBeVisible;
+        return (Field<uint32_t>(s, LevelStreaming_Flags) & both) != both;
+    }
+    return false;                                     // the persistent level's own pawn
+}
+
+void SquadManager::ReleaseIfLevelLeaves() {
+    if (!m_possessed || !LevelLeaves(m_possessed)) return;
+    Log("SquadManager: the level of " + EngineBridge::Get().NameWithNumber(m_possessed) + " is being unloaded; handing it back first");
+    ReleasePossession("its level is being unloaded");
+    m_nextPossessAttemptMs = EngineBridge::NowMs() + 2000.0;
+}
+
 void SquadManager::OnPawnSwap(const std::string& op) {
     m_nextPossessAttemptMs = EngineBridge::NowMs() + 6000.0;
     m_pawnSectionMs = 0;                              // asked again after the swap
@@ -2707,6 +2734,7 @@ void SquadManager::UpdatePossession(double now) {
     if (canAcquire && !m_possessed && now >= m_nextPossessAttemptMs) {
         m_nextPossessAttemptMs = now + 2000.0;
         APawn* comp = FindCompanion(mine);
+        if (LevelLeaves(comp)) comp = nullptr;        // v0.21.180
         const SquadmateInfo* info = GetSquadmateInfo(mine);
         if (!comp) {
             m_possessionStatus = std::string("Waiting for ") + (info ? info->name : "companion") + " to appear in this mission...";

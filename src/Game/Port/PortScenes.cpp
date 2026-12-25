@@ -214,7 +214,7 @@ void PortScenes::OnSessionEnded() {
     m_hubTalks.clear();
     m_liveTalk = LiveTalk{};   // v0.21.289
 #if ME_GAME == 1
-    m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+    m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear(); CatchUpsStop();   // v0.21.290
     m_overAtHost.clear();   // v0.21.326 (a scene already running fast ends as it is)
     ResetGates();           // v0.21.329
     for (uint8_t s = 0; s < kMaxPlayers; ++s) { m_overAskedMs[s] = 0; m_overSent[s].clear(); }
@@ -427,7 +427,7 @@ void PortScenes::Tick() {
         m_hubTalks.clear();
         m_liveTalk = LiveTalk{};   // v0.21.289
 #if ME_GAME == 1
-        m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear();   // v0.21.290
+        m_liveScene = LiveScene{}; m_seeks.clear(); m_seekWatch.clear(); CatchUpsStop();   // v0.21.290
         m_worldSinceMs = EngineBridge::NowMs();   // v0.21.326
         m_overAtHost.clear(); m_fastScenes.clear();
         m_gates.clear(); m_scanPasses = 0;   // v0.21.329
@@ -492,7 +492,7 @@ void PortScenes::Tick() {
     if (net.IsClient()) CastFixTick(now);      // v0.21.351
     if (net.IsHost()) HostLiveTalkTick(now);   // v0.21.289
     if (net.IsHost()) HostLiveSceneTick(now);  // v0.21.290
-    if (net.IsClient()) SeekWatchTick(now);    // v0.21.290
+    if (net.IsClient()) { SeekWatchTick(now); CatchUpTick(now); }   // v0.21.290, v0.21.357
 #endif
     if (hub) {
         if (net.IsHost()) {
@@ -1549,6 +1549,19 @@ void PortScenes::ClientApplyOpStarts(double now) {
 #if ME_GAME == 2
         if (called && NetManager::Get().IsClient()) DriveIfOrphaned(startOp, ps.path, now);   // v0.19.129 (O1)
 #endif
+#if ME_GAME == 1
+        // v0.21.357 (me1-qa E4083-1, 004087: Eden Prime's ambush 2.2 s behind the host for all its 22 s, while our camera is the host's):
+        // we wait kOpStartDelayMs for our own trigger, then start the scene from its beginning. A jump forward would lose its early events
+        if (called && NetManager::Get().IsClient() && ps.kind == kKindMatinee && isInterp && startOp == ps.op && startInput == 0 && seekTo < 1.5f && m_catchUps.size() < 4) {
+            Op* co = FindOp(ps.op);
+            const float late = static_cast<float>((now - ps.arrivedMs) / 1000.0);
+            if (co && late >= 0.8f && late <= 4.0f && IsCinematic(*co)) {
+                CatchUp c;
+                c.op = ps.op; c.path = eb.FullPath(ps.op, 4); c.lateS = late; c.startMs = now;
+                m_catchUps.push_back(c);
+            }
+        }
+#endif
         if (called && NetManager::Get().IsClient() && !hub && ps.kind != kKindConv && m_keptScenes.size() < 16) {   // v0.19.130
             const size_t dot = ps.path.find('.');
             m_keptScenes.push_back(KeptScene{ ps.op, dot == std::string::npos ? ps.path : ps.path.substr(0, dot), ps.path, now + 120000.0, eb.WorldEpoch() });
@@ -2050,6 +2063,59 @@ void PortScenes::ClientScenesOverTick(double now) {
         if (known || !m_overAtHost.count(SceneHash(o.op)) || m_fastScenes.size() >= 8) continue;
         m_fastScenes.push_back({ o.op, now, 1.0f, false });
     }
+}
+
+// v0.21.357: client: kCatchUpRate times its own speed until the delay is made up, then its own speed again (also when it ends first)
+void PortScenes::CatchUpTick(double now) {
+    constexpr float kCatchUpRate = 1.3f;
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < m_catchUps.size();) {
+        CatchUp& c = m_catchUps[i];
+        bool done = !c.op || !eb.IsLiveObject(c.op) || eb.IsPendingKill(c.op);
+        if (!done) {
+            const bool playing = (Field<uint32_t>(c.op, Interp_Flags) & Interp_bIsPlaying) != 0;
+            float& rate = Field<float>(c.op, Interp_PlayRate);
+            if (c.rateSet <= 0) {
+                if (playing) {
+                    UObject* data = InterpDataOf(c.op);
+                    const float len = data && eb.IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f;
+                    const float left = len - Field<float>(c.op, Interp_Position), need = c.lateS / (kCatchUpRate - 1.0f);
+                    if (!(rate > 0.01f && rate < 10.0f) || left / rate < need * kCatchUpRate + 1.0f) done = true;   // too short to catch up in
+                    else {
+                        c.rateWas = rate;
+                        c.rateSet = rate * kCatchUpRate;
+                        c.lastMs = now;
+                        rate = c.rateSet;
+                        char b[120];
+                        snprintf(b, sizeof b, " started here %.1f s after the host's: at %.1fx for %.1f s", c.lateS, kCatchUpRate, need);
+                        Log("PortScenes: " + c.path + b);
+                    }
+                } else if (now - c.startMs > 3000.0) done = true;
+            } else {
+                const bool ours = rate == c.rateSet;   // else the level set another speed itself: that one stays
+                c.lateS -= static_cast<float>((now - c.lastMs) / 1000.0) * (kCatchUpRate - 1.0f);
+                c.lastMs = now;
+                if (!playing || !ours || c.lateS <= 0) {
+                    if (ours) rate = c.rateWas;
+                    char b[120];
+                    snprintf(b, sizeof b, "%s, at %.1f s", !playing ? " ended while it caught up" : !ours ? " got another speed from its level" : " is level with the host's: its own speed again",
+                             Field<float>(c.op, Interp_Position));
+                    Log("PortScenes: " + c.path + b);
+                    done = true;
+                }
+            }
+        }
+        if (done) { m_catchUps.erase(m_catchUps.begin() + i); continue; }
+        ++i;
+    }
+}
+
+void PortScenes::CatchUpsStop() {
+    EngineBridge& eb = EngineBridge::Get();
+    for (CatchUp& c : m_catchUps)
+        if (c.rateSet > 0 && c.op && eb.IsLiveObject(c.op) && !eb.IsPendingKill(c.op) && eb.IsA(c.op, "SeqAct_Interp") && Field<float>(c.op, Interp_PlayRate) == c.rateSet)
+            Field<float>(c.op, Interp_PlayRate) = c.rateWas;
+    m_catchUps.clear();
 }
 
 // v0.21.290: client: our late start's ForceStartPosition is put back once the matinee plays (or 3 s on); 0.8 s into it, a copy that

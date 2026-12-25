@@ -87,6 +87,12 @@ char g_head[1024];
 alignas(8) unsigned char g_renameBuf[sizeof(FILE_RENAME_INFO) + MAX_PATH * sizeof(wchar_t)];
 
 void (*g_reportExtra)(std::FILE*) = nullptr;   // v0.20.52
+std::atomic<bool> g_fullCrash{false};        // v0.21.179: SetFullCrashDump
+
+bool RoomForFullDump() {
+    ULARGE_INTEGER freeBytes{};
+    return GetDiskFreeSpaceExW(g_dir, &freeBytes, nullptr, nullptr) && freeBytes.QuadPart >= 16ull * 1024 * 1024 * 1024;
+}
 extern std::atomic<bool> g_exiting;          // defined below (v0.18.71)
 void WriteCrashStack(std::FILE* t, const CONTEXT* c);   // defined below (v0.18.72)
 
@@ -172,6 +178,32 @@ LONG WINAPI Filter(EXCEPTION_POINTERS* ep) {
             fflush(t);
             if (g_reportExtra) g_reportExtra(t);   // v0.20.52: last, so the lines above are written whatever it does
             fclose(t);
+        }
+        // v0.21.179: last, so everything above is on disk whatever happens here. The .full.crash.txt says it is complete.
+        if (g_fullCrash.load() && g_writeDump && !quitting && RoomForFullDump()) {
+            swprintf(path, MAX_PATH, L"%ls.full.dmp", stem);
+            HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei{ GetCurrentThreadId(), ep, FALSE };
+                const ULONGLONG t0 = GetTickCount64();
+                const bool ok = g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), f,
+                                            static_cast<MINIDUMP_TYPE>(MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
+                                            ep ? &mei : nullptr, nullptr, nullptr) != FALSE;
+                const DWORD err = ok ? 0 : GetLastError();
+                CloseHandle(f);
+                RawText m{head, sizeof(g_head)};
+                m.Put(ok ? "full-memory dump written, ms: " : "full-memory dump FAILED, error and ms: ");
+                if (!ok) { m.Hex(err, 1); m.Put(", "); }
+                m.Dec(GetTickCount64() - t0);
+                m.Put("\n");
+                swprintf(path, MAX_PATH, L"%ls.full.crash.txt", stem);
+                HANDLE d = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (d != INVALID_HANDLE_VALUE) {
+                    DWORD wrote = 0;
+                    WriteFile(d, head, static_cast<DWORD>(m.len), &wrote, nullptr);
+                    CloseHandle(d);
+                }
+            }
         }
     }
     // v0.21.263 (the coordinator, 17 Dec: every ME1 relay quit since 21:37 left a WER crash in "wrap_oal.dll_unloaded+0x50ae0", the
@@ -312,8 +344,7 @@ void WriteStallStacks(double since) {
 }
 
 void WriteFullStallDump(double since) {
-    ULARGE_INTEGER freeBytes{};
-    if (!GetDiskFreeSpaceExW(g_dir, &freeBytes, nullptr, nullptr) || freeBytes.QuadPart < 16ull * 1024 * 1024 * 1024) {
+    if (!RoomForFullDump()) {
         Log("CrashDump: the stall goes on; no full-memory dump (less than 16 GB free on the log folder's disk)");
         return;
     }
@@ -471,6 +502,11 @@ void StartStallWatch(std::function<double()> msSinceTick, std::function<bool()> 
 }
 
 void SetReportExtra(void (*fn)(std::FILE* f)) { g_reportExtra = fn; }   // v0.20.52
+
+bool SetFullCrashDump(bool on) {   // v0.21.179
+    g_fullCrash.store(on && g_writeDump && RoomForFullDump());
+    return g_fullCrash.load();
+}
 
 void NoteExiting(const char* why) {
     if (g_exiting.exchange(true)) return;

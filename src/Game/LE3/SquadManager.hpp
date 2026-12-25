@@ -72,6 +72,7 @@ public:
     // v0.18.15 (WORKLIST_2026-10-25 L6.4, user decision 25 Oct 01:57): squadmates are pawns here, so co-op players control
     // them: a combat mission, or a non-combat section (Sur'Kesh's shuttle and walk); not the walk-body hubs. Cached 0.5 s.
     bool PawnSection();
+    void ReleaseIfLevelLeaves();                   // v0.21.180 (E4117-4): client, at the end of every tick
     void OnPawnSwap(const std::string& op);         // v0.18.15 (L6.4): client: ToggleCombatPawn runs; hand back, retake in 6 s
     APawn* PawnForSlot(uint8_t slot);              // the pawn representing a slot on this machine
     // v0.7.0: the latest interpolated transform of another player (flags, aim), false if none.
@@ -155,6 +156,7 @@ private:
     bool m_claimSeenThisWorld[kMaxPlayers] = {};
     std::string m_squadLostNotice;           // client: why our claim was released (banner until a new claim)
     void ReleasePossession(const char* why);
+    static bool LevelLeaves(APawn* pawn);           // v0.21.180: its streaming level is to be unloaded or hidden
     void ApplyRemoteTransforms(double now);
     void SendLocalTransform(double now);
     void BroadcastRoster();

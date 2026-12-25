@@ -54,6 +54,40 @@ bool FloorUnder(const FVector& at, FVector& floor) {
     return true;
 }
 
+// v0.21.361 (E4184-1, me1-qa 004184, 004150: the client got out alone with L; the first spot, 190 units from the Mako's centre, filled its picture
+// with a wheel): while the host's Shepard is the Mako here, or sits in it, a spot clear of the hull and of the camera behind us: the sides first,
+// each with floor near the Mako's height and nothing but the Mako between it and the Mako
+bool SpotBesideMako(APawn* pawn, APawn* host, FVector& spot) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* veh = eb.IsA(host, "BioVehicleBase") ? host : nullptr;
+    if (!veh)   // its driver, still at the Mako's middle; one who stands outside has the ordinary spots
+        for (APawn* p : eb.CollectPawns())
+            if (eb.IsA(p, "BioVehicleBase") && (eb.Location(host) - eb.Location(p)).Size() <= 200.0f) { veh = p; break; }
+    if (!veh) return false;
+    const FVector vp = eb.Location(veh);
+    UObject* pc = eb.PC();
+    if (!pc) return false;
+    const double yaw = eb.Rotation(veh).Yaw * (3.14159265358979 / 32768.0);
+    static const float kWide[][2] = { { 0, 500 }, { 0, -500 }, { 600, 0 }, { 450, 450 }, { 450, -450 }, { -450, 450 }, { -450, -450 }, { -650, 0 } };
+    for (const auto& k : kWide) {
+        const FVector c(vp.X - static_cast<float>(std::cos(yaw) * k[0] - std::sin(yaw) * k[1]),
+                        vp.Y - static_cast<float>(std::sin(yaw) * k[0] + std::cos(yaw) * k[1]), vp.Z);
+        FVector floor;
+        if (!FloorUnder(c, floor) || std::fabs(floor.Z - vp.Z) > 350.0f) continue;
+        Parms::ActorTrace t{};
+        t.TraceStart = { c.X, c.Y, floor.Z + 100.0f };
+        t.TraceEnd = { vp.X, vp.Y, vp.Z };
+        t.bTraceActors = 1;
+        if (!eb.Call(pc, "Trace", "Actor", &t)) continue;
+        UObject* hit = static_cast<UObject*>(t.ReturnValue);
+        if (hit && hit != veh && hit != host && hit != pawn) continue;
+        spot = c;
+        return true;
+    }
+    FLog("no spot clear of the host's Mako; beside its middle, as before");
+    return false;
+}
+
 // Our pawn on the floor beside the host's Shepard (as mirrored here), its world collision and physics back. True = placed.
 bool PlaceBesideHost(APawn* pawn, const char* why) {
     EngineBridge& eb = EngineBridge::Get();
@@ -69,7 +103,9 @@ bool PlaceBesideHost(APawn* pawn, const char* why) {
     FVector spot = hp;
     bool clear = false;
     UObject* pc = eb.PC();
-    for (const auto& k : kSpots) {
+    const bool byMako = SpotBesideMako(pawn, host, spot);   // v0.21.361
+    if (byMako) clear = true;
+    else for (const auto& k : kSpots) {
         const FVector c(hp.X - static_cast<float>(std::cos(yaw) * k[0] - std::sin(yaw) * k[1]),
                         hp.Y - static_cast<float>(std::sin(yaw) * k[0] + std::cos(yaw) * k[1]), hp.Z);
         Parms::ActorTrace t{};
@@ -667,13 +703,17 @@ static void OutOfHostMako(double now) {
 // ours (the 3 s wait of OutOfHostMako, or until the host's Kismet exit is replayed here) our PC's pawn is still our copy of the
 // host's Mako, and PortSquad's mirror put the host's Shepard samples on it: those are the host walking once he is out. While the
 // host is out of the Mako (his special mode 0, or no Mako state for 1.5 s) they are not put on our Mako copy; it stays where he left it.
+// v0.21.358 (E4125-1, me1-qa 004125/004130; the pawn dumps of 004120 and 004123 too): this ended when we took our squadmate, but our
+// Shepard was still the Mako copy for ~0.2 s more (PortGame::OwnShepard names its driver on a later tick). In that gap one sample put
+// the Mako on the host's Shepard, ~500 units off its place on the host, and it stayed there: so it holds while we play a squadmate too.
 bool HoldsHostSamples(const APawn* p) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* v = const_cast<APawn*>(p);
-    if (!v || !NetManager::Get().IsClient() || PortSquad::Get().PossessedPawn() || !eb.IsA(v, "BioVehicleBase") || PortGame::IsOwnVehicle(v)) return false;
+    if (!v || !NetManager::Get().IsClient() || !eb.IsA(v, "BioVehicleBase") || PortGame::IsOwnVehicle(v)) return false;
     static APawn* s_noted = nullptr;
     static uint32_t s_notedEpoch = 0;
     if (HostDrivesMako()) { s_noted = nullptr; return false; }
+    if (PortSquad::Get().PossessedPawn()) return true;   // v0.21.358 (HoldMakoTick is for a client with no squadmate, as before)
     if (s_noted != v || s_notedEpoch != eb.WorldEpoch() || !s_holdVeh) {
         if (!s_holdVeh) HoldMako(v);   // the spot the host left it at, before anything else moves it
         if (s_noted != v || s_notedEpoch != eb.WorldEpoch()) {
