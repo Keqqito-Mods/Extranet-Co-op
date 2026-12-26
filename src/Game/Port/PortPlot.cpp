@@ -30,7 +30,7 @@ void PortPlot::Initialize() {
     NetManager& net = NetManager::Get();
     net.RegisterHandler(PacketType::PlotDelta, [this](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient()) return;
-        PlotDeltaPacket p; memcpy(&p, d, sizeof(p)); ApplyDelta(p);
+        PlotDeltaPacket p; memcpy(&p, d, sizeof(p)); TakeDelta(p);
     });
     net.RegisterHandler(PacketType::PlotBoolWords, [this](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient()) return;
@@ -51,6 +51,7 @@ void PortPlot::OnSessionEnded() {
     m_resyncEpoch = 0;
     m_holding = false;
     m_held.clear();
+    m_behind.clear();
 #if ME_GAME == 1
     m_tookInts.clear(); m_lateInts.clear(); m_lateIntsUntilMs = 0;
     m_talkHeld.clear();
@@ -118,6 +119,7 @@ void PortPlot::Tick() {
     if (!net.IsActive() || !GameState::Get().Settings().plotSync.load() || !eb.InGame() || !eb.WorldSettled()) return;
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) { HostTick(now); return; }
+    BehindTick(now, false);
     HoldTick(now);
 #if ME_GAME == 1
     LateIntsTick(now);
@@ -151,6 +153,11 @@ void PortPlot::HostTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_baselined = false; }
     if (now - m_lastPollMs < 1000.0) return;
+    // v0.21.370 (E4278-1): what an event of this moment set goes out after the event itself (sent 60 ms after it ran); 0.3 s more at most
+    if (eb.InMission() && NetManager::Get().ConnectedClientCount() > 0 && PortKismet::Get().HostSettling()) {
+        if (now - m_lastPollMs < 1300.0) return;
+        if (m_behindLogs < 60) { ++m_behindLogs; Log("PortPlot: events keep running here; the plot check no longer waits for them"); }
+    }
     m_lastPollMs = now;
     std::vector<uint32_t> b; std::vector<int32_t> i, f;
     if (!Read(b, i, f)) return;
@@ -325,6 +332,31 @@ void PortPlot::HoldTick(double now) {
     m_held.clear();
 }
 
+// v0.21.370 (me1-qa E4278-1, 004278: the ambush's touch asks plot 3551 'already played', and the host's own run of it sets 3551; that value
+// came 44 ms before our touch had waited its 150 ms, so the scene didn't start): the host's values keep their place behind the events that
+// came before them, and 50 ms more for the events' own checks. One second at most
+void PortPlot::TakeDelta(const PlotDeltaPacket& p) {
+    const double now = EngineBridge::NowMs();
+    if (EngineBridge::Get().InMission() && m_behind.size() < 256 && (!m_behind.empty() || PortKismet::Get().EventWaitsFrom(now))) m_behind.push_back({ p, now, 0 });
+    else { BehindTick(now, true); ApplyDelta(p); }
+}
+void PortPlot::BehindTick(double now, bool all) {
+    // each one's 50 ms from its own clear moment: the packets of one host poll go in together (me2-code)
+    for (auto& h : m_behind) { if (PortKismet::Get().EventWaitsFrom(h.ms)) h.clearMs = 0; else if (h.clearMs <= 0) h.clearMs = now; }
+    size_t n = 0;
+    for (; n < m_behind.size(); ++n) {
+        const Behind& h = m_behind[n];
+        if (!all && now - h.ms < 1000.0 && (h.clearMs <= 0 || now - h.clearMs < 50.0)) break;
+        if (m_behindLogs < 60) {
+            ++m_behindLogs;
+            Log("PortPlot: " + std::to_string(h.pkt.count) + " host value(s) (kind " + std::to_string(h.pkt.kind) + ") waited " +
+                std::to_string(static_cast<int>(now - h.ms)) + " ms for the events sent before them");
+        }
+        ApplyDelta(h.pkt);
+    }
+    m_behind.erase(m_behind.begin(), m_behind.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
 void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
     if (!GameState::Get().Settings().plotSync.load()) return;
 #if ME_GAME == 1
@@ -377,6 +409,7 @@ void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
 
 void PortPlot::ApplyWords(const PlotBoolWordsPacket& p) {
     if (!GameState::Get().Settings().plotSync.load()) return;
+    BehindTick(EngineBridge::NowMs(), true);   // v0.21.370: older ones first
     std::vector<uint32_t> b; std::vector<int32_t> i, f;
     if (!Read(b, i, f)) return;
     int changed = 0;

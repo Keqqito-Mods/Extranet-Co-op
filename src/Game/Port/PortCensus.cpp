@@ -489,6 +489,10 @@ void PortCensus::TryStandIn(uint32_t id) {
         Log("PortCensus: no stand-in for host enemy " + std::to_string(id) + ": " + std::to_string(kMaxStandInsPerMap) + " on this map already");
         return;
     }
+    // v0.21.366: each costs some 57 ms in ME3, so one at a time; ClientTick takes the next one 150 ms later
+    const double now = EngineBridge::NowMs();
+    if (now < m_nextStandInMs) { m_nextAskMs = std::min(m_nextAskMs, m_nextStandInMs); return; }
+    m_nextStandInMs = now + 150.0;
     EngineBridge& eb = EngineBridge::Get();
     FVector at(p.x, p.y, p.z);
     int32_t yaw = p.yaw;

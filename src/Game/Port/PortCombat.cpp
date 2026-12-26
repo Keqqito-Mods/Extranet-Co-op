@@ -19,6 +19,7 @@
 #include "PortReact.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
+#include "ClassScan.hpp"
 
 namespace ME3Coop {
 
@@ -31,9 +32,7 @@ static constexpr double kOrphanGraceMs = 3000.0;
 static constexpr double kRebindAfterMs = 2000.0;
 static constexpr float kRebindDistance = 500.0f;
 static constexpr float kDamageEpsilon = 0.5f;
-#if ME_GAME == 2
-static constexpr float kHitRoom = 2.0f;   // v0.21.234: client: the least health an enemy's copy is kept at (our floor is 1)
-#endif
+static constexpr float kHitRoom = 2.0f;   // v0.21.234: client: the least health an enemy's copy is kept at (our floor is 1); ME1 v0.21.362 too
 static constexpr double kAIRestoreDelayMs = 1500.0;
 static constexpr double kCastStartWaitMs = 1500.0;   // v0.21.15 (ME1 D4): an ordered power's cast event within this
 static constexpr double kCastRetryWaitMs = 3000.0;   // v0.21.20 (001426): the retry with the AI on (it may turn or step first)
@@ -683,7 +682,10 @@ void PortCombat::OutOfStasis(APawn* pawn, double now) {
         const float* b = &Field<float>(m, PrimComp_Bounds);
         off = (FVector(b[0], b[1], b[2]) - at).Size();
     }
-    if (moved < 50.0f && off < 2000.0f) return;
+    // v0.21.372 (E4286-1, me1-qa 004298: the husks on PRO10_07's spikes): one held in an action station doesn't move, and its mesh stays where
+    // it was before it was put there (88 to 262 units off)
+    const float farOff = PortGame::InActionStation(pawn) ? 40.0f : 2000.0f;
+    if (moved < 50.0f && off < farOff) return;
     ++k.tries;
     k.sinceMs = 0;
     Parms::BoolParm p{ 0u };
@@ -1520,7 +1522,11 @@ void PortCombat::HandleSnapshot(const uint8_t* data, size_t size) {
         s.pos[0] = e.posX; s.pos[1] = e.posY; s.pos[2] = e.posZ;
         s.vel[0] = e.velX; s.vel[1] = e.velY; s.vel[2] = e.velZ;
         s.yaw = e.yaw;
-        r.interp.Push(s, now);
+        r.interp.FollowConnection((e.flags & EnemyFlags::Hostile) != 0);   // C1 step 2: enemies' delay follows the connection
+        const bool fresh = m_clientActive && !(e.flags & (EnemyFlags::Dead | EnemyFlags::Ragdoll | EnemyFlags::Hidden))   // C1: measured
+            ? r.interp.PushMeasured(s, now, (e.flags & EnemyFlags::Hostile) ? m_meterFight : m_meterRest)
+            : r.interp.Push(s, now);
+        if (!fresh) { r.lastSeenMs = now; continue; }   // C1 step 2: overtaken by a newer one, which has its health and state already
         r.health = e.health; r.healthMax = e.healthMax;
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
@@ -1645,9 +1651,10 @@ void PortCombat::ScanAllPawns(double now) {
     m_allPawnIds.clear();
     UClass* bioPawn = eb.FindClass("BioPawn");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan pawns(bioPawn);   // v0.21.253
     for (int32_t i = 0; bioPawn && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, bioPawn) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !pawns.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         m_allPawns.push_back(o);
     }
 }
@@ -2452,6 +2459,7 @@ void PortCombat::ClientTick(double now) {
         const bool localRagdoll = Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody;
         const bool sampled = !localRagdoll && r.interp.Sample(now, s);
         if (sampled) {
+            if (!r.hidden && !r.ragdoll) r.interp.NoteShown(now, r.hostile ? m_meterFight : m_meterRest);
             FRotator rot = eb.Rotation(pawn);
             rot.Yaw = s.yaw;
             eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
@@ -2516,14 +2524,14 @@ void PortCombat::ClientTick(double now) {
             }
             const float h = eb.GetHealth(pawn);
             const float sh = eb.GetShields(pawn);
-#if ME_GAME == 2
             // v0.21.234 (me2-qa 004013, F4013-1: a minute of the client's hits on Hock's gunship at 0 shields, health 1 of 1, and no report):
             // our 1-health floor hides a hit on a copy that has 1 health already, and a weapon's TakeDamage never reaches ProcessEvent
             // here. A hostile copy is kept at 2 or more (kHitRoom), its maximum too when that is lower, so a hit takes it to 1 and is sent as
             // lethal; the host's game decides (GameHoldsAtOneHealth). If the maximum fell back, the drop is the game's own clamp, no hit.
+            // ME1 v0.21.362 (E4194-1, me3-qa 004194: an enemy left between 1 and 1.5 health: no later drop is over kDamageEpsilon) as well,
+            // except a pawn the host's game itself keeps at 1 health (r.min1) and one whose maximum is below 2 (me2-code's review).
             const bool clamped = !friendly && r.haveApplied && r.appliedPawn == pawn && r.appliedHealth >= kHitRoom && h >= 1.0f && eb.GetMaxHealth(pawn) < kHitRoom;
             if (clamped) r.appliedHealth = h;
-#endif
             if (r.haveApplied && h >= 0 && !friendly) {
                 const float dh = r.appliedHealth - h;
                 const float ds = (sh >= 0) ? r.appliedShields - sh : 0.0f;
@@ -2568,9 +2576,11 @@ void PortCombat::ClientTick(double now) {
                     }
                 }
             }
-#if ME_GAME == 2
             const HostileTest hostileTo = HostileSlot();
-            const bool room = !friendly && r.health < kHitRoom && hostileTo && hostileTo(pawn) == 1;   // never a bystander's
+            bool room = !friendly && r.health < kHitRoom && hostileTo && hostileTo(pawn) == 1;   // never a bystander's
+#if ME_GAME == 1
+            if (room && (r.min1 || eb.GetMaxHealth(pawn) < kHitRoom)) room = false;   // SetMaxHealth does nothing in ME1, so 2 wouldn't hold there
+#endif
             const float targetH = std::max(room ? kHitRoom : 1.0f, r.health);
             if (room) {
                 if (const float mh = eb.GetMaxHealth(pawn); mh > 0.0f && mh < kHitRoom && eb.SetMaxHealth(pawn, kHitRoom)) {
@@ -2579,9 +2589,6 @@ void PortCombat::ClientTick(double now) {
                         Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") has at most 1 health: our copy is kept at 2 of 2, so our hits show");
                 }
             }
-#else
-            const float targetH = std::max(1.0f, r.health);
-#endif
             const bool setH = h < 0 || std::fabs(h - targetH) > kDamageEpsilon;
             const bool setS = r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon);
             if (setH) eb.SetHealth(pawn, targetH);
@@ -2646,6 +2653,19 @@ void PortCombat::ClientTick(double now) {
     m_stats.tracked = matched;
     m_stats.orphaned = orphaned;
     m_stats.unmatched = unmatched;
+    MeterTick(now, matched);
+}
+
+// C1 (DECISIONS 26 Dec 2026), measuring only: how well the host's moving pawns are shown here
+void PortCombat::MeterTick(double now, int matched) {
+    if (m_meterSinceMs == 0) m_meterSinceMs = now;
+    if (now - m_meterSinceMs < 60000.0) return;
+    const std::string over = " over " + std::to_string(static_cast<int>((now - m_meterSinceMs) / 1000.0)) + " s (" + std::to_string(matched) + " copies now): ";
+    if (m_meterFight.shown) Log("PortCombat: movement of enemies" + over + m_meterFight.Line());
+    if (m_meterRest.shown) Log("PortCombat: movement of the others" + over + m_meterRest.Line());
+    m_meterFight = {};
+    m_meterRest = {};
+    m_meterSinceMs = now;
 }
 
 uint32_t PortCombat::TargetUnderCrosshair(FVector& outLoc) {

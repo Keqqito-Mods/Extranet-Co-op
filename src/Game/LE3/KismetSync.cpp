@@ -1,6 +1,8 @@
 #include "KismetSync.hpp"
 #include <vector>
 #include "CutsceneWatch.hpp"
+#include "ClassScan.hpp"
+#include "NameScan.hpp"
 #include "CoopHud.hpp"
 
 #include <algorithm>
@@ -117,7 +119,7 @@ std::string StoryChainOf(UObject* evt) {
     return found;
 }
 
-std::string ScreenChainOf(UObject* evt) {
+std::string ScreenChainOf(UObject* evt, bool skipMessage = false) {
     EngineBridge& eb = EngineBridge::Get();
     static const struct { const char* cls; const char* screen; } kScreens[] = {
         { "SFXSeqAct_StoreGUI", "store" }, { "SFXSeqAct_LaunchWeaponSelection", "weapon bench" },
@@ -132,7 +134,12 @@ std::string ScreenChainOf(UObject* evt) {
     for (int i = 0; i < kCount; ++i) classes[i] = eb.FindClass(kScreens[i].cls);
     std::string found;
     WalkUseChain(evt, [&](UObject* op) {
-        for (int i = 0; i < kCount; ++i) if (classes[i] && eb.IsA(op, classes[i])) { found = kScreens[i].screen; return true; }
+        for (int i = 0; i < kCount; ++i) {
+            if (!classes[i] || !eb.IsA(op, classes[i])) continue;
+            if (skipMessage && !strcmp(kScreens[i].screen, "message")) continue;
+            found = kScreens[i].screen;
+            return true;
+        }
         return false;
     });
     return found;
@@ -158,7 +165,16 @@ std::vector<UObject*> AwardOpsOf(UObject* evt) {
 // personal screen run only for the player who used them, never on the host. Matched on the names of the
 // event's sequences (not the level: "230Lockers" is a map name) and of its originator and its class.
 // Returns the matching word, or "" for a world use (doors, lifts, consoles), which the host fires.
-std::string PersonalUseWhy(UObject* evt) {
+// v0.21.191 (Q4245-1, me3-qa 004245, Citadel II's reception door): a door event's message is what it says while the plot keeps the door
+// locked (its UsedWhenPlotLocked output). It made the whole door personal, so a client's press on it unlocked never reached the host.
+// A door's message counts only while the door is plot-locked; anyState: as if it were (for the cache in ScreenOf).
+bool DoorPlotLocked(UObject* evt) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* door = Field<UObject*>(evt, SeqEvent_Originator);
+    return door && !eb.IsPendingKill(door) && eb.IsA(door, "SFXDoor") && Field<uint8_t>(door, Door_CurrentDoorState) == EDS_PlotLocked;
+}
+
+std::string PersonalUseWhy(UObject* evt, bool anyState = false) {
     EngineBridge& eb = EngineBridge::Get();
     static const char* kPersonal[] = { "weaponbench", "bench", "datapad", "pda", "locker", "store", "shop", "kiosk",
                                        "armor", "armour", "email", "codex", "journal", "upgrade" };
@@ -173,6 +189,10 @@ std::string PersonalUseWhy(UObject* evt) {
     for (const char* k : kPersonal)
         for (size_t at = text.find(k); at != std::string::npos; at = text.find(k, at + 1))
             if (at == 0 || !std::isalpha(static_cast<unsigned char>(text[at - 1]))) return k;
+    if (eb.IsA(evt, "SFXSeqEvt_SFXDoorInteraction")) {   // v0.21.191: any other screen first, then the message
+        const std::string other = ScreenChainOf(evt, true);
+        return !other.empty() ? other : anyState || DoorPlotLocked(evt) ? ScreenChainOf(evt) : std::string();
+    }
     return ScreenChainOf(evt);   // v0.15.0 (fix 7: Mars datapads matched no name): what the use opens
 }
 } // namespace
@@ -247,6 +267,7 @@ void KismetSync::ResetWorld() {
     m_touchBlocked = 0;   // v0.11.0: the events went with the world
     m_byPtr.clear();
     m_byHash.clear();
+    m_slots.Clear();
     m_scanCursor = 0;
     m_fullPassDone = false;
     m_logged = 0;
@@ -331,11 +352,19 @@ void KismetSync::ScanSlice() {
             m_byHash.emplace(m_events[i].hash, i);
         }
     }
+    if (m_scanCursor == 0) m_slots.BeginPass(objs->Count);
     const int end = std::min(objs->Count, m_scanCursor + kScanSlice);
+    ClassScan events(m_seqEventClass);   // v0.21.186: the class test once per class
     for (int i = m_scanCursor; i < end; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, m_seqEventClass)) continue;
-        if (m_byPtr.count(o)) continue;
+        if (!m_slots.Look(i, o) || !o || !events.Is(o)) continue;   // v0.21.189
+        // v0.21.190 (C189-1, me1-code): the address of an event freed since the last clean-up, now in another slot: a new event, taken at the
+        // next pass. A UI-world entry (-1) is made during a pass and cleared at its end, so a hit on one is always such an old address.
+        const auto known = m_byPtr.find(o);
+        if (known != m_byPtr.end()) {
+            if (known->second >= m_events.size() || m_events[known->second].gobjIndex != i) m_slots.Forget(i);
+            continue;
+        }
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         Entry e;
         e.evt = o;
@@ -394,7 +423,10 @@ void KismetSync::Tick() {
     if (m_hubGated && !stillHubClient) HubGate(false);
     if (net.IsHost() && WalkBodies::Get().Active() && !eb.InMission() && eb.InGame()) HostHubTick(EngineBridge::NowMs());
     else if (net.IsHost() && eb.InMission() && m_prompt.open) HostHubTick(EngineBridge::NowMs());   // v0.18.6 (T4.1): story doors
-    if (m_touchBlocked && (!active || !net.IsClient() || !SquadManager::Get().IsPossessing())) PlayerTouchBlock(false);   // v0.11.0
+    // v0.21.200 (me3-qa 004281, and 004277: the fall's Touch_0 ran its chain again 4 s into the scene; ME1's E4276-1): while our squadmate
+    // is lent we are behind our copy of the host's Shepard, whose touches passed as a player's; the host sends its own
+    const bool touchesOff = SquadManager::Get().IsPossessing() || SquadManager::Get().ClientLent();
+    if (m_touchBlocked && (!active || !net.IsClient() || !touchesOff)) PlayerTouchBlock(false);   // v0.11.0
     if (!active || !eb.InGame() || !eb.WorldSettled()) return;
     if (!m_watch && !eb.InMission()) return;
 
@@ -403,7 +435,7 @@ void KismetSync::Tick() {
     if (net.IsClient()) {
         if (now >= m_touchBlockNextMs) {   // v0.11.0, twice a second (streamed-in levels add events)
             m_touchBlockNextMs = now + 500.0;
-            PlayerTouchBlock(SquadManager::Get().IsPossessing() && GameState::Get().Settings().hostOnlyTriggers.load());
+            PlayerTouchBlock(touchesOff && GameState::Get().Settings().hostOnlyTriggers.load());
         }
         // v0.17.0 (P2.1): route our Use through the host while we control a squadmate here.
         const bool gate = SquadManager::Get().IsPossessing() && net.IsHandshaken() && GameState::Get().Settings().kismetSync.load();
@@ -489,7 +521,9 @@ void KismetSync::PlayerTouchBlock(bool on) {
 std::string KismetSync::ScreenUseOf(UObject* evt) { return ScreenChainOf(evt); }
 
 const std::string& KismetSync::ScreenOf(Entry& e) {
-    if (!e.screenChecked) { e.screen = PersonalUseWhy(e.evt); e.screenChecked = 1; }   // names, then the chain
+    if (!e.screenChecked) { e.screen = PersonalUseWhy(e.evt, true); e.screenChecked = 1; }   // names, then the chain
+    static const std::string kNone;
+    if (e.isDoor && e.screen == "message" && !DoorPlotLocked(e.evt)) return kNone;   // v0.21.191: the door's state now
     return e.screen;
 }
 
@@ -935,6 +969,12 @@ void KismetSync::UseGate(bool on) {
             if (e.useGated) { flags |= SeqEvent_bEnabled; e.useGated = false; ++changed; }
             continue;
         }
+        if (e.useGated && e.isDoor && !ScreenOf(e).empty()) {   // v0.21.191: locked by the plot since: its message is ours again
+            flags |= SeqEvent_bEnabled;
+            e.useGated = false;
+            if (m_useGated > 0) --m_useGated;
+            continue;
+        }
         if (e.useGated || e.benchBlocked || e.blockedByUs || !(flags & SeqEvent_bEnabled)) continue;
         if (!ScreenOf(e).empty()) continue;            // personal screens (datapads, stores) stay ours
         flags &= ~SeqEvent_bEnabled;
@@ -980,6 +1020,8 @@ int KismetSync::ClientUsePress(double now, UObject* forced) {   // v0.18.28 (A4)
             UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
             if (!orig) orig = ResolveOriginator(e, std::string());
             if (!orig || eb.IsPendingKill(orig) || !eb.IsA(orig, "Actor")) continue;
+            // v0.21.200 (me3-qa 004287: a use of an open story door still asked the host to open it): Use is the run and cover key too
+            if (eb.IsA(orig, "SFXDoor") && Field<uint8_t>(orig, Door_CurrentDoorState) == EDS_Open) continue;
             FVector d = eb.Location(static_cast<AActor*>(orig)) - at;
             const float dist = d.Size();
             if (dist >= best) continue;
@@ -1169,6 +1211,17 @@ void KismetSync::ClientApplyPending(double now) {
             keep.push_back(pd);
             continue;
         }
+        // v0.21.194: an event that still runs only queues the next firing, and the queue would run every output later (see OnlyOutputs):
+        // one more tick, for at most half a second
+        if (pd.pkt.outputMask != 0 && (Field<uint32_t>(e->evt, SeqOp_Flags) & SeqOp_bActive) &&
+            Field<TArray<uint8_t>>(e->evt, SeqOp_OutputLinks).Count > 1) {
+            if (pd.activeSinceMs <= 0) pd.activeSinceMs = now;
+            if (now - pd.activeSinceMs < 500.0) {
+                if (!e->isTouch && m_waitingEvts.size() < 32) m_waitingEvts.push_back(e->evt);
+                keep.push_back(pd);
+                continue;
+            }
+        }
         if (Activate(*e, pd.pkt.outputMask, "host", std::string(pd.pkt.originator))) {
             e->firedForHost = true;
             CutsceneWatch::Get().NoteStartedHere(e->evt, now);           // v0.21.96 (003200)
@@ -1202,7 +1255,9 @@ void KismetSync::NoteHostFired(Entry& e, uint32_t outputMask, int32_t hostCount,
     // radio conversation started; here the check's 1.5 s put Interp_1 1.9 s after the radio's first line, and the radio's second
     // line never played here, in all three runs): a player-only touch we block never ran its Activated here in any run since
     // 003205 (every check line says "never ran"), so its check gives up after 400 ms; other events keep 1.5 s
-    c.waitMs = e.savedWho >= 0 ? 400.0 : 1500.0;
+    // v0.21.195 (me3-qa 004255: the reception door's next op came 1.5 s late on the client that used it): a use or door event we keep
+    // off for our own pawn never fired in Activate, so there is nothing to wait for
+    c.waitMs = !m_activateFired ? 0.0 : e.savedWho >= 0 ? 400.0 : 1500.0;
     c.untilMs = now + c.waitMs;
     c.mask = outputMask ? outputMask : 1u;
     c.hostCount = hostCount;
@@ -1246,6 +1301,32 @@ void KismetSync::FiredCheckTick(double now) {
         // Touch_0 came; 1.5 s later this check started Touch_0's next ops and the conversation ran a second time here): the host's
         // own start of an op this chain leads to already ran here, so its chain is the host's already
         if (UObject* ran = CutsceneWatch::Get().StartedHereFrom(c.evt, now, 5000.0)) {
+            // v0.21.201 (E4292-1): the scene behind it takes "the player" for Shepard, and that is our squadmate until the host's story borrows
+            // it (004281: 87 ms after the event ran here, 3 ms before the scene's first step): wait for that, at most kLendWaitMs
+            constexpr double kLendWaitMs = 900.0;
+            if (c.lendUntilMs <= 0) c.lendUntilMs = now + kLendWaitMs;
+            if (now < c.lendUntilMs && SquadManager::Get().IsPossessing() && CutsceneWatch::Get().HostSceneBehind(c.evt)) { keep.push_back(c); continue; }
+            // v0.21.201 (E4292-1, me3-qa 004292: Grunt's mission, the fall's Touch_0 -> ... -> PMExecuteTransition_3 -> StartConversation_0 and
+            // ChangeCollision_2 -> EnableAI_0 -> BioToggleCinematicMode_1 -> ToggleHidden_8 -> ... -> the scene): the talk came first as the
+            // host's start, then only the steps the host reports, so our game was never in cutscene mode (helmet and Tech Armor in the
+            // scene; up to v0.21.199 our copy of Shepard ran the trigger again by chance). The rest of the chain runs as a chain
+            if (e && e->isTouch) {
+                std::string names;
+                for (const auto& [op, input] : CutsceneWatch::Get().RestOfChain(c.evt, ran, now)) {
+                    Parms::ForceActivateInput f{ input };
+                    if (!eb.Call(op, "ForceActivateInput", "SequenceOp", &f)) continue;
+                    CutsceneWatch::Get().NoteStartedHere(op, now);
+                    names += (names.empty() ? "" : ", ") + eb.NameWithNumber(op);
+                }
+                if (!names.empty()) {
+                    if (m_firedCheckLogs < 60) {
+                        ++m_firedCheckLogs;
+                        Log("KismetSync: host event " + c.path + " fired here after the host's start of " + eb.NameWithNumber(ran) +
+                            "; started the rest of its chain (" + names + ")" + (SquadManager::Get().IsPossessing() ? "; our squadmate isn't lent" : ""));
+                    }
+                    continue;
+                }
+            }
             if (m_firedCheckLogs < 60) {
                 ++m_firedCheckLogs;
                 Log("KismetSync: host event " + c.path + " fired here, its next ops didn't run, but the host's start of " + eb.NameWithNumber(ran) +
@@ -1312,6 +1393,43 @@ void KismetSync::ForceOutputs(Entry& e, uint32_t outputMask, int32_t hostCount, 
     }
 }
 
+// v0.21.194 (E4252-1, me3-qa 004252: the host opened Citadel II's reception door, sent output 4 only, and the client's copy ran output 3
+// too, a "locked" message box that stayed up): CheckActivate's ActivateIndices never arrive through ProcessEvent. Read in the game's code:
+// execCheckActivate (RVA 0x7505D0) reads the array with a null result pointer, and execNativeParm (0xE2E60) returns at once for one, before
+// it sets GPropAddr. Without a list ActivateEvent (0x71A9D0) gives every output an impulse, except those with bDisabled. So the outputs the
+// host did not name are disabled for the call.
+class OnlyOutputs {
+public:
+    OnlyOutputs(UObject* evt, uint32_t mask) : m_evt(evt) {
+        auto& outs = Field<TArray<uint8_t>>(evt, SeqOp_OutputLinks);
+        if (!mask || !outs.Data || outs.Count < 2 || outs.Count > 32) return;
+        if (!(mask & (outs.Count == 32 ? 0xFFFFFFFFu : (1u << outs.Count) - 1u))) return;   // names none of them: as before
+        m_data = outs.Data;
+        m_count = outs.Count;
+        for (int i = 0; i < m_count; ++i) {
+            uint32_t& f = Field<uint32_t>(m_data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags);
+            if ((mask & (1u << i)) || (f & SeqOutputLink_bDisabled)) continue;
+            f |= SeqOutputLink_bDisabled;
+            m_set |= 1u << i;
+        }
+    }
+    ~OnlyOutputs() {
+        if (!m_set) return;
+        auto& outs = Field<TArray<uint8_t>>(m_evt, SeqOp_OutputLinks);
+        if (outs.Data != m_data || outs.Count != m_count) return;
+        for (int i = 0; i < m_count; ++i)
+            if (m_set & (1u << i)) Field<uint32_t>(m_data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags) &= ~SeqOutputLink_bDisabled;
+    }
+    OnlyOutputs(const OnlyOutputs&) = delete;
+    OnlyOutputs& operator=(const OnlyOutputs&) = delete;
+
+private:
+    UObject* m_evt = nullptr;
+    uint8_t* m_data = nullptr;
+    int m_count = 0;
+    uint32_t m_set = 0;
+};
+
 bool KismetSync::Activate(Entry& e, uint32_t outputMask, const char* why, const std::string& originatorPath, APawn* user) {
     EngineBridge& eb = EngineBridge::Get();
     auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
@@ -1348,6 +1466,7 @@ bool KismetSync::Activate(Entry& e, uint32_t outputMask, const char* why, const 
     }
     uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
     const bool wasEnabled = (flags & SeqEvent_bEnabled) != 0;
+    const int32_t countBefore = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
     bool ok = false;
     // v0.18.74 (QA review O3): a TakeDamage event fires the game's way (HandleDamage: its damage types, threshold and the
     // "Damaged Actor" variable the glass sequence reads), with enough damage to pass; CheckActivate below if that doesn't fire
@@ -1377,6 +1496,7 @@ bool KismetSync::Activate(Entry& e, uint32_t outputMask, const char* why, const 
         p.ActivateIndices = { nIdx ? indices : nullptr, nIdx, nIdx };
         p.bPushTop = 0;
         p.bSFXForceThisFrame = 1;
+        const OnlyOutputs only(e.evt, outputMask);   // v0.21.194
         eb.Call(e.evt, "CheckActivate", "SequenceEvent", &p);
         ok = p.ReturnValue != 0;
     }
@@ -1425,6 +1545,8 @@ bool KismetSync::Activate(Entry& e, uint32_t outputMask, const char* why, const 
         }
         Log(line + dists);
     }
+    // v0.21.195: CheckActivate answers true for a disabled event without firing it (RVA 0x72477B); a real firing raises TriggerCount
+    m_activateFired = Field<int32_t>(e.evt, SeqEvent_TriggerCount) > countBefore;
     if (ok) {
         ++m_applied;
         e.lastCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
@@ -1460,12 +1582,12 @@ UObject* KismetSync::FindObjectByPath(const std::string& path) {
     EngineBridge& eb = EngineBridge::Get();
     TArray<UObject*>* objs = eb.GObjects();
     if (!objs || !objs->Data) return nullptr;
-    const size_t dot = path.find_last_of('.');
-    const std::string leaf = dot == std::string::npos ? path : path.substr(dot + 1);
+    // v0.21.196 (me3-qa 004257: 40 to 60 ms each, three in one frame): most remote events have the map's WorldInfo as their originator
+    if (UObject* wi = eb.WorldInfo()) if (!eb.IsPendingKill(wi) && eb.FullPath(wi, 12) == path) return wi;
+    NameScan named(NameScan::LeafOf(path));
     for (int i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o)) continue;
-        if (eb.NameWithNumber(o) != leaf) continue;
+        if (!o || !named.Is(o) || eb.IsPendingKill(o)) continue;
         if (eb.FullPath(o, 12) == path) return o;
     }
     return nullptr;
@@ -1476,9 +1598,10 @@ UObject* KismetSync::FindOwnerActor(UObject* evt) {
     TArray<UObject*>* objs = eb.GObjects();
     UClass* actorClass = eb.FindClass("Actor");
     if (!objs || !objs->Data || !actorClass) return nullptr;
+    ClassScan actors(actorClass);   // v0.21.196
     for (int i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, actorClass) || eb.IsPendingKill(o)) continue;
+        if (!o || !actors.Is(o) || eb.IsPendingKill(o)) continue;
         auto& gen = Field<TArray<UObject*>>(o, Actor_GeneratedEvents);
         if (!gen.Data || gen.Count <= 0 || gen.Count > 256) continue;
         for (int k = 0; k < gen.Count; ++k) if (gen.Data[k] == evt) return o;

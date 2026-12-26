@@ -3,8 +3,11 @@
 #include "GameLayer.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
+#include <vector>
 
+#include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "Network/PacketDefs.hpp"
 #include "UI/LobbyUI.hpp"
@@ -80,47 +83,84 @@ void Initialize() {
     PlotSync::Get().Initialize();
 }
 
+// v0.21.187 (me3-qa 004227: our tick took 9.5 to 12.4 ms of every frame, and only the whole was measured): the time each module takes,
+// one line a minute in a session, as ME2's PortLayer
+struct Cost { const char* name; double sum, worst; };
+std::vector<Cost> s_costs;
+const char* s_tickMost = "";
+double s_tickMostMs = 0;
+
+void NoteModule(const char* name, double ms) {
+    if (ms > s_tickMostMs) { s_tickMostMs = ms; s_tickMost = name; }
+    for (Cost& c : s_costs) if (c.name == name) { c.sum += ms; c.worst = std::max(c.worst, ms); return; }
+    s_costs.push_back({ name, ms, ms });
+}
+
+struct Lap {
+    double at = EngineBridge::NowMs();
+    void operator()(const char* name) { const double t = EngineBridge::NowMs(); NoteModule(name, t - at); at = t; }
+};
+
+// v0.21.190: for the slow tick line (me2-code's idea): did the game thread run all that time, or did something else have the processor?
+static double s_preAt = 0;
+static uint64_t s_cycles0 = 0, s_tsc0 = 0;
+static double s_preEnd = 0, s_tickEnd = 0;   // v0.21.196 (004257: 10 to 15 ms on the host now and then, in no module)
+static uint64_t ThreadCycles() {
+    ULONG64 c = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &c) ? c : 0;
+}
+
 void PreTick() {
-    SquadManager::Get().RefreshPawnCache();   // before any handler looks up pawns this frame
-    WalkBodies::Get().ForgetOldWorld();       // v0.21.64 (R2452-1): nor may one get a body of the last world
+    s_tickMostMs = 0;
+    s_tickMost = "";
+    s_preAt = EngineBridge::NowMs();
+    s_cycles0 = ThreadCycles();
+    s_tsc0 = __rdtsc();
+    Lap lap;
+    SquadManager::Get().RefreshPawnCache(); lap("SquadManager.RefreshPawnCache");   // before any handler looks up pawns this frame
+    WalkBodies::Get().ForgetOldWorld(); lap("WalkBodies.ForgetOldWorld");       // v0.21.64 (R2452-1): nor may one get a body of the last world
+    s_preEnd = EngineBridge::NowMs();
+    s_tickEnd = 0;
 }
 
 void Tick() {
-    SquadManager::Get().Tick();
-    WorldSync::Get().Tick();
-    SaveSync::Get().Tick();
-    ProbeConsole::Get().Tick();               // v0.16.0: the command file (was the first thing in BodyProbe::Tick)
-    BodyProbe::Get().Tick();
-    CoopHud::Get().Tick();
-    LogBundle::Get().Tick();
-    PuppetFx::Get().Tick();
-    PowerCastFx::Get().Tick();                // v0.18.4 (D1)
-    CoopRegen::Get().Tick();                  // v0.18.6 (D-b): slower health regen on players' squadmates
-    SquadMenu::Get().Tick();                  // v0.18.5: holds the squadmate still while the menu is open
-    ExtraPowers::Get().Tick();                // v0.18.10 (B4): saved extra powers back after a load; the host's rules
-    ClientCamera::Get().Tick();
-    MissionIntro::Get().Tick();
-    WalkBodies::Get().Tick();
-    LootSync::Get().Tick();
-    SquadLoadout::Get().Tick();               // v0.13.0 (stage 9 §3)
-    StoreSync::Get().Tick();                  // v0.14.0 (stage 9 F1)
-    ComboSync::Get().Tick();
-    SyncActions::Get().Tick();
-    ExtraEnemies::Get().Tick();
-    EnemyCensus::Get().Tick();                // v0.15.0 (3-player session fix 2)
-    PowerPets::Get().Tick();                  // v0.18.27: drones, turrets and decoys on every screen
-    CutsceneWatch::Get().Tick();              // v0.15.0 (problem 3: cutscene props/effects, logging)
-    GalaxyView::Get().Tick();
-    GalaxyHelm::Get().Tick();                 // v0.18.125
-    PlotSync::Get().Tick();
-    CombatSync::Get().Tick();
-    HotbarSync::Get().Tick();                 // v0.17.0 (P6)
-    CutsceneWatch::Get().SettleSceneShepard();   // v0.21.159 (E3910-2)
-    KismetSync::Get().Tick();
-    SquadManager::Get().ReleaseIfLevelLeaves();   // v0.21.180 (E4117-4): after everything that streams levels
-    OpNet::Tick();                            // v0.18.94 (census #4)
-    StateReport::Get().Tick();                // v0.21.23 (automation item 1): our tracked actors to the state net
-    StateNet::Tick();
+    if (s_preEnd > 0) NoteModule("(packets, Steam, queued tasks)", EngineBridge::NowMs() - s_preEnd);   // v0.21.196
+    Lap lap;
+    SquadManager::Get().Tick(); lap("SquadManager");
+    WorldSync::Get().Tick(); lap("WorldSync");
+    SaveSync::Get().Tick(); lap("SaveSync");
+    ProbeConsole::Get().Tick(); lap("ProbeConsole");               // v0.16.0: the command file (was the first thing in BodyProbe::Tick)
+    BodyProbe::Get().Tick(); lap("BodyProbe");
+    CoopHud::Get().Tick(); lap("CoopHud");
+    LogBundle::Get().Tick(); lap("LogBundle");
+    PuppetFx::Get().Tick(); lap("PuppetFx");
+    PowerCastFx::Get().Tick(); lap("PowerCastFx");                // v0.18.4 (D1)
+    CoopRegen::Get().Tick(); lap("CoopRegen");                  // v0.18.6 (D-b): slower health regen on players' squadmates
+    SquadMenu::Get().Tick(); lap("SquadMenu");                  // v0.18.5: holds the squadmate still while the menu is open
+    ExtraPowers::Get().Tick(); lap("ExtraPowers");                // v0.18.10 (B4): saved extra powers back after a load; the host's rules
+    ClientCamera::Get().Tick(); lap("ClientCamera");
+    MissionIntro::Get().Tick(); lap("MissionIntro");
+    WalkBodies::Get().Tick(); lap("WalkBodies");
+    LootSync::Get().Tick(); lap("LootSync");
+    SquadLoadout::Get().Tick(); lap("SquadLoadout");               // v0.13.0 (stage 9 §3)
+    StoreSync::Get().Tick(); lap("StoreSync");                  // v0.14.0 (stage 9 F1)
+    ComboSync::Get().Tick(); lap("ComboSync");
+    SyncActions::Get().Tick(); lap("SyncActions");
+    ExtraEnemies::Get().Tick(); lap("ExtraEnemies");
+    EnemyCensus::Get().Tick(); lap("EnemyCensus");                // v0.15.0 (3-player session fix 2)
+    PowerPets::Get().Tick(); lap("PowerPets");                  // v0.18.27: drones, turrets and decoys on every screen
+    CutsceneWatch::Get().Tick(); lap("CutsceneWatch");              // v0.15.0 (problem 3: cutscene props/effects, logging)
+    GalaxyView::Get().Tick(); lap("GalaxyView");
+    GalaxyHelm::Get().Tick(); lap("GalaxyHelm");                 // v0.18.125
+    PlotSync::Get().Tick(); lap("PlotSync");
+    CombatSync::Get().Tick(); lap("CombatSync");
+    HotbarSync::Get().Tick(); lap("HotbarSync");                 // v0.17.0 (P6)
+    CutsceneWatch::Get().SettleSceneShepard(); lap("CutsceneWatch.SettleSceneShepard");   // v0.21.159 (E3910-2)
+    KismetSync::Get().Tick(); lap("KismetSync");
+    SquadManager::Get().ReleaseIfLevelLeaves(); lap("SquadManager.ReleaseIfLevelLeaves");   // v0.21.180 (E4117-4): after everything that streams levels
+    OpNet::Tick(); lap("OpNet");                            // v0.18.94 (census #4)
+    StateReport::Get().Tick(); lap("StateReport");                // v0.21.23 (automation item 1): our tracked actors to the state net
+    StateNet::Tick(); lap("StateNet");
     // v0.18.10 (WORKLIST_2026-10-23 B7.2): the first world that settles after the main menu closes the launch-open
     // overlay, unless this PC is joining a session (its status lines are worth reading) or the player used it already
     // v0.18.11 (WORKLIST_2026-10-23b F3): the main menu never settles (no pawn), so "came from the menu" is noted whenever
@@ -135,10 +175,81 @@ void Tick() {
         if (s_fromMenu && !NetManager::Get().IsClient()) LobbyUI::Get().RequestAutoHide();
         s_fromMenu = false;
     }
+    s_tickEnd = EngineBridge::NowMs();
 }
 
 void NoteTickCost(double ms) {
     ClientCamera::Get().NoteTickCost(ms);
+    static double s_since = 0, s_sum = 0, s_worst = 0, s_worstInMs = 0;
+    static const char* s_worstIn = "";
+    static int s_ticks = 0, s_over10 = 0, s_over20 = 0, s_over50 = 0;
+    const double now = EngineBridge::NowMs();
+    if (s_tickEnd > 0 && s_preAt > now - ms) {   // v0.21.196: this tick ran to its end
+        NoteModule("(world, map name, gamepad)", s_preAt - (now - ms));
+        NoteModule("(state for the overlay)", now - s_tickEnd);
+    }
+    const bool on = NetManager::Get().IsActive() && EngineBridge::Get().InGame();
+    static int s_slowLines = 0;
+    if (on && ms >= 50.0 && s_preAt > 0 && s_slowLines < 10) {   // v0.21.190: as they happen, at most 10 a minute
+        ++s_slowLines;
+        const uint64_t cycles = ThreadCycles() - s_cycles0, tsc = __rdtsc() - s_tsc0;
+        const double span = now - s_preAt, ran = tsc ? span * static_cast<double>(cycles) / static_cast<double>(tsc) : 0.0;
+        const EngineBridge::TickTrace& trace = EngineBridge::Get().Trace();
+        char slow[400];
+        snprintf(slow, sizeof(slow), "GameLayer: this tick took %.1f ms (most: %s %.1f); the game thread ran for %.1f of the last %.1f ms; %d packets (longest: type %d, %.1f), %d queued tasks (longest %.1f)",
+                 ms, s_tickMost, s_tickMostMs, ran, span, trace.packets, trace.packetType, trace.packetMs, trace.tasks, trace.taskMs);
+        std::string text = slow;
+        if (trace.callMs > 0) { snprintf(slow, sizeof(slow), "; longest call into the game %.1f: ", trace.callMs); text += slow + trace.call; }
+        if (trace.partMs >= 5.0) { snprintf(slow, sizeof(slow), "; %s %.1f", trace.part, trace.partMs); text += slow; }   // me2-code's 3ef5f4091
+        Log(text);
+    }
+    // the host's 10 to 15 ms in no module (004257) stay under the line above: the minute's longest such part
+    static double s_partMs = 0;
+    static const char* s_part = "";
+    static int s_part5 = 0;
+    {
+        const EngineBridge::TickTrace& trace = EngineBridge::Get().Trace();
+        if (trace.partMs > s_partMs) { s_partMs = trace.partMs; s_part = trace.part; }
+        s_part5 += trace.partMs > 5.0;
+    }
+    if (on && s_ticks > 0 && now - s_since < 60000.0) {
+        ++s_ticks;
+        s_sum += ms;
+        if (ms > s_worst) { s_worst = ms; s_worstIn = s_tickMost; s_worstInMs = s_tickMostMs; }
+        s_over10 += ms > 10.0; s_over20 += ms > 20.0; s_over50 += ms > 50.0;
+        return;
+    }
+    if (on && s_ticks > 0) {
+        double inModules = 0;
+        for (const Cost& c : s_costs) inModules += c.sum;
+        char line[320];
+        snprintf(line, sizeof(line), "GameLayer: our tick over %.0f s: %.2f ms on average of a %.1f ms frame; over 10 ms %d, 20 ms %d, 50 ms %d of %d; worst %.1f ms (%.1f in %s); most:",
+                 (now - s_since) / 1000.0, s_sum / s_ticks, (now - s_since) / s_ticks, s_over10, s_over20, s_over50, s_ticks, s_worst, s_worstInMs, s_worstIn);
+        std::string text = line;
+        auto list = [&](size_t most) {
+            for (size_t i = 0; i < s_costs.size() && i < most; ++i) {
+                snprintf(line, sizeof(line), " %s %.2f (worst %.1f),", s_costs[i].name, s_costs[i].sum / s_ticks, s_costs[i].worst);
+                text += line;
+            }
+        };
+        std::sort(s_costs.begin(), s_costs.end(), [](const Cost& a, const Cost& b) { return a.sum > b.sum; });
+        list(8);
+        snprintf(line, sizeof(line), " outside the modules %.2f; longest single ones:", std::max(0.0, s_sum - inModules) / s_ticks);
+        text += line;
+        std::sort(s_costs.begin(), s_costs.end(), [](const Cost& a, const Cost& b) { return a.worst > b.worst; });
+        list(5);
+        text.pop_back();
+        if (s_partMs >= 1.0) { snprintf(line, sizeof(line), "; timed parts: longest %.1f (%s), over 5 ms %d times", s_partMs, s_part, s_part5); text += line; }
+        Log(text);
+    }
+    // a new minute (or none: no session, no world); this tick belongs to no minute
+    for (Cost& c : s_costs) c.sum = c.worst = 0;
+    s_since = now;
+    s_sum = s_worst = s_worstInMs = 0;
+    s_worstIn = "";
+    s_partMs = 0; s_part = ""; s_part5 = 0;
+    s_over10 = s_over20 = s_over50 = s_slowLines = 0;
+    s_ticks = on ? 1 : 0;
 }
 
 void OnSessionStarted() {

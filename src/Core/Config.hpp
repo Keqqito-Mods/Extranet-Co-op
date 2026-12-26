@@ -21,6 +21,9 @@ unsigned PlainDigitClashes();
 // never written (absent = off, so players' inis don't grow the keys).
 struct NetSim { unsigned latencyMs = 0, jitterMs = 0; float lossPct = 0; };
 NetSim NetConditioning();
+// ME3 v0.21.183: [Debug] FullHangDump=1: a game hung for ~40 s writes one file with all its memory (5-7 GB). Reads the ini at each call;
+// never written (absent = off). Only while the game runs normally: the ini functions use the heap, which a hung game may hold.
+bool FullHangDump();
 
 } // namespace Config
 } // namespace ME3Coop

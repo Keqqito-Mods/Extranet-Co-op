@@ -20,6 +20,7 @@
 #include "PortCombat.hpp"
 #include "PortTalk.hpp"
 #include "PortWorld.hpp"
+#include "ClassScan.hpp"
 
 namespace ME3Coop {
 
@@ -114,7 +115,7 @@ bool IsDebugSequenceOp(UObject* op) {
 
 #if ME_GAME == 2
 static bool SequenceTicked(EngineBridge& eb, UObject* seq);   // v0.19.129 (O1), below
-struct FactoryWatch { UObject* op; uint32_t collision; uint32_t visibility; double untilMs; };   // v0.21.114 (n18, 002794)
+struct FactoryWatch { UObject* op; uint32_t collision; uint32_t visibility; uint32_t abort; double untilMs; bool blockLogged = false; };   // v0.21.114 (n18, 002794)
 static std::vector<FactoryWatch> s_factoryWatch;
 static void FactoryWatchTick(EngineBridge& eb, double now);   // below
 #endif
@@ -139,7 +140,7 @@ constexpr double kOpStartTtlMs = 12000.0;
 constexpr double kOwnSpawnWindowMs = 30000.0;
 constexpr double kHostSpawnReleaseMs = 1000.0;
 constexpr double kSpawnRunGapMs = 250.0, kSpawnRunCapMs = 3000.0;   // v0.21.195 (ME2): between two host runs of one spawner started here
-constexpr int kMaxHoldLogs = 60;
+constexpr int kMaxHoldLogs = 300;   // v0.21.268: 60 were used up by the 'held' lines alone (004291)
 #endif
 #if ME_GAME == 1
 constexpr int kMaxHoldLogs = 60;   // v0.21.277: ConvHoldTick's lines
@@ -258,28 +259,51 @@ void PortScenes::ScanSlice() {
 #if ME_GAME == 1
     UClass* gateCls = eb.FindClass("SeqAct_Gate");
 #endif
+    if (m_scanCursor == 0) m_slots.BeginPass(objs->Count);
     const int end = std::min(objs->Count, m_scanCursor + kScanSlice);
+    // v0.21.253 (me2-qa 004217: 5 to 6 ms of every frame): what an op is depends only on its class, so each class is sorted once a slice
+    enum : uint8_t { kInterp = 1, kConv = 2, kAttach = 4, kFactory = 8, kToggle = 16, kMovie = 32, kGate = 64 };
+    auto kindsOf = [&](const UObject* o) -> uint8_t {
+        if (!eb.IsA(o, seqOp)) return 0;
+#if ME_GAME == 1
+        if (gateCls && eb.ClassOf(o) == gateCls) return kGate;
+#endif
+        const char* cls = eb.Name(eb.ClassOf(o));
+        uint8_t k = 0;
+        if (interp && eb.IsA(o, interp)) k |= kInterp;
+        if (strstr(cls, "StartConversation")) k |= kConv;   // Bio/SFXSeqAct_StartConversation (not ambient)
+        if (strstr(cls, "SeqAct_AttachToActor")) k |= kAttach;
+        if (eb.IsA(o, "SeqAct_ActorFactory")) k |= kFactory | kToggle;
+        if (eb.IsA(o, "SeqAct_Toggle") || eb.IsA(o, "SeqAct_ToggleHidden")) k |= kToggle;   // by class (ME3 v0.18.1)
+        if (strstr(cls, "MovieBink")) k |= kMovie;   // v0.19.84 (000787)
+        return k;
+    };
+    ClassScan scan;
     for (int i = m_scanCursor; i < end; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || m_byPtr.count(o) || !eb.IsA(o, seqOp)) continue;
+        if (!m_slots.Look(i, o) || !o) continue;   // v0.21.257 (ME3 v0.21.189): nearly every slot holds what it held a pass ago
+        const uint8_t kinds = scan.Of(o, kindsOf);
+        if (!kinds) continue;
+        if (const auto known = m_byPtr.find(o); known != m_byPtr.end()) {
+            if (m_ops[known->second].gobjIndex != i) m_slots.Forget(i);   // a freed op's address in a new slot (me1-code): ours after the wrap
+            continue;
+        }
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
 #if ME_GAME == 1
-        if (gateCls && eb.ClassOf(o) == gateCls) {   // v0.21.329
+        if (kinds & kGate) {   // v0.21.329
             auto known = m_gates.find(o);
             if (known != m_gates.end() && known->second.gobjIndex == i) continue;
             if (eb.FullPath(o, 12).find(".TheWorld.") != std::string::npos) m_gates[o] = GateOp{ i, SceneHash(o) };
             continue;
         }
 #endif
-        const char* cls = eb.Name(eb.ClassOf(o));
         Op op;
-        op.interp = interp && eb.IsA(o, interp);
-        op.conv = strstr(cls, "StartConversation") != nullptr;   // Bio/SFXSeqAct_StartConversation (not ambient)
-        op.attach = strstr(cls, "SeqAct_AttachToActor") != nullptr;
-        op.factory = eb.IsA(o, "SeqAct_ActorFactory");
-        op.toggle = eb.IsA(o, "SeqAct_Toggle") || eb.IsA(o, "SeqAct_ToggleHidden") || op.factory;   // by class (ME3 v0.18.1)
-        op.movie = strstr(cls, "MovieBink") != nullptr;   // v0.19.84 (000787)
-        if (!op.interp && !op.conv && !op.attach && !op.toggle && !op.movie) continue;
+        op.interp = (kinds & kInterp) != 0;
+        op.conv = (kinds & kConv) != 0;
+        op.attach = (kinds & kAttach) != 0;
+        op.factory = (kinds & kFactory) != 0;
+        op.toggle = (kinds & kToggle) != 0;
+        op.movie = (kinds & kMovie) != 0;
         // Only ops placed in this world: not archetype templates (BioSeq_*, BioVFX_*, BioDpl_* packages) and never the
         // character screen's UI world (run 000106: its BIOG_UIWorld matinees are director cutscenes).
         const std::string path = eb.FullPath(o, 12);
@@ -412,6 +436,7 @@ void PortScenes::Tick() {
 #endif
         m_ops.clear();
         m_byPtr.clear();
+        m_slots.Clear();
         m_scanCursor = 0;
         m_logs = m_guardLogs = m_loopLogs = m_showLogs = 0;
         m_lastSentInput.clear();
@@ -494,6 +519,7 @@ void PortScenes::Tick() {
     if (net.IsHost()) HostLiveSceneTick(now);  // v0.21.290
     if (net.IsClient()) { SeekWatchTick(now); CatchUpTick(now); }   // v0.21.290, v0.21.357
 #endif
+    ScenePosTick(now);
     if (hub) {
         if (net.IsHost()) {
             for (auto& [op, input] : m_activated) {
@@ -630,6 +656,15 @@ void PortScenes::LateSceneEnd(const char* why) {
 // v0.21.99 (ME2, F2697; see kOwnSpawnWindowMs; v0.21.101: plain SeqAct_ActorFactory only): on: we are a client in a mission. Every spawner of this world that isn't a prefab's
 // gets its input links disabled (only those the level left enabled; heldMask remembers ours) and is logged once ('our own runs held');
 // off (the host, no session, a hub, a load, the world's first 30 s) puts back exactly what we disabled.
+// v0.21.264 (me2-qa F4273-1, 004273: four enemies the host didn't have; 003939 on 22 Dec had one of them): when we have to start a host's
+// run of a spawner, our own chain is late, not away: AIFactory_0's end led to AIFactory_6 0.05 s after we had started that one too, and the
+// fight's CombatController ran RespawnFactory_3 and _1 again 0.8 and 15 s after ours. Such a spawner follows the host's runs from then on.
+// Its subclasses' host runs do reach us (n18's trouble in .101 was that they didn't): this one just did. Probe followforced 0|1
+bool g_followForcedSpawners = true;
+// v0.21.267 (me2-qa F4284-1, 004284: the client's ambush came 15 s before the host's, by voice lines that ended at once here, and made six
+// enemies of its own): ME2's two enemy spawner classes are held too, all of them. Both classes' host runs reach us by now (004284: 17 of 17),
+// and a held spawner starts them at once, not after 1.5 s. Probe holdspawners 0|1
+bool g_holdEnemySpawners = true;
 void PortScenes::SpawnHoldTick(bool on, double now) {
 #if ME_GAME == 2
     EngineBridge& eb = EngineBridge::Get();
@@ -648,7 +683,12 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
         // v0.21.101 (me2-qa 002709, n18 Omega: the 12 BioSeqAct_RespawnFactory held here never ran, since the host's runs of that
         // class aren't replayed (a host-only class in the level data), and the host's enemies were missing here): only the plain
         // SeqAct_ActorFactory, whose host runs PortScenes replays (002704), is held; its subclasses run here as before .99
-        if (strcmp(eb.Name(eb.ClassOf(o.op)), "SeqAct_ActorFactory") != 0) continue;
+        const char* cls = eb.Name(eb.ClassOf(o.op));
+        const bool enemies = strcmp(cls, "SFXSeqAct_AIFactory") == 0 || strcmp(cls, "BioSeqAct_RespawnFactory") == 0;
+        if (strcmp(cls, "SeqAct_ActorFactory") != 0 && !(enemies && g_holdEnemySpawners) && !(o.followHost && g_followForcedSpawners)) {
+            if (o.held) ReleaseHold(o);   // the probe switched it off
+            continue;
+        }
         if (!Alive(o)) { if (o.held && m_heldCount > 0) --m_heldCount; o.held = false; o.heldMask = 0; continue; }
         // v0.21.146 (me2-qa 003299, N7Geth1: the host ran Posses_Hammerhead.SeqAct_ActorFactory_2 once, and in the 1 s it was let go
         // here our own chain ran it twice more, so we had three Hammerheads besides our own): a released spawner is held again as
@@ -668,6 +708,7 @@ void PortScenes::SpawnHoldTick(bool on, double now) {
         }
         if (!o.held) {
             o.held = true;
+            if (!o.everHeld) o.firstHeldMs = now;
             o.everHeld = true;
             ++m_heldCount;
             if (!o.holdLogged && m_holdLogs < kMaxHoldLogs) {
@@ -1124,18 +1165,56 @@ static std::string PrimeRespawnFactory(EngineBridge& eb, UObject* op) {
                   (aif & AIFactory_bTestSpawnVisibility) ? 1 : 0, (af & ActorFactory_bCheckSpawnCollision) ? 1 : 0);
     Field<uint32_t>(op, ActorFactory_Flags16C) = af & ~ActorFactory_bCheckSpawnCollision;
     Field<uint32_t>(op, AIFactory_Flags18C) = aif & ~AIFactory_bTestSpawnVisibility;
-    if (s_factoryWatch.size() < 16) s_factoryWatch.push_back(FactoryWatch{ op, af & ActorFactory_bCheckSpawnCollision, aif & AIFactory_bTestSpawnVisibility, EngineBridge::NowMs() + 3000.0 });
+    if (s_factoryWatch.size() < 16) {
+        Field<uint32_t>(op, AIFactory_Flags18C) &= ~AIFactory_bAbortOnFailSpawn;   // v0.21.267, see LiftSpawnTests
+        s_factoryWatch.push_back(FactoryWatch{ op, af & ActorFactory_bCheckSpawnCollision, aif & AIFactory_bTestSpawnVisibility, aif & AIFactory_bAbortOnFailSpawn, EngineBridge::NowMs() + 3000.0 });
+    }
     return "; its combat data's spawn request " + std::string(ok ? "set to " : "could NOT be set to ") + std::to_string(points.size()) + " spawn point(s) of " + from +
            " (our own chain didn't run)" + state + "; its spawn tests off for 3 s";
+}
+// v0.21.264 (me2-qa F4275-1): the same for the other AI factories: bCheckSpawnCollision is on by default and one refused spawn ends the
+// run (bAbortOnFailSpawn), while the host's had its room. Off for this run; FactoryWatchTick puts them back and logs the result
+// v0.21.267 (004284: AIFactory_15 made none with both tests off): the game's check of a spawn point (exe 0xbc2220) refuses it whenever a pawn
+// stands there and reads neither flag's room test. Without bAbortOnFailSpawn the game itself tries again every 0.25 s (0xbd2754)
+static std::string LiftSpawnTests(EngineBridge& eb, UObject* op) {
+    if (!op || !eb.IsA(op, "SFXSeqAct_AIFactory") || eb.IsA(op, "BioSeqAct_RespawnFactory")) return "";
+    for (const FactoryWatch& w : s_factoryWatch) if (w.op == op) return "; its spawn tests are still off";
+    if (s_factoryWatch.size() >= 16) return "";
+    uint32_t& af = Field<uint32_t>(op, ActorFactory_Flags16C);
+    uint32_t& aif = Field<uint32_t>(op, AIFactory_Flags18C);
+    s_factoryWatch.push_back(FactoryWatch{ op, af & ActorFactory_bCheckSpawnCollision, aif & AIFactory_bTestSpawnVisibility, aif & AIFactory_bAbortOnFailSpawn, EngineBridge::NowMs() + 3000.0 });
+    const std::string was = "; its spawn tests off for 3 s (collision " + std::to_string((af & ActorFactory_bCheckSpawnCollision) ? 1 : 0) + ", visibility " +
+                            std::to_string((aif & AIFactory_bTestSpawnVisibility) ? 1 : 0) + ")";
+    af &= ~ActorFactory_bCheckSpawnCollision;
+    aif &= ~(AIFactory_bTestSpawnVisibility | AIFactory_bAbortOnFailSpawn);
+    return was;
 }
 // v0.21.114: 3 s after a host-started respawn factory run, its result here, and its own spawn tests back as they were
 static void FactoryWatchTick(EngineBridge& eb, double now) {
     for (size_t i = 0; i < s_factoryWatch.size();) {
         FactoryWatch& w = s_factoryWatch[i];
-        if (now < w.untilMs) { ++i; continue; }
-        if (w.op && eb.IsLiveObject(w.op)) {
+        const double ran = now - (w.untilMs - 3000.0);
+        const bool live = w.op && eb.IsLiveObject(w.op);
+        const bool active = live && (Field<uint32_t>(w.op, SeqOp_Flags) & 0x1u);
+        if (active && !w.blockLogged && ran > 300.0 && Field<int32_t>(w.op, ActorFactory_SpawnedCount) == 0) {   // v0.21.267: who stands there
+            w.blockLogged = true;
+            std::string who;
+            auto& pts = Field<TArray<AActor*>>(w.op, ActorFactory_SpawnPoints);
+            for (int k = 0; pts.Data && k < pts.Count && k < 8; ++k) {
+                if (!pts.Data[k] || !eb.IsLiveObject(reinterpret_cast<UObject*>(pts.Data[k]))) continue;
+                const FVector a = eb.Location(pts.Data[k]);
+                for (APawn* p : eb.CollectPawns()) {
+                    const FVector b = eb.Location(p);
+                    const double d = std::sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y) + (a.Z - b.Z) * (a.Z - b.Z));
+                    if (d < 250.0 && who.size() < 300) who += " " + eb.NameWithNumber(p) + " " + std::to_string(static_cast<int>(d)) + " units from point " + std::to_string(k) + (eb.IsDead(p) ? " (dead)" : "") + ";";
+                }
+            }
+            Log("PortScenes: the host's run of " + eb.FullPath(w.op, 12) + " has made nothing here yet, the game tries again; near its " + std::to_string(pts.Count) + " spawn point(s):" + (who.empty() ? " no pawn" : who));
+        }
+        if (now < w.untilMs || (active && ran < 10000.0)) { ++i; continue; }
+        if (live) {
             Field<uint32_t>(w.op, ActorFactory_Flags16C) |= w.collision;
-            Field<uint32_t>(w.op, AIFactory_Flags18C) |= w.visibility;
+            Field<uint32_t>(w.op, AIFactory_Flags18C) |= w.visibility | w.abort;
             Log("PortScenes: the host's run of " + eb.FullPath(w.op, 12) + " here: spawned " + std::to_string(Field<int32_t>(w.op, ActorFactory_SpawnedCount)) +
                 ", active " + ((Field<uint32_t>(w.op, SeqOp_Flags) & 0x1u) ? "1" : "0") + ", spawning " + ((Field<uint32_t>(w.op, ActorFactory_Flags16C) & ActorFactory_bIsSpawning) ? "1" : "0") +
                 "; its spawn tests back on");
@@ -1238,7 +1317,7 @@ void PortScenes::ClientApplyOpStarts(double now) {
             // everHeld stayed off and the host's 3rd run, 1.9 s after our start of its 2nd, was 'taken as ours ... ran just before'): the
             // last run here also counts as the host's when it came within 3 s after one of our starts of a host run
             if (Op* o = FindOp(ps.op); o && o->factory && ps.ranJustBefore &&
-                (o->everHeld || (o->hostStartMs > 0 && o->lastRunMs >= o->hostStartMs && o->lastRunMs - o->hostStartMs < 3000.0))) {
+                ((o->everHeld && o->lastRunMs >= o->firstHeldMs) || (o->hostStartMs > 0 && o->lastRunMs >= o->hostStartMs && o->lastRunMs - o->hostStartMs < 3000.0))) {
                 ps.ranJustBefore = false;
                 if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host's next run of spawner " + ps.path + " came " +
                     std::to_string(static_cast<int>(ps.arrivedMs - o->lastRunMs)) + " ms after its last run here (the host's, started by us): kept"); }
@@ -1253,7 +1332,15 @@ void PortScenes::ClientApplyOpStarts(double now) {
             m_lateDriveMs = now + 5000.0;   // v0.21.346
         }
 #endif
-        if (Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival || ps.ranJustBefore) {   // ours ran it
+#if ME_GAME == 2
+        // v0.21.268 (me2-qa F4291-1, 004291: Fourth_Wave RespawnFactory_1, two host runs 0.13 s apart, the 2nd dropped here): a held spawner's
+        // count rises only by the host's runs we start, so it says nothing about our own chain
+        const Op* hs = FindOp(ps.op);
+        const bool onlyHostRuns = m_holdOn && hs && hs->factory && hs->everHeld && ps.arrivedMs >= hs->firstHeldMs;
+#else
+        const bool onlyHostRuns = false;
+#endif
+        if ((!onlyHostRuns && Field<int32_t>(ps.op, SeqOp_ActivateCount) > ps.countAtArrival) || ps.ranJustBefore) {   // ours ran it
 #if ME_GAME == 2
             if (Op* to = FindOp(ps.op); to && to->toggle) to->leadTaken = Field<int32_t>(ps.op, SeqOp_ActivateCount);   // v0.21.217
             if (Op* fo = FindOp(ps.op); fo && fo->factory && m_holdLogs < kMaxHoldLogs) {   // v0.21.156: never silent for a spawner
@@ -1288,7 +1375,8 @@ void PortScenes::ClientApplyOpStarts(double now) {
         // we started both runs 15 ms apart and made one, so the host's BioPawn_15 was never seen here; RespawnFactory_1 too): a run sets
         // SpawnedCount to 0 and starts the spawn over (SFXSeqAct_AIFactory.Activated, SFXGame.txt), so a second start before the first
         // one's pawn is out replaces it. The next host run waits until the last one we started is over (kSpawnRunCapMs at most)
-        if (heldOp && heldOp->factory && heldOp->hostStartMs > 0 && now - heldOp->hostStartMs < kSpawnRunCapMs &&
+        const bool retrying = heldOp && heldOp->factory && (Field<uint32_t>(ps.op, SeqOp_Flags) & 0x1u) && Field<int32_t>(ps.op, ActorFactory_SpawnedCount) == 0;
+        if (heldOp && heldOp->factory && heldOp->hostStartMs > 0 && now - heldOp->hostStartMs < (retrying ? 10000.0 : kSpawnRunCapMs) &&
             (now - heldOp->hostStartMs < kSpawnRunGapMs || (Field<uint32_t>(ps.op, SeqOp_Flags) & 0x1u) ||
              (Field<uint32_t>(ps.op, ActorFactory_Flags16C) & ActorFactory_bIsSpawning))) {
             if (!ps.spawnWaitLogged) {
@@ -1462,7 +1550,14 @@ void PortScenes::ClientApplyOpStarts(double now) {
             ReleaseHold(*heldOp);
             if (m_holdLogs < kMaxHoldLogs) { ++m_holdLogs; Log("PortScenes: the host ran spawner " + ps.path + ": started here"); }
         }
+        if (!heldSpawner && g_followForcedSpawners && heldOp && heldOp->factory && !heldOp->prefab && NetManager::Get().IsClient() && !hub && startOp == ps.op) {
+            heldOp->followHost = true;   // v0.21.264: held by SpawnHoldTick as soon as this run went by
+            heldOp->releaseUntilMs = now + kHostSpawnReleaseMs;
+            heldOp->releaseCount = Field<int32_t>(heldOp->op, SeqOp_ActivateCount);
+            m_holdPollMs = 0;
+        }
         if (NetManager::Get().IsClient() && startOp == ps.op && startInput == 0) via += PrimeRespawnFactory(eb, startOp);   // v0.21.102 (n18)
+        if (NetManager::Get().IsClient() && startOp == ps.op && startInput == 0) via += LiftSpawnTests(eb, startOp);   // v0.21.264
 #endif
 #if ME_GAME == 1
         if (heldSpawner && heldOp->conv) {   // v0.21.277: a story talk held while the host is in the Mako: let the host's run through
@@ -2328,10 +2423,10 @@ UObject* PortScenes::ResolveActor(const Bind& b, const std::vector<UObject*>& us
 #endif
     UObject* nearest = nullptr;
     float best = 1500.0f;
+    ClassScan ofClass(cls ? cls : eb.FindClass("Actor"));   // v0.21.364
     for (int i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o)) continue;
-        if (cls ? !eb.IsA(o, cls) : !eb.IsA(o, "Actor")) continue;
+        if (!o || !ofClass.Is(o) || eb.IsPendingKill(o)) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
         if (std::find(used.begin(), used.end(), o) != used.end()) continue;
 #if ME_GAME == 1
@@ -2390,6 +2485,8 @@ int PortScenes::ApplyBindings(UObject* op, std::vector<Bind>& binds) {
             float d = 0;
             UObject* a = ResolveActor(*open[k].b, used, &d);
             if (a && d < pickDist) { pickDist = d; pick = k; pickActor = a; }
+            // v0.21.364 (me1-qa 004220: 511 ms in one frame as Eden Prime's ambush began: 6 groups, 21 walks over every object): nothing is nearer than this
+            if (pickActor && pickDist <= 0.0f) break;
         }
         if (!pickActor) {
             for (const Slot& s : open) missing += (missing.empty() ? "" : ", ") + s.b->group;
@@ -3023,6 +3120,42 @@ int PortScenes::ReleaseFromLoops(APawn* pawn, std::string* names) {
     }
 #endif
     return n;
+}
+
+// S1, measuring only: once a second, where each cutscene that plays here is. Both copies on one PC share the clock, so the two logs give
+// how far apart the screens are (docs/COORDINATOR/LESSONS_other_mod_2026-12-26.md)
+void PortScenes::ScenePosTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_scenePosEpoch != eb.WorldEpoch()) { m_scenePosEpoch = eb.WorldEpoch(); m_scenePos.clear(); }
+    for (size_t i = 0; i < m_scenePos.size();) {   // every poll: the end's time
+        ScenePos& s = m_scenePos[i];
+        const Op* o = FindOp(s.op);
+        const bool gone = !o || !Alive(*o);
+        if (!gone && (Field<uint32_t>(s.op, Interp_Flags) & Interp_bIsPlaying)) { s.pos = Field<float>(s.op, Interp_Position); ++i; continue; }
+        char b[80];
+        snprintf(b, sizeof b, " ended at %.3f s%s", gone ? s.pos : Field<float>(s.op, Interp_Position), gone ? " (its level went)" : "");
+        Log("PortScenes: scene position: " + s.path + b);
+        m_scenePos.erase(m_scenePos.begin() + i);
+    }
+    if (now < m_scenePosMs || m_scenePosLogs >= 2000) return;
+    m_scenePosMs = now + 1000.0;
+    for (auto& o : m_ops) {
+        if (!o.interp || o.toggle || !Alive(o)) continue;
+        if ((Field<uint32_t>(o.op, Interp_Flags) & (Interp_bIsPlaying | Interp_bLooping)) != Interp_bIsPlaying || !IsCinematic(o)) continue;
+        char b[80];
+        UObject* data = InterpDataOf(o.op);
+        snprintf(b, sizeof b, " at %.3f of %.1f s, rate %.2f", Field<float>(o.op, Interp_Position),
+                 data && eb.IsLiveObject(data) ? Field<float>(data, InterpData_InterpLength) : 0.0f, Field<float>(o.op, Interp_PlayRate));
+        ScenePos* s = nullptr;
+        for (ScenePos& k : m_scenePos) if (k.op == o.op) s = &k;
+        if (!s) {
+            if (m_scenePos.size() >= 16) continue;
+            m_scenePos.push_back({ o.op, eb.FullPath(o.op, 12), 0.0f });
+            s = &m_scenePos.back();
+        }
+        Log("PortScenes: scene position: " + s->path + b);
+        if (++m_scenePosLogs >= 2000) return;
+    }
 }
 
 bool PortScenes::OurSceneLeads(std::string* name, float* position) {

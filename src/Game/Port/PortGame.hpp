@@ -124,6 +124,9 @@ struct LootInfo {
     bool targetable = false;
 };
 bool ReadLoot(UObject* module, LootInfo& out);
+#if ME_GAME == 1
+void ForgetLoot(UObject* module);   // v0.21.372: a container seen for the first time: nothing remembered from an earlier one at its address
+#endif
 const char* LootTypeName(int type);
 bool TakeLoot(UObject* module, APawn* user);   // host: the game's own award (OnUsed)
 bool HideLoot(UObject* module);                 // a copy taken elsewhere: empty and unselectable (SetTargetable(false))
@@ -476,6 +479,9 @@ bool PlotSetFloat(int index, float value);
 // Fire a SequenceEvent the way the game does (CheckActivate with the event's originator and instigator), on the given
 // output links (none = the event's own choice).
 bool ActivateEvent(UObject* seqEvent, AActor* originator, AActor* instigator, int32_t* indices, int count);
+#if ME_GAME == 1
+bool TouchLeftOut(UObject* seqEvent);   // v0.21.372: a touch ActivateEvent only tests, on purpose (it hands on its Instigator)
+#endif
 
 // ---- Saves -------------------------------------------------------------------------------------------------------
 // A client may not save while connected (its world mirrors the host's). on: called every tick while connected (the game

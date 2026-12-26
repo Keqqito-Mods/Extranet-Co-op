@@ -69,6 +69,11 @@ private:
     double m_lastPollMs = 0;
     uint64_t m_resyncEpoch = 0;          // client: the world we asked a resync for
     int m_applied = 0, m_sent = 0;
+    struct Behind { PlotDeltaPacket pkt; double ms, clearMs; };   // v0.21.370: host values waiting for events that came before them
+    std::vector<Behind> m_behind;
+    int m_behindLogs = 0;
+    void TakeDelta(const PlotDeltaPacket& p);
+    void BehindTick(double now, bool all);
     // v0.20.104: the launch hold (client)
     bool m_holding = false;
     double m_holdSinceMs = 0, m_holdCineMs = 0, m_holdCheckMs = 0;

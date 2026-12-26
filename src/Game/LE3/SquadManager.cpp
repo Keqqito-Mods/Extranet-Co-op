@@ -1,3 +1,4 @@
+#include "ClassScan.hpp"
 #include "SquadManager.hpp"
 #include "LootSync.hpp"
 #include "Gamepad.hpp"
@@ -190,6 +191,7 @@ void SquadManager::OnSessionEnded() {
     }
     m_hostMedigel = -1;
     m_bleedOutTenths = 0;
+    m_myVitals = PlayerVitalsEntry{};            // v0.21.183: down as the session ended
 }
 
 void SquadManager::OnPlayerJoined(uint8_t slot) {
@@ -1634,9 +1636,10 @@ void SquadManager::ReticleTick(double now) {
         m_reticles.clear();
         UClass* cls = eb.FindClass("SFXGUI_WeaponReticleBase");
         TArray<UObject*>* objs = eb.GObjects();
+        ClassScan is(cls);   // v0.21.189
         for (int i = 0; cls && objs && objs->Data && i < objs->Count && m_reticles.size() < 8; ++i) {
             UObject* o = objs->Data[i];
-            if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) m_reticles.push_back(o);
+            if (o && is.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) m_reticles.push_back(o);
         }
     }
     for (UObject* r : m_reticles) {
@@ -3480,13 +3483,24 @@ void SquadManager::HandleRoster(const SquadRosterResponsePacket& p) {
 // ---------------------------------------------------------------------------
 // Vitals (host-authoritative health of every player's pawn)
 // ---------------------------------------------------------------------------
+// v0.21.183 (me3-qa 004186, 004188: 'RUNT (2) DOWN' on the host's screen in the arena's lobby): a player down when its squadmate goes with
+// its level got no further entry, so it stayed down on every screen, also for itself: the next host scene's end put its input lock back.
+bool SquadManager::DropGoneDown(uint8_t slot, double now) {
+    if (!m_haveVitals[slot] || !m_allVitals[slot].downed || now - m_vitalsMs[slot] < kDownGoneMs) return false;
+    m_haveVitals[slot] = false;
+    m_allVitals[slot] = PlayerVitalsEntry{};
+    m_loggedDowned[slot] = false;
+    Log("SquadManager: Player " + std::to_string(slot + 1) + " was down when its squadmate left this world; not down any more");
+    return true;
+}
+
 void SquadManager::BroadcastVitals() {
     EngineBridge& eb = EngineBridge::Get();
     PlayerVitalsPacket p{};
     for (uint8_t s = 0; s < kMaxPlayers; ++s) {
         if (s != 0 && (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s))) continue;
         APawn* pawn = (s == 0 && NetManager::Get().IsHost()) ? HostShepardBody() : PawnForSlot(s);   // v0.21.89: not the gun
-        if (!pawn) continue;
+        if (!pawn) { if (s != 0) DropGoneDown(s, EngineBridge::NowMs()); continue; }   // v0.21.183
         PlayerVitalsEntry& e = p.entries[p.count++];
         e.playerIndex = s;
         e.health = eb.GetHealth(pawn);
@@ -3496,6 +3510,7 @@ void SquadManager::BroadcastVitals() {
         e.downed = (eb.IsDownOrDead(pawn) || (s == 0 && m_hostDowned)) ? 1 : 0;
         m_allVitals[s] = e;
         m_haveVitals[s] = true;
+        m_vitalsMs[s] = EngineBridge::NowMs();
         if ((e.downed != 0) != m_loggedDowned[s]) {
             m_loggedDowned[s] = e.downed != 0;
             Log("SquadManager: Player " + std::to_string(s + 1) + "'s " + eb.NameWithNumber(pawn) +
@@ -3521,7 +3536,7 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
     MirrorMedigel();
     for (uint8_t i = 0; i < p.count && i < kMaxPlayers; ++i) {
         const PlayerVitalsEntry& e = p.entries[i];
-        if (e.playerIndex < kMaxPlayers) { m_allVitals[e.playerIndex] = e; m_haveVitals[e.playerIndex] = true; }
+        if (e.playerIndex < kMaxPlayers) { m_allVitals[e.playerIndex] = e; m_haveVitals[e.playerIndex] = true; m_vitalsMs[e.playerIndex] = EngineBridge::NowMs(); }
         if (e.playerIndex == 0) {
             const bool wasDown = m_hostVitals.downed != 0, wasDead = HostShepardDead();
             m_hostVitals = e;
@@ -3589,6 +3604,11 @@ void SquadManager::ApplyVitals(const PlayerVitalsPacket& p) {
             eb.SetInputLocked(false);
             GameState::Get().SetStatus("You have been revived.");
         }
+    }
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {      // v0.21.183: the slots this packet no longer has
+        if (!DropGoneDown(s, EngineBridge::NowMs()) || s != me) continue;
+        m_myVitals = PlayerVitalsEntry{};
+        if (eb.InputLockedByUs() && !ShouldLockInput() && !WorldSync::Get().HostInCinematic()) eb.SetInputLocked(false);
     }
 }
 

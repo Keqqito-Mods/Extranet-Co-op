@@ -1,3 +1,4 @@
+#include "ClassScan.hpp"
 #include "HotbarSync.hpp"
 
 #include <cstring>
@@ -27,9 +28,10 @@ UObject* HotbarSync::FindPowerWheel() {
     m_wheel = nullptr;
     UClass* cls = eb.FindClass("SFXSFHandler_PCPowerWheel");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan is(cls);   // v0.21.189
     for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_wheel = o; break; }
+        if (o && is.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_wheel = o; break; }
     }
     return m_wheel;
 }

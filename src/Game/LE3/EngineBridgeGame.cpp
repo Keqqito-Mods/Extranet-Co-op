@@ -14,6 +14,7 @@
 #include "EngineHook.hpp"
 #include "GameState.hpp"
 #include "CombatSync.hpp"
+#include "CoopHud.hpp"
 #include "CoopRegen.hpp"
 #include "CutsceneWatch.hpp"
 #include "KismetSync.hpp"
@@ -489,6 +490,14 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         static int s_logs = 0;
         if (s_logs++ < 20) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (the arena's squad record is the host's; our chain goes on)");
         return false;
+    }
+    // v0.21.183 (me3-qa 004192: the client stood in an empty arena for 8 minutes while the host had the game's "Challenge Failed: Try
+    // Again or Accept the Loss" box open): that box is the loader level's only ShowMessage op (dump BioD_CitSim_Loader #5439). A timed
+    // line, not a "..." wait: a wait would stay up until the map changes, and a second try stays on this map.
+    if (NetManager::Get().IsHost() && NetManager::Get().IsActive() && isOp("BioSeqAct_ShowMessage") &&
+        FullPath(op, 10) == "BioD_CitSim_Loader.TheWorld.PersistentLevel.Main_Sequence.BioSeqAct_ShowMessage_0") {
+        Log("EngineBridge: the arena's 'Challenge Failed' box opens here; told the clients");
+        CoopHud::Get().SendChat("[co-op] The match is lost. The host chooses: try again or accept the loss.", false);
     }
     // v0.18.92 (docs/LE3/WORKLIST_2026-11-07_census.md C1): a client reports every health/shield drop on a host enemy's copy
     // as its own damage, so a Kismet damage or health op run here too went to the host on top of the host's own (one extra

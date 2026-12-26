@@ -102,6 +102,10 @@ private:
     // Host
     void HostTick(double now);
     void SendSnapshot(double now);
+    void SendMoves(double now);                              // v0.21.198 (C1)
+    void SendEntries(const std::vector<EnemySnapshotEntry>& entries, double now);
+    std::unordered_map<uint32_t, EnemySnapshotEntry> m_sentEntries;   // the last snapshot's, by id
+    double m_lastMovesMs = 0;
     // v0.6.0 enemy scaling (host): each hostile enemy's max health once; the AI damage multiplier.
     void ScaleEnemyHealth(APawn* pawn);
     void ApplyDamageScale();
@@ -219,6 +223,9 @@ private:
     std::unordered_map<uint32_t, int32_t> m_enemyShotCount;   // v0.17.0 (P3.3, host): last ShotCount per enemy id
     uint32_t m_latestSnapshotSeq = 0;
     double m_firstSnapshotMs = 0;
+    InterpMeter m_c1;                                     // v0.21.197 (C1, measuring only)
+    std::unordered_set<uint32_t> m_c1Ids;
+    double m_c1SinceMs = 0;
     std::unordered_set<APawn*> m_puppets;                 // AI disabled + Min1Health
     std::unordered_set<APawn*> m_hidden;                  // orphans
     std::unordered_map<APawn*, uint32_t> m_targetSave;    // v0.18.0 (P3.2): hidden orphans' selection flags, restored when shown

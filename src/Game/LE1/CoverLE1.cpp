@@ -543,8 +543,10 @@ std::unordered_map<APawn*, CopyAim> s_aims;
 // v0.21.232 (K2, me1-qa 002795 + the image: SdkLayout RVA_BlendByAim*): a henchman tree's gun-aim node takes its pitch from the AI's
 // target or the pawn's own Rotation (always 0 on a copy), and its TickAnim weighs the Up/Down rows from m_fPitch right after that
 // update. The update is hooked (MinHook, once a live node's vtable[99] and the call in it are seen to match the image): right after the
-// game's own update, a node HoldAim marked this tick gets the sender's pitch back, so the game's own weights tilt the gun. Enabled
-// only while HoldAim marks nodes (2 s), disabled again otherwise; DllMain's MH_DisableHook(MH_ALL_HOOKS) takes it out on an unload.
+// game's own update, a node HoldAim marked this tick gets the sender's pitch back, so the game's own weights tilt the gun.
+// v0.21.368 (E4258-1, me1-qa 004258): placed once, at the first mark, and left on: every MH_EnableHook/MH_DisableHook freezes the game's
+// threads and stopped the picture for about 0.1 s. Without a mark of the last 250 ms the detour changes nothing. DllMain's
+// MH_DisableHook(MH_ALL_HOOKS) takes it out on an unload.
 // The detour makes no engine call: it reads our marks and writes one float of the node it was called for.
 struct AimMark { std::atomic<UObject*> node{ nullptr }; std::atomic<float> pitch{ 0.0f }; std::atomic<uint64_t> at{ 0 }; };
 constexpr int kAimMarks = 16;
@@ -553,7 +555,7 @@ AimMark s_aimMarks[kAimMarks];
 using AimUpdateFn = void (*)(UObject*, float);
 AimUpdateFn s_aimOrig = nullptr;
 void* s_aimTarget = nullptr;
-bool s_aimHookTried = false, s_aimHookOn = false;
+bool s_aimHookTried = false, s_aimMarking = false;
 double s_aimMarkedMs = 0;
 std::atomic<int> s_aimCalls{ 0 }, s_aimSet{ 0 };
 void AimUpdateDetour(UObject* node, float dt) {
@@ -568,12 +570,10 @@ void AimUpdateDetour(UObject* node, float dt) {
         return;
     }
 }
-void SetAimHookOn(bool on) {
-    if (!s_aimTarget || on == s_aimHookOn) return;
-    const MH_STATUS st = on ? MH_EnableHook(s_aimTarget) : MH_DisableHook(s_aimTarget);
-    if (st == MH_OK) s_aimHookOn = on;
-    Log(std::string("CoverLE1: aim pitch hook ") + (on ? "enabled" : "disabled") + (st == MH_OK ? "" : " FAILED " + std::to_string(st)) +
-        " (" + std::to_string(s_aimCalls.load()) + " updates, " + std::to_string(s_aimSet.load()) + " with our pitch so far)");
+void SetAimMarking(bool on) {   // the log only
+    if (on == s_aimMarking) return;
+    s_aimMarking = on;
+    Log(std::string("CoverLE1: aim pitch hook ") + (on ? "in use" : "idle") + " (" + std::to_string(s_aimCalls.load()) + " updates, " + std::to_string(s_aimSet.load()) + " with our pitch so far)");
 }
 void TryAimHook(UObject* node) {
     s_aimHookTried = true;   // one try per game run
@@ -587,11 +587,14 @@ void TryAimHook(UObject* node) {
     else if (IsBadReadPtr(call, 5) || call[0] != 0xE8 || reinterpret_cast<uintptr_t>(call + 5) + static_cast<intptr_t>(*reinterpret_cast<const int32_t*>(call + 1)) != exe + RVA_BlendByAimUpdateAim) why = "TickAnim doesn't call the aim update there";
     else if (IsBadReadPtr(fn, sizeof kPrologue) || memcmp(fn, kPrologue, sizeof kPrologue) != 0) why = "the aim update's first bytes differ";
     if (!why.empty()) { Log("CoverLE1: aim pitch hook not placed: " + why + "; squadmate copies aim level as before"); return; }
-    const MH_STATUS st = MH_CreateHook(const_cast<uint8_t*>(fn), reinterpret_cast<void*>(&AimUpdateDetour), reinterpret_cast<void**>(&s_aimOrig));
+    MH_STATUS st = MH_CreateHook(const_cast<uint8_t*>(fn), reinterpret_cast<void*>(&AimUpdateDetour), reinterpret_cast<void**>(&s_aimOrig));
+    const bool created = st == MH_OK;
+    if (created) st = MH_EnableHook(const_cast<uint8_t*>(fn));
+    if (created && st != MH_OK) MH_RemoveHook(const_cast<uint8_t*>(fn));
     if (st == MH_OK) s_aimTarget = const_cast<uint8_t*>(fn); else s_aimOrig = nullptr;
     char line[160];
     snprintf(line, sizeof line, "CoverLE1: aim pitch hook of BioAnimNodeBlendByAim's aim update (image +0x%llx): %s",
-             static_cast<unsigned long long>(RVA_BlendByAimUpdateAim), st == MH_OK ? "created" : ("FAILED " + std::to_string(st)).c_str());
+             static_cast<unsigned long long>(RVA_BlendByAimUpdateAim), st == MH_OK ? "in place" : ("FAILED " + std::to_string(st)).c_str());
     Log(line);
 }
 void MarkAimPitch(UObject* node, float pitch) {
@@ -604,10 +607,10 @@ void MarkAimPitch(UObject* node, float pitch) {
     if (!slot) return;
     slot->node.store(node, std::memory_order_relaxed); slot->pitch.store(pitch, std::memory_order_relaxed); slot->at.store(t, std::memory_order_relaxed);
     s_aimMarkedMs = EngineBridge::NowMs();
-    SetAimHookOn(true);
+    SetAimMarking(true);
 }
-void AimHookTick(double now) {   // from Tick: off again 2 s after the last mark
-    if (s_aimHookOn && now - s_aimMarkedMs > 2000.0) SetAimHookOn(false);
+void AimHookTick(double now) {   // from Tick: idle 2 s after the last mark
+    if (s_aimMarking && now - s_aimMarkedMs > 2000.0) SetAimMarking(false);
 }
 
 void HoldAim(APawn* copy) {

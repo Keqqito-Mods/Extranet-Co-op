@@ -83,6 +83,9 @@ void PortLoot::Scan() {
         UObject* o = objs->Data[i];
         if (!o || eb.ClassOf(o) != cls || eb.IsPendingKill(o)) continue;
         if (std::any_of(m_pickups.begin(), m_pickups.end(), [&](const Pickup& p) { return p.module == o && p.gobjIndex == i; })) continue;
+#if ME_GAME == 1
+        PortGame::ForgetLoot(o);   // v0.21.372
+#endif
         PortGame::LootInfo li;
         if (!PortGame::ReadLoot(o, li)) continue;          // the class default and orphans have no owner
         Pickup p;
@@ -168,6 +171,35 @@ void PortLoot::Poll(double now) {
         p.lastPercent = li.percent;
         if (before <= 0 || li.percent > 0) continue;
         // It just emptied here.
+        // v0.21.371 (me1-qa E4286-2, 004286: 0.5 s after a goto the host's five containers of rooms just unloaded read empty and went out as
+        // its takes; the clients' stayed empty, the host's came back full): not a take while its level isn't shown; looked at again next poll
+        const std::string path = eb.FullPath(li.owner, 12);
+        const std::string level = path.substr(0, path.find('.'));
+        const int st = eb.StreamingLevelState(level);
+        if (st == 0 || st == 1) {
+            p.lastPercent = before;
+            if (!p.levelLogged && m_logs < kMaxLogs) {
+                ++m_logs;
+                p.levelLogged = true;
+                Log("PortLoot: " + p.name + " (" + PortGame::LootTypeName(p.type) + ") reads empty with its level " + level +
+                    (st == 0 ? " not loaded" : " not shown") + ": not a take (hash " + std::to_string(p.hash) + ")");
+            }
+            continue;
+        }
+#if ME_GAME == 1
+        if (net.IsHost() && !p.announced) {
+            APawn* me = eb.PlayerPawn();
+            const float d = me ? Dist(eb.Location(me), p.at) : -1.0f;
+            if (me && d > kReach) {
+                if (m_logs < kMaxLogs) {
+                    ++m_logs;
+                    Log("PortLoot: " + p.name + " (" + PortGame::LootTypeName(p.type) + ") reads empty here with our " + eb.NameWithNumber(me) + " " +
+                        std::to_string(static_cast<int>(d)) + " units away: not a take of ours, the clients aren't told (hash " + std::to_string(p.hash) + ")");
+                }
+                continue;
+            }
+        }
+#endif
         if (net.IsHost()) {
             if (!p.announced) Announce(p, 0);
         } else if (!p.hostSaidTaken && !p.asked) {

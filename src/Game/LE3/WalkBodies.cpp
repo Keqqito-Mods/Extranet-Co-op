@@ -12,6 +12,7 @@
 #include "Network/NetManager.hpp"
 #include "Util/Validation.hpp"
 #include "GameState.hpp"
+#include "ClassScan.hpp"
 #include "CutsceneWatch.hpp"
 #include "KismetSync.hpp"
 #include "SquadManager.hpp"
@@ -28,6 +29,24 @@ static constexpr double kRetryMs = 20000.0;
 static std::string Lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+// v0.21.196 (me3-qa 004257: a new body took 90 ms of a frame beside the game's own package load): the loaded AnimSet whose name comes first
+// in `names` (lower case), in one pass; it was one pass over all objects for each name.
+static UObject* FindAnimSet(const std::vector<const char*>& names) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* setClass = eb.FindClass("AnimSet");
+    TArray<UObject*>* objs = eb.GObjects();
+    UObject* best = nullptr;
+    size_t rank = names.size();
+    ClassScan sets(setClass);
+    for (int32_t i = 0; setClass && objs && objs->Data && i < objs->Count && rank > 0; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !sets.Is(o) || eb.IsPendingKill(o)) continue;
+        const std::string name = Lower(eb.Name(o));
+        for (size_t n = 0; n < rank; ++n) if (name == names[n]) { rank = n; best = o; break; }
+    }
+    return best;
 }
 
 static bool IsNormandyMap(const std::string& map) { return Lower(map).rfind("biop_nor", 0) == 0; }
@@ -69,9 +88,10 @@ void WalkBodies::BodyDoorsTick(double now, bool active) {
         m_doorList.clear();
         UClass* door = eb.FindClass("SFXDoor");
         TArray<UObject*>* objs = eb.GObjects();
+        ClassScan doors(door);   // v0.21.196
         for (int32_t i = 0; door && objs && objs->Data && i < objs->Count && m_doorList.size() < 256; ++i) {
             UObject* o = objs->Data[i];
-            if (o && eb.IsA(o, door) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) m_doorList.push_back(o);
+            if (o && doors.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) m_doorList.push_back(o);
         }
     }
     std::vector<FVector> bodies;
@@ -323,9 +343,10 @@ bool WalkBodies::s_sceneMirror = true;
 static UObject* PlayingInterpWith(EngineBridge& eb, UObject* actor) {
     UClass* interpCls = eb.FindClass("SeqAct_Interp");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan interps(interpCls);   // v0.21.196
     for (int32_t i = 0; interpCls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* op = objs->Data[i];
-        if (!op || !eb.IsA(op, interpCls) || eb.IsPendingKill(op)) continue;
+        if (!op || !interps.Is(op) || eb.IsPendingKill(op)) continue;
         if (!(Field<uint32_t>(op, Interp_Flags) & Interp_bIsPlaying)) continue;
         auto& groups = Field<TArray<UObject*>>(op, Interp_GroupInst);
         for (int k = 0; groups.Data && k < std::min(groups.Count, 64); ++k) {
@@ -685,10 +706,11 @@ static UObject* FindSetFor(EngineBridge& eb, const std::string& setName, const s
         }
         return false;
     };
+    ClassScan sets(setCls);   // v0.21.196
     for (int pass = 0; pass < 2; ++pass)
         for (int32_t i = 0; setCls && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
-            if (!o || !eb.IsA(o, setCls) || eb.IsPendingKill(o)) continue;
+            if (!o || !sets.Is(o) || eb.IsPendingKill(o)) continue;
             if (pass == 0 && eb.Name(o) != setName) continue;
             if (holds(o)) return o;
         }
@@ -987,9 +1009,10 @@ AActor* WalkBodies::SpawnSquadCopy(const char* tag, const FVector& at, const FRo
     if (!actorClass || !objs) return nullptr;
     const std::string want = Lower(tag);
     AActor* src = nullptr;
+    ClassScan actors(actorClass);   // v0.21.196
     for (int32_t i = 0; i < objs->Count && !src; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, actorClass) || eb.IsPendingKill(o) || IsOurBody(o)) continue;
+        if (!o || !actors.Is(o) || eb.IsPendingKill(o) || IsOurBody(o)) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0 || Field<UObject*>(o, Actor_WorldInfo) == nullptr) continue;
         if (Lower(eb.FNameToString(eb.TagOf(static_cast<AActor*>(o)))) == want) src = static_cast<AActor*>(o);
     }
@@ -1183,24 +1206,11 @@ void WalkBodies::SetupShepardSlotAnims(Body& b) {
         std::vector<const char*> wanted;
         if (female) wanted = { "my_dyn_hmf_ex_pistol", "g_dyn_hmf_ex_pistol", "hmf_ex_pistol" };
         for (const char* w : { "my_dyn_hmm_ex_pistol", "g_dyn_hmm_ex_pistol", "hmm_ex_pistol" }) wanted.push_back(w);
-        UClass* setClass = eb.FindClass("AnimSet");
-        TArray<UObject*>* objs = eb.GObjects();
-        UObject* pick = nullptr;
-        for (const char* w : wanted) {
-            for (int32_t i = 0; objs && setClass && i < objs->Count && !pick; ++i) {
-                UObject* o = objs->Data[i];
-                if (o && eb.IsA(o, setClass) && !eb.IsPendingKill(o) && Lower(eb.Name(o)) == w) pick = o;
-            }
-            if (pick) break;
-        }
+        UObject* pick = FindAnimSet(wanted);
         if (pick) {
             // v0.18.15 (L4.2; dump findings §2): a female set goes over the male one, whose EX_Idle it lacks
             if (female && Lower(eb.Name(pick)).find("hmf") != std::string::npos) {
-                UObject* male = nullptr;
-                for (int32_t i = 0; objs && setClass && i < objs->Count && !male; ++i) {
-                    UObject* o = objs->Data[i];
-                    if (o && eb.IsA(o, setClass) && !eb.IsPendingKill(o) && Lower(eb.Name(o)) == "my_dyn_hmm_ex_pistol") male = o;
-                }
+                UObject* male = FindAnimSet({ "my_dyn_hmm_ex_pistol" });
                 if (male) { Parms::AddAnimSet m{ male }; eb.Call(copy, "AddAnimSet", "BioPawn", &m); }
             }
             Parms::AddAnimSet a{ pick };
@@ -1305,18 +1315,9 @@ void WalkBodies::SetupStuntAnims(Body& b) {
         std::vector<const char*> wanted;
         if (female) wanted = { "my_dyn_hmf_ex_pistol", "g_dyn_hmf_ex_pistol", "hmf_ex_pistol" };
         for (const char* w : { "my_dyn_hmm_ex_pistol", "g_dyn_hmm_ex_pistol", "hmm_ex_pistol" }) wanted.push_back(w);
-        UClass* setClass = eb.FindClass("AnimSet");
         TArray<UObject*>* objs = eb.GObjects();
         UObject* pick = nullptr;
-        auto findSet = [&](const std::vector<const char*>& names) {
-            for (const char* w : names) {
-                for (int32_t i = 0; objs && setClass && i < objs->Count && !pick; ++i) {
-                    UObject* o = objs->Data[i];
-                    if (o && eb.IsA(o, setClass) && !eb.IsPendingKill(o) && Lower(eb.Name(o)) == w) pick = o;
-                }
-                if (pick) break;
-            }
-        };
+        auto findSet = [&](const std::vector<const char*>& names) { if (!pick) pick = FindAnimSet(names); };
         // v0.18.2 (Cowork Y5: Liara walked with the male set, more visible now that a player is the body): no female set is
         // loaded on the ship. The squadmate explore packages carry biog_hmf_ex_a.HMF_EX_Pistol (a forced export), so load one
         // once with the game's own SFXGame.LoadPackage (a DynamicLoadObject of a missing object loads nothing: 000068).
@@ -1331,9 +1332,10 @@ void WalkBodies::SetupStuntAnims(Body& b) {
                 const char* pkg = id == SquadmateID::Tali ? "BioH_Tali_00_Explore" : id == SquadmateID::EDI ? "BioH_EDI_00_Explore" : "BioH_Liara_00_Explore";
                 UObject* game = nullptr;                     // static native: any SFXGame object will do, the class default too
                 UClass* gameClass = eb.FindClass("SFXGame");
+                ClassScan games(gameClass);   // v0.21.196
                 for (int32_t i = 0; objs && gameClass && i < objs->Count; ++i) {
                     UObject* o = objs->Data[i];
-                    if (!o || !eb.IsA(o, gameClass) || eb.IsPendingKill(o)) continue;
+                    if (!o || !games.Is(o) || eb.IsPendingKill(o)) continue;
                     game = o;
                     if (strncmp(eb.Name(o), "Default__", 9) != 0) break;   // prefer the live game info
                 }
@@ -1344,7 +1346,6 @@ void WalkBodies::SetupStuntAnims(Body& b) {
                 Parms::LoadPackageParms p{ { buf.data(), static_cast<int32_t>(buf.size()), static_cast<int32_t>(buf.size()) } };
                 const double t0 = EngineBridge::NowMs();
                 const bool called = game && eb.Call(game, "LoadPackage", "SFXGame", &p);
-                objs = eb.GObjects();
                 findSet({ "hmf_ex_pistol" });
                 m_femaleSetFound = pick != nullptr;
                 Log(std::string("WalkBodies: SFXGame.LoadPackage(") + pkg + ") for the female walk set (" +
@@ -1365,14 +1366,7 @@ void WalkBodies::SetupStuntAnims(Body& b) {
             return false;
         };
         if (pick && female && Lower(eb.Name(pick)).find("hmf") != std::string::npos) {
-            UObject* male = nullptr;
-            for (const char* w : { "my_dyn_hmm_ex_pistol", "g_dyn_hmm_ex_pistol", "hmm_ex_pistol" }) {
-                for (int32_t i = 0; objs && setClass && i < objs->Count && !male; ++i) {
-                    UObject* o = objs->Data[i];
-                    if (o && eb.IsA(o, setClass) && !eb.IsPendingKill(o) && Lower(eb.Name(o)) == w) male = o;
-                }
-                if (male) break;
-            }
+            UObject* male = FindAnimSet({ "my_dyn_hmm_ex_pistol", "g_dyn_hmm_ex_pistol", "hmm_ex_pistol" });
             if (male && !inSets(male) && sets.Data && sets.Count + 1 < sets.Max) {
                 sets.Data[sets.Count++] = male;
                 Log("WalkBodies: " + eb.NameWithNumber(b.actor) + ": " + eb.Name(male) + " under the female set (its EX_Idle)");

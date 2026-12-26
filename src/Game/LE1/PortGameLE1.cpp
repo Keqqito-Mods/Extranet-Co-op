@@ -1,6 +1,7 @@
 // v0.19.0: Mass Effect's (ME1) answers to the port modules (src/Game/Port/PortGame.hpp). Values and calls come from the
 // LE1 SDK and the Stage 1 probe results (docs/RESEARCH_LE1.md, TESTING.md "ME1").
 #include "PortGame.hpp"
+#include "ClassScan.hpp"
 
 #include <unordered_map>
 #include <cmath>
@@ -351,9 +352,10 @@ static bool JoinHostileLE1(APawn* pawn, std::string& how) {
     UObject* was = Field<UObject*>(beh, EpicBehavior_Squad);
     UObject* best = nullptr;
     int bestScore = -1;
+    ClassScan squads(cls);   // v0.21.365
     for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || o == was || !eb.IsA(o, cls) || eb.IsPendingKill(o) || eb.IsA(o, "BioPlayerSquad") || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || o == was || !squads.Is(o) || eb.IsPendingKill(o) || eb.IsA(o, "BioPlayerSquad") || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != wi) continue;
         UObject* faction = Field<UObject*>(o, BioBaseSquad_SquadFaction);
         if (!faction || !eb.IsLiveObject(faction) || strncmp(eb.Name(faction), "BioFaction_Hostile", 18) != 0) continue;
@@ -812,9 +814,11 @@ static std::string ContainerText(UObject* inv) {
 
 const char* LootClassName() { return "BioArtPlaceableBehavior"; }
 
+static std::map<UObject*, double>& LootMost() { static std::map<UObject*, double> m; return m; }
+void ForgetLoot(UObject* module) { LootMost().erase(module); }
 bool ReadLoot(UObject* module, LootInfo& out) {
     static uint64_t s_epoch = 0;
-    static std::map<UObject*, double> s_most;   // the most each container held in this world (a lower amount = something taken)
+    std::map<UObject*, double>& s_most = LootMost();   // the most each container held in this world (a lower amount = something taken)
     EngineBridge& eb = EngineBridge::Get();
     if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_most.clear(); }
     UObject* inv = ContainerInventory(module);
@@ -1721,9 +1725,10 @@ std::vector<DoorInfo> Doors() {
     UClass* cls = eb.FindClass("BioDoor");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs || !objs->Data) return out;
+    ClassScan doors(cls);   // v0.21.364 (me1-qa 004219: PortWorld up to 35-60 ms in one frame; this walk checked every object's memory)
     for (int i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        if (!o || !doors.Is(o) || eb.IsPendingKill(o)) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0 || Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
         UObject* beh = Field<UObject*>(o, ArtPlaceable_Behavior);
         if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioArtPlaceableBehavior")) continue;
@@ -1815,7 +1820,56 @@ bool PlotSetFloat(int index, float value) {
     return t && EngineBridge::Get().Call(t, "SetFloat", "BioGlobalVariableTable", &p);
 }
 
+// v0.21.369 (E4266-1, me1-qa 004266: the ambush's touch 'fired' on the client and started nothing): SeqEvent_Touch's own CheckActivate
+// (image +0x51a890) always calls the base one with bTest set: it says yes and runs nothing, so no replayed touch ever ran on a client. The
+// game runs a touch through CheckTouchActivate (+0x51b540: the Touched output) and CheckUnTouchActivate (+0x51b650: UnTouched, and Empty
+// when nobody is left; only for somebody in TouchedList, where the Touched call puts the instigator). bForceOverlapping (on by default)
+// asks that the instigator stands in the volume; the host's did, our copy may lag: lifted for the call.
+// Not for a touch that hands on who touched (me3-code's warning; 503 of ME1's 1557, docs/LE1/code_tools/touch_instigator.py): the host's
+// message doesn't say who, so ours would name our Shepard copy, and 29 levels' kill zones and crushing doors hurt that Instigator.
+bool g_le1TouchRun = true;   // probe touchrun 0|1
+static bool HandsOnInstigator(UObject* seqEvent) {
+    // v0.21.372: these two hand it to a SeqAct_Log and nothing else (the dump), so nobody is hurt by it; each has a scene behind it
+    const std::string path = EngineBridge::Get().FullPath(seqEvent, 12);
+    for (const char* logOnly : { "BIOA_ICE20_09_DSG.TheWorld.PersistentLevel.Main_Sequence.SeqEvent_Touch_0",
+                                 "BIOA_WAR20_05a_DSG.TheWorld.PersistentLevel.Main_Sequence.SeqEvent_Touch_1" })
+        if (_stricmp(path.c_str(), logOnly) == 0) return false;
+    auto& links = Field<TArray<uint8_t>>(seqEvent, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < links.Count; ++l) {
+        uint8_t* vl = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        if (Field<TArray<UObject*>>(vl, SeqVarLink_LinkedVariables).Count > 0 &&
+            _stricmp(EngineBridge::FStringToUtf8(Field<FStringRaw>(vl, SeqVarLink_LinkDesc)).c_str(), "Instigator") == 0) return true;
+    }
+    return false;
+}
+bool TouchLeftOut(UObject* seqEvent) { return g_le1TouchRun && HandsOnInstigator(seqEvent); }
+static bool RunTouch(UObject* seqEvent, AActor* originator, AActor* instigator, const int32_t* indices, int count) {
+    if (!originator || !instigator) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    bool in = count <= 0, out = false;
+    for (int i = 0; i < count; ++i) { in = in || indices[i] == 0; out = out || indices[i] == 1 || indices[i] == 2; }
+    if (in && out) {   // v0.21.370 (me2-code, 004273): one UnTouched run of the host's, its Touched ops run by another chain meanwhile
+        const auto& touched = Field<TArray<UObject*>>(seqEvent, SeqEventTouch_TouchedList);
+        for (int i = 0; touched.Data && i < touched.Count; ++i) if (touched.Data[i] == instigator) { in = false; break; }
+    }
+    uint32_t& flags = Field<uint32_t>(seqEvent, SeqEventTouch_Flags);
+    const uint32_t force = flags & SeqEventTouch_bForceOverlapping;
+    flags &= ~SeqEventTouch_bForceOverlapping;
+    const int32_t before = Field<int32_t>(seqEvent, SeqEvent_TriggerCount);
+    if (in) {
+        Parms::CheckTouchActivate p{ originator, instigator, 0, 0 };
+        eb.Call(seqEvent, "CheckTouchActivate", "SeqEvent_Touch", &p);
+    }
+    if (out) {
+        Parms::CheckTouchActivate p{ originator, instigator, 0, 0 };
+        eb.Call(seqEvent, "CheckUnTouchActivate", "SeqEvent_Touch", &p);
+    }
+    flags |= force;
+    return Field<int32_t>(seqEvent, SeqEvent_TriggerCount) > before;
+}
+
 bool ActivateEvent(UObject* seqEvent, AActor* originator, AActor* instigator, int32_t* indices, int count) {
+    if (g_le1TouchRun && EngineBridge::Get().IsA(seqEvent, "SeqEvent_Touch") && !HandsOnInstigator(seqEvent)) return RunTouch(seqEvent, originator, instigator, indices, count);
     Parms::CheckActivate p{};
     p.InOriginator = originator;
     p.InInstigator = instigator;

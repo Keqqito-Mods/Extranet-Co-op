@@ -156,7 +156,6 @@ if ($Package) {
     if ($Game -ne "LE3") { $folder = "ME$($Game.Substring(2))LE_Coop_Mod" }
     if ($Game -eq "LE1") { $verIndex = 1 }
     if ($Game -eq "LE2") { $verIndex = 2 }
-    if ($Game -eq "LE3") { & "$Root\scripts\known_issues.ps1" -Root $Root }   # v0.9.0: KNOWN_ISSUES.txt from TESTING.md (ME3)
     # v0.18.11 (WORKLIST_2026-10-23b F6): the squad menu's picture cache tool goes into ASI\ME3LECoop_TextureCache\ (never the
     # pictures themselves: each PC makes them from its own install)
     if ($Game -eq "LE3") {
@@ -179,7 +178,7 @@ if ($Package) {
     $archive = New-Object System.IO.Compression.ZipArchive($stream, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         # v0.11.0 (two-PC: Mod Manager refuses .asi files in its mod packages): ship a plain zip, no moddesc.ini.
-        Get-ChildItem -Path $src -Recurse -File | Where-Object { $_.Name -ne "moddesc.ini" } | ForEach-Object {
+        Get-ChildItem -Path $src -Recurse -File | Where-Object { $_.Name -ne "moddesc.ini" -and $_.Name -ne "KNOWN_ISSUES.txt" } | ForEach-Object {
             $rel = "$folder/" + $_.FullName.Substring($src.Length + 1).Replace('\', '/')
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal)
         }

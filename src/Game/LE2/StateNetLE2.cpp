@@ -29,6 +29,7 @@
 #include "PortStateNet.hpp"
 #include "StateNet.hpp"
 #include "StateNetLE2.hpp"
+#include "ClassScan.hpp"
 #include "SdkLayout.hpp"
 
 namespace ME3Coop {
@@ -156,11 +157,13 @@ void ScanPlaceables() {
     s_placeables.erase(std::remove_if(s_placeables.begin(), s_placeables.end(), [&](const Placeable& p) { return !eb.IsLiveAt(p.o, p.index); }),
                        s_placeables.end());
     size_t before = s_placeables.size();
+    ClassScan scan;   // v0.21.253: 1 a placeable, 2 a physics actor
+    auto kindOf = [&](const UObject* o) -> uint8_t { return phys && eb.IsA(o, phys) ? 2 : cls && eb.IsA(o, cls) ? 1 : 0; };
     for (int32_t i = 0; i < objs->Count && s_placeables.size() < 300; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o)) continue;
-        const bool isPhys = phys && eb.IsA(o, phys);
-        if (!isPhys && !(cls && eb.IsA(o, cls))) continue;
+        const uint8_t kind = o ? scan.Of(o, kindOf) : 0;
+        if (!kind || eb.IsPendingKill(o)) continue;
+        const bool isPhys = kind == 2;
         if (std::any_of(s_placeables.begin(), s_placeables.end(), [&](const Placeable& p) { return p.o == o && p.index == i; })) continue;
         if (isPhys ? !(Field<float>(o, BioPhysicsActor_Health) > 0.0f) : !Destructible(o, nullptr)) continue;   // the class defaults: no type, health 0
         if (eb.FullPath(o, 2).rfind("Default__", 0) == 0 || eb.NameWithNumber(o).rfind("Default__", 0) == 0) continue;

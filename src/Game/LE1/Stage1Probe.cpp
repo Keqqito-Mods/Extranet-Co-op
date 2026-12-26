@@ -32,6 +32,7 @@
 namespace ME3Coop {
 namespace ShotFxLE1 { void ResetAimLogs(); }   // v0.21.334
 namespace PortGame {   // v0.20.49 (SquadMenuLE1.cpp)
+extern bool g_le1TouchRun;   // PortGameLE1.cpp (v0.21.369)
 void ProbeGearLE1(APawn* pawn, const std::string& args);
 void ProbeModsLE1(APawn* pawn, const std::string& args);
 void ItemPicturesProbeLE1(APawn* pawn);   // v0.21.142 (J5 makers)
@@ -3860,6 +3861,10 @@ void Stage1Probe::Run(const std::string& line) {
         if (!arg.empty()) g_le1BodyMoveBits = std::atoi(arg.c_str());
         Log("Probe: bodymove " + std::to_string(g_le1BodyMoveBits) + " (1 desired max speed, 2 start snapshot, 4 acceleration 1500, "
             "8 acceleration 0, 16 PHYS_Walking at each move, 32 move start time counted, 64 moving through dips < 300 ms, 128 desired max speed = speed / GroundSpeed, 256 start snapshot = speed, 512 PHYS_None while moving, 2048 log what the tick left, 4096 a copy's DesiredRotation and AI controller yaw = the yaw we set, 8192 a copy's aim direction = the yaw we set, 16384 a copy's CombatTwitches held on idle, 32768 a copy's BlendByAim nodes held on yaw 0)");
+    }
+    else if (cmd == "touchrun") {   // v0.21.369 (E4266-1): 0 = a replayed touch only tests, as before
+        if (!arg.empty()) PortGame::g_le1TouchRun = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: touchrun ") + (PortGame::g_le1TouchRun ? "1 (the host's touch events run here)" : "0 (they only test, as up to v0.21.368)"));
     }
     else if (cmd == "talentpoints") TalentPoints(arg);   // v0.20.0 (Track 3 item 10)
     else if (cmd == "grantxp") GrantXP(arg);   // v0.21.268

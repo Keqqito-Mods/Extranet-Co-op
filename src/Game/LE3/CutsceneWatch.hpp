@@ -1,4 +1,5 @@
 #pragma once
+#include "Game/Common/SlotWatch.hpp"
 // CutsceneWatch (v0.15.0, first 3-player session problem 3: "cutscenes missing items and effects for clients").
 // The logs couldn't say why: clients don't log matinees. This logs, on the host and on clients, the same lines
 // so the two logs can be compared:
@@ -41,6 +42,10 @@ public:
     void ChainWontRun(UObject* evt, double now);
     // v0.21.102 (me3-qa 003245): an op we started here in the last withinMs (a host op start applied) that root's chain leads to
     UObject* StartedHereFrom(UObject* root, double now, double withinMs);
+    // v0.21.201 (E4292-1): what the host's run of root's chain also started on its way to `ran`: the other targets of the output links on
+    // that way (op, input), without those that ran or were started here already
+    std::vector<std::pair<UObject*, int32_t>> RestOfChain(UObject* root, UObject* ran, double now);
+    bool HostSceneBehind(UObject* root);   // v0.21.201: a cutscene start of the host's that root's chain leads to still waits here
     // v0.21.103 (me3-qa 003258/003263, Tuchanka wormsign radio): a host conversation op we started here in the last withinMs
     // that root's chain leads to (root itself not counted)
     UObject* HostTalkStartedFrom(UObject* root, double now, double withinMs);
@@ -89,6 +94,7 @@ public:
     static int DisableInputs(UObject* op);   // v0.18.15 (L1): sets bDisabled on every input link; returns how many
     // v0.21.160 (E3932-1): client: viewTarget is the camera of our copy of a host cutscene that started late here and still plays
     bool LateSceneCamera(UObject* viewTarget);
+    bool OwnSceneStillPlays() { return !LateSceneOver(); }   // v0.21.199: our late copy of a host cutscene
     bool AheadSceneHolds(UObject* pawn, double now);   // v0.21.170 (E3978-1): our scene ahead of the host's plays this body
     // v0.21.161 (E3934-1): client, mission: a cutscene of this level (a matinee with a director group, not looping) plays here or
     // ended in the last 1.5 s (the ops after it may still run); "" = of any level
@@ -138,7 +144,11 @@ private:
         double lastRunMs = 0;          // v0.18.0: when its ActivateCount last rose here
         bool dummyFire = false;        // v0.18.6 (T9): SFXSeqAct_DummyWeaponFire (scripted shots)
         bool flashlight = false;       // v0.18.8b (22c M4): SFXSeqAct_AttachWeaponFlashlight
+        uint32_t pathHash = 0;         // v0.21.202: Fnv1a32 of its path when last made (0 = never), only to look host starts up
+        double pathHashMs = 0;
     };
+    static constexpr double kPathHashMs = 5000.0;       // v0.21.202: a kept hash is made anew after this long, while starts wait
+    void FindWaitingStarts(double now);                 // v0.21.202 (E4307-1): the ops of all starts that have none yet, in one pass
     // v0.21.160: our latest copy of a host cutscene that started at least kLateSceneMs after the host's start came
     struct LateScene { UObject* op = nullptr; uint32_t hash = 0; uint64_t epoch = 0; double lagMs = 0, otherSinceMs = 0; bool used = false, talk = false; };
     LateScene m_late;
@@ -197,7 +207,8 @@ private:
                           double chainWaitUntilMs = 0;   // v0.21.90: an op we just started here leads to it; its chain gets this long
                           UObject* chainFrom = nullptr;   // v0.21.172: that op (null after a matinee's wait); compared only
                           bool matineeWaited = false;     // v0.21.98: a matinee playing here that leads to it was waited for
-                          bool talkWaited = false; };     // v0.21.105: its conversation runs here; we waited for its own node
+                          bool talkWaited = false;        // v0.21.105: its conversation runs here; we waited for its own node
+                          bool chainDead = false; };      // v0.21.199: the event whose chain would run it started nothing here
     // v0.21.98 (me3-qa 003207, CineCrash: Convoy_pt1.SeqAct_Toggle_0 is SeqAct_Interp_1's Completed -> SetWeaponVisibility_0
     // -> Toggle_0; our matinee ended ~1.9 s after the host's start came, so we started Toggle_0 and the matinee's chain ran it
     // again 0.2 s later): a matinee playing here (not looping, not paused) whose output links lead to op, or null
@@ -210,6 +221,9 @@ private:
     UObject* StartedOpLeadingTo(UObject* op, double now, bool* fromEvent = nullptr);
     bool ChainReaches(UObject* root, UObject* op);   // v0.21.95: root's output links (through sub-sequences) lead to op
     int m_chainWaitLogs = 0;
+    bool RunsInOwnLoop(UObject* op, double now);     // v0.21.183: a matinee our own Kismet runs over and over
+    static constexpr double kOwnLoopMs = 30000.0;    // its last turn is at most this old
+    int m_ownLoopLogs = 0;
     void AskLevelFor(PendingStart& ps, const char* kind, double now);   // v0.18.15 (L6.2/L6.3)
     // v0.21.69 (the user's two-PC run, 12 Dec: the client's own shuttle-in talk ran on and the Grunt talk never started there):
     // the host's conversation op meets another conversation of ours that the host isn't in: ours ends, the host's starts
@@ -378,6 +392,7 @@ private:
     void LoopTick(double now);
     static constexpr double kOpStartDelayMs = 1500.0;
     static constexpr double kChainWaitMs = 3000.0;     // v0.21.90 (003167)
+    static constexpr double kFoundTalkWaitMs = 500.0;  // v0.21.199 (004277)
     static constexpr double kConvStartDelayMs = 250.0;   // v0.18.6 (T8.1; T9 scripted shots too)
     static constexpr double kOpStartTtlMs = 12000.0;
     static constexpr double kStreamStartTtlMs = 25000.0;   // v0.18.15 (L6): a start whose level we asked for waits this long
@@ -387,9 +402,15 @@ private:
     std::unordered_set<UObject*> m_blockedAttach;
     double m_lightCheckAtMs = 0;
     int m_lightLogs = 0;
+    void ScenePosTick();             // v0.21.197 (S1, log only)
+    struct ScenePos { UObject* op = nullptr; int32_t index = -1; int32_t run = 0; std::string path; float pos = 0; };
+    std::vector<ScenePos> m_scenePos;
+    uint64_t m_scenePosEpoch = 0, m_scenePosSecond = 0;
+    int m_scenePosLogs = 0;
     std::vector<Op> m_ops;
     std::unordered_map<UObject*, size_t> m_byPtr;
     uint64_t m_epoch = 0;
+    SlotWatch m_slots;               // v0.21.189
     int32_t m_scanCursor = 0;
     double m_nextPollMs = 0;
     int m_logs = 0;

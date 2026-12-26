@@ -95,8 +95,10 @@ void Report() {
     if (net.IsActive()) SampleOwnShots(now);
     if (now < s_nextMs || !net.IsActive()) return;
     s_nextMs = now + 1000.0;
-    if (PortStateNet::SceneHere() || !eb.WorldSettled()) return;
+    if (!eb.WorldSettled()) return;
+    // v0.21.365 (me1-qa 004225: a false DIVERGE credits 90/0: the award came 0.5 s before a scene, and our last report stayed at 0): in scenes too
     if (UObject* inv = PartyInventory()) StateNet::Report("credits", StateNet::Field::Custom, Field<int32_t>(inv, Inventory_Credits));
+    if (PortStateNet::SceneHere()) return;
     APawn* own = eb.PlayerPawn();
     UObject* pc = eb.PC();
     for (uint8_t slot = 0; slot < kMaxPlayers; ++slot) {

@@ -24,6 +24,7 @@
 #include "Network/NetManager.hpp"
 #include "Util/Validation.hpp"
 #include "EngineBridge.hpp"
+#include "ClassScan.hpp"
 #include "GameState.hpp"
 #include "PortGame.hpp"
 #include "PortRevive.hpp"
@@ -106,9 +107,10 @@ UObject* HudHandler(double now) {
     UClass* cls = eb.FindClass("BioSFHandler_HUD");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs || !objs->Data) return nullptr;
+    ClassScan huds(cls);   // v0.21.364
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o) || !eb.IsA(o, cls)) continue;   // the PC's is a subclass
+        if (!o || !huds.Is(o) || eb.IsPendingKill(o)) continue;   // the PC's is a subclass
         if (eb.NameWithNumber(o).rfind("Default__", 0) == 0 || !usable(o)) continue;
         s_hud = o; s_hudIndex = i;
     }

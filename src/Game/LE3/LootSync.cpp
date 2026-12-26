@@ -1,3 +1,4 @@
+#include "ClassScan.hpp"
 #include "LootSync.hpp"
 
 #include <algorithm>
@@ -133,9 +134,14 @@ void LootSync::Scan() {
     if (!world) return;
     if (!objs) return;
     std::vector<Pickup> found;
+    ClassScan scan;   // v0.21.189 (me3-qa 004235: 75 to 84 ms in one frame, every 5 s): the class first, once per class
+    auto wanted = [&](const UObject* x) -> uint8_t {
+        for (const UClass* c : { treasure, dropped, factory, armor, weaponNode, modNode }) if (c && eb.IsA(x, c)) return 1;
+        return 0;
+    };
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !scan.Of(o, wanted) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         Pickup p;
         if (treasure && eb.IsA(o, treasure)) {
             UObject* outer = Field<UObject*>(o, Object_Outer);
@@ -309,12 +315,14 @@ void LootSync::HostWatchTick(double now) {
             if (wasArmor > 0 && p.lastResource == 0) Announce(p, 0);
             continue;
         }
-        if (p.taken) continue;
+        // v0.21.193 (Q4251-1, me3-qa 004251): Scan sets taken from the empty resource, so a taken check here kept the host's own
+        // credits, medi-gel and grenades from ever being told. A client's pickup has lastResource 0 already (HandleRequest).
         const int res = Field<int32_t>(p.module, TreasureModule_ResourcePercent);
         int was = p.lastResource;
         for (auto& [m, r] : prev) if (m == p.module) { was = r; break; }
         p.lastResource = res;
-        if (was > 0 && res <= 0) Announce(p, 0);
+        const bool ammo = Field<uint8_t>(p.module, TreasureModule_TreasureType) == 0;   // each player refills at a crate on their own
+        if (was > 0 && res <= 0 && !ammo) Announce(p, 0);
     }
 }
 
@@ -713,9 +721,10 @@ std::vector<UObject*> LootSync::MessageBoxes() {
     std::vector<UObject*> out;
     UClass* cls = eb.FindClass("BioSFHandler_MessageBox");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan scan(cls);   // v0.21.193 (me3-qa 004251: 41 to 49 ms in the host's frame at each pickup by a client)
     for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) out.push_back(o);
+        if (o && scan.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) out.push_back(o);
     }
     return out;
 }

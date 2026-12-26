@@ -1,4 +1,5 @@
 #include "OpNet.hpp"
+#include "ClassScan.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +26,7 @@ constexpr int kMaxFlagsPerWorld = 200;
 // v0.18.96 (ME2 QA 000940 via me2-code: a joiner's load-time ops were flagged on every join, the host's load having come before
 // the joiner's world start): runs count for a peer only from 30 s after the later of the two world starts, on both sides.
 constexpr double kWarmupMs = 30000.0;
+constexpr double kIndexSliceMs = 1.5;       // v0.21.256: of one tick
 constexpr double kIndexEveryMs = 60000.0;   // our world's SequenceOps indexed by hash at most this often (an op only the peer ran)
 
 struct OpInfo { std::string path; std::string cls; LevelData::Policy policy = LevelData::Policy::Unknown; };
@@ -70,6 +72,8 @@ struct State {
     Peer peers[kMaxPlayers];
     double nextDigestMs = 0, nextCompareMs = 0;
     double indexedMs = -1e18;        // v0.18.96: when our world's ops were last indexed by hash
+    int32_t indexCursor = -1;        // v0.21.256: the pass under way (GObjects index), -1 = none
+    int indexAdded = 0, indexTicks = 0;
     std::unordered_map<UObject*, double> modRuns;   // v0.18.98: ops the mod activates again itself (ModRun)
     uint32_t modRunsSeen = 0;
     int flagLines = 0;
@@ -90,30 +94,54 @@ bool InSession() {
 
 // v0.18.96 (000940 cause 3: "? [policy unknown]" for every op only the peer ran, so its local ones were flagged here): our own
 // world's SequenceOps by hash, for ops this screen never ran (class, policy, path); at most once a minute, on a miss.
+// v0.21.256 (me2-qa 004230: 60 ms in one tick after a join, 40 ms a minute in a mission): a pass runs in slices of kIndexSliceMs a tick;
+// Compare leaves an op we don't know alone until the pass is through, and looks again at its next turn.
 void IndexWorldOps(double now) {
     State& s = St();
-    if (now - s.indexedMs < kIndexEveryMs) return;
+    if (s.indexCursor >= 0 || now - s.indexedMs < kIndexEveryMs) return;
     s.indexedMs = now;
+    s.indexCursor = s.indexAdded = s.indexTicks = 0;
+}
+
+void IndexSlice() {
+    State& s = St();
+    if (s.indexCursor < 0) return;
     EngineBridge& eb = EngineBridge::Get();
     UClass* seqOp = eb.FindClass("SequenceOp");
     TArray<UObject*>* objs = eb.GObjects();
-    if (!seqOp || !objs || !objs->Data) return;
-    int added = 0;
-    for (int i = 0; i < objs->Count; ++i) {
-        UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, seqOp)) continue;
-        const std::string path = eb.FullPath(o, 12);
-        const uint32_t h = Fnv1a32(LevelData::NormalizeOpPath(path).c_str());
+    if (!seqOp || !objs || !objs->Data) { s.indexCursor = -1; return; }
+    ++s.indexTicks;
+    const double start = EngineBridge::NowMs();
+    int& added = s.indexAdded;
+    // v0.21.255 (me2-qa 004217/004223: one tick of 82 to 93 ms after a join): the class test once per class, and each sequence's
+    // normalized path once for all its ops (paths are normalized segment by segment, so the joined text is the same)
+    ClassScan ops(seqOp);
+    std::unordered_map<const UObject*, std::string> outers;   // this slice's: an outer can be freed between ticks
+    for (; s.indexCursor < objs->Count; ++s.indexCursor) {
+        if ((s.indexCursor & 63) == 63 && EngineBridge::NowMs() - start > kIndexSliceMs) return;   // goes on here next tick
+        UObject* o = objs->Data[s.indexCursor];
+        if (!o || !ops.Is(o)) continue;
+        const UObject* outer = Field<UObject*>(o, Sdk::Object_Outer);
+        std::string norm;
+        if (outer && eb.IsLiveObject(outer)) {
+            auto at = outers.find(outer);
+            if (at == outers.end()) at = outers.emplace(outer, LevelData::NormalizeOpPath(eb.FullPath(outer, 11))).first;
+            norm = at->second + "." + LevelData::NormalizeOpPath(eb.NameWithNumber(o));
+        } else {
+            norm = LevelData::NormalizeOpPath(eb.FullPath(o, 12));
+        }
+        const uint32_t h = Fnv1a32(norm.c_str());
         if (s.info.count(h)) continue;
         OpInfo oi;
-        oi.path = LevelData::Lower(path);
+        oi.path = LevelData::Lower(eb.FullPath(o, 12));
         UClass* cls = eb.ClassOf(o);
         oi.cls = cls ? eb.Name(cls) : "?";
         oi.policy = LevelData::PolicyOf(cls);
         s.info.emplace(h, std::move(oi));
         ++added;
     }
-    Log("OpNet: indexed this world's Kismet ops for ops only the other screen ran: " + std::to_string(added) + " added");
+    s.indexCursor = -1;
+    Log("OpNet: indexed this world's Kismet ops for ops only the other screen ran: " + std::to_string(added) + " added (over " + std::to_string(s.indexTicks) + " frames)");
 }
 
 std::string PeerName(int idx) {
@@ -177,6 +205,7 @@ void EnsureWorld() {
     s.totals.clear();
     s.flagLines = 0;
     s.indexedMs = -1e18;
+    s.indexCursor = -1;
     for (Peer& p : s.peers) { p.ResetView(); p.compareFromMs = 0; }
 }
 
@@ -259,7 +288,7 @@ void Compare(int idx, double now) {
         const Count& hostC = host ? a : b;
         const Count& cliC = host ? b : a;
         auto oi = s.info.find(h);
-        if (oi == s.info.end()) { IndexWorldOps(now); oi = s.info.find(h); }   // v0.18.96: an op only the peer ran
+        if (oi == s.info.end()) { IndexWorldOps(now); if (s.indexCursor >= 0) continue; }   // v0.18.96: an op only the peer ran
         const OpInfo* info = oi == s.info.end() ? nullptr : &oi->second;
         const LevelData::Policy pol = info ? info->policy : LevelData::Policy::Unknown;
         uint32_t diff = 0;
@@ -381,6 +410,7 @@ void Tick() {
         if (!there) { Summary(i, "player left"); p = Peer(); }
     }
     if (!InSession() || !eb.InGame() || !s.settled) return;   // v0.18.97: out of a session we only count
+    IndexSlice();
     if (now >= s.nextDigestMs) {
         s.nextDigestMs = now + kDigestMs;
         if (!net.IsHost() || net.ConnectedClientCount() > 0) SendDigests(now);

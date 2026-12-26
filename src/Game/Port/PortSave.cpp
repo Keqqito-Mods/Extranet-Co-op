@@ -917,6 +917,7 @@ HostSaveInfo PortSave::ReloadedSave() {
 }
 
 HostSaveInfo PortSave::NewestSaveOnDisk() {
+    struct Timed { double t0 = EngineBridge::NowMs(); ~Timed() { EngineBridge::Get().Trace().Part("looking through the save folders", EngineBridge::NowMs() - t0); } } timed;
     HostSaveInfo info;
     const std::wstring root = SaveRoot();
     if (root.empty()) return info;

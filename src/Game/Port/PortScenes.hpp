@@ -20,6 +20,7 @@
 // client that controls its squadmate (ME2's hubs) lets it go for the talk (PortSquad) and takes it back after; Shepard is
 // the talk's player. Other hub talks stay the host's. Game thread only.
 
+#include "Game/Common/SlotWatch.hpp"
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -97,6 +98,8 @@ private:
         int playClears = 0;          // v0.21.280 (ME1 ConvHoldTick)
         double seenMs = 0;             // v0.21.231 (ME2): when our scan first saw it, and a spawner's runs before that not yet taken for a host's
         int32_t unseenRuns = 0;
+        bool followHost = false;       // v0.21.264 (ME2, F4273-1): we had to start the host's run of it: held from then on (SpawnHoldTick)
+        double firstHeldMs = 0;        // v0.21.267 (ME2): since when; a run before it was our own chain's
         bool everHeld = false;         // v0.21.156 (ME2): held on this client at some point: its runs here are the host's we started
         double hostStartMs = 0;        // v0.21.158 (ME2): when we last started a host run of this factory here
         int32_t leadTaken = 0;         // v0.21.217 (ME2): a toggle's ActivateCount already taken as a host run, while our scene leads
@@ -117,6 +120,12 @@ private:
     Op* FindOp(UObject* op);
     static UObject* InterpDataOf(UObject* interp);
     bool IsCinematic(Op& o);
+    void ScenePosTick(double now);   // S1, log only
+    struct ScenePos { UObject* op = nullptr; std::string path; float pos = 0; };
+    std::vector<ScenePos> m_scenePos;
+    uint64_t m_scenePosEpoch = 0;
+    double m_scenePosMs = 0;
+    int m_scenePosLogs = 0;
     bool MovesWorldActors(UObject* interp) const;
     static int InputByName(UObject* op, const char* name);
     void Report(Op& o);
@@ -304,6 +313,7 @@ private:
     std::unordered_map<uint32_t, std::vector<Bind>> m_binds;  // client: op path hash -> the host's group actors
     uint64_t m_epoch = 0;
     int32_t m_scanCursor = 0;
+    SlotWatch m_slots;               // v0.21.257
     double m_nextPollMs = 0;
     int m_logs = 0, m_guardLogs = 0;
     int m_holdLogs = 0, m_heldCount = 0;   // v0.21.99

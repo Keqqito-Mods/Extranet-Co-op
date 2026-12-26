@@ -17,6 +17,7 @@
 // (as containers), so the host's game makes the client's item even when its own shop doesn't list it.
 
 #include "StoreLE1.hpp"
+#include "ClassScan.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -376,9 +377,10 @@ void QuasarTick(double now) {
         s_quasarScanMs = now + 5000.0;
         UClass* cls = eb.FindClass("BioSeqAct_DUISetQuasarLayout");
         TArray<UObject*>* objs = eb.GObjects();
+        ClassScan layouts(cls);   // v0.21.365: every 5 s on a client in every level without a Quasar machine
         for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
-            if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0)
+            if (o && layouts.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0)
                 s_quasarOps.emplace_back(o, Field<int32_t>(o, SeqOp_ActivateCount));
         }
     }

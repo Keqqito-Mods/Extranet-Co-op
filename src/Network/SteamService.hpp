@@ -45,7 +45,8 @@ public:
     IP2PBackend* Backend();                 // nullptr while Steam is off
 
     void Pump();                            // manual callback dispatch (network or game thread)
-    void Tick(double nowMs);                // game thread: pump when no session does, refresh friends
+    struct TickTimes { double callbacksMs = 0, friendsMs = 0; };   // v0.21.261
+    void Tick(double nowMs, TickTimes* times = nullptr);                // game thread: pump when no session does, refresh friends
 
     void SetRichPresence(const std::string& connect, const std::string& status);
     void ClearRichPresence();

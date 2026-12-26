@@ -170,6 +170,8 @@ void Load() {
         " padUse=" + PadButtonName(static_cast<uint16_t>(c.padUse.load())) + " padPing=" + PadButtonName(static_cast<uint16_t>(c.padPing.load())));
 }
 
+bool FullHangDump() { return GetPrivateProfileIntW(L"Debug", L"FullHangDump", 0, Path().c_str()) != 0; }
+
 NetSim NetConditioning() { std::lock_guard<std::mutex> lk(g_mutex); return g_netSim; }
 
 void Save() {

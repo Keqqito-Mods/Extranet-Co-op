@@ -98,6 +98,7 @@ private:
     // v0.18.3 (P9, Cowork 2026-10-19 20:35): "gear" also meant the pre-mission weapon loadout screen. A client in the intro
     // covers it and closes it through its own Exit() once its data is loaded (the loadout stays as it was); the host's is
     // unchanged. Watched from our launch until a few minutes after we arrive in the mission.
+    int32_t m_loadoutCursor = 0;      // v0.21.196: where the look for the loadout screen goes on
     double m_loadoutWatchUntilMs = 0, m_nextLoadoutScanMs = 0, m_loadoutNextTryMs = 0, m_loadoutClosedMs = 0;
     double m_loadoutOpenMs = 0;            // v0.18.84 (6 Nov session, problem 9): the Exit waits for the host's launch
     bool m_loadoutHostWaitLogged = false;

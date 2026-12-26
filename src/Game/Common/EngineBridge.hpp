@@ -92,6 +92,17 @@ public:
     double MsSinceLastTick() const;             // any thread; for the overlay
     double MsSinceGameThread() const;           // v0.16.8: since "game thread identified" (1e9 before it)
     static double NowMs();                      // monotonic clock, any thread
+    // v0.21.257 (me2-qa 004241, F4241-1): what took longest in this tick, for the slow tick lines. Game thread only; times include what ran within
+    struct TickTrace {
+        int packets = 0, tasks = 0;
+        double packetMs = 0, taskMs = 0, callMs = 0;   // the longest one of each
+        int packetType = -1;
+        std::string call;                              // the longest call into the game: "Function on Object"
+        double partMs = 0;                             // v0.21.261 (me2-qa 004262: 0 packets, 0 tasks, 1 s): the longest part with Windows or Steam calls
+        const char* part = "";
+        void Part(const char* name, double ms) { if (ms > partMs) { partMs = ms; part = name; } }
+    };
+    TickTrace& Trace() { return m_trace; }
 
     // Called from the ProcessEvent hook (game thread). Do not call directly.
     void OnPlayerTick(UObject* playerController, float deltaSeconds);
@@ -292,6 +303,7 @@ public:
 private:
     EngineBridge();
     void RunGameThreadTick();
+    TickTrace m_trace;
     void RefreshContext();
     // v0.16.0: the game layer's part of RefreshContext (<game>/EngineBridgeGame.cpp): what its ProcessEvent
     // detour watches, and whether this world is a combat mission.
@@ -329,6 +341,16 @@ private:
     UObject* m_lockedPc = nullptr;
 
     void RebuildObjectIndex();
+    void RefreshObjectIndex(const char* missing);   // v0.21.189: after a miss: rebuilds only if the loaded classes or functions changed
+    uint64_t ClassesFingerprint();
+    bool ClassInChangedSlot();                      // v0.21.192
+    std::vector<const UObject*> m_indexSeen;        // the GObjects pointers at the last look: compared only, never read through
+    const UClass* m_classClass = nullptr;
+    const UClass* m_functionClass = nullptr;
+    double m_indexFullMs = -1e9;
+    uint64_t m_indexPrint = 0;
+    int m_indexBuilds = 0, m_indexSame = 0;         // since the last line
+    double m_indexWorstMs = 0, m_indexLogMs = 0;
     struct IndexedClass { UClass* cls; int32_t index; };            // v0.18.13 (J1): tested by IsLiveAt, never read
     std::unordered_map<std::string, IndexedClass> m_classIndex;
     std::unordered_map<std::string, UFunction*> m_funcIndex;

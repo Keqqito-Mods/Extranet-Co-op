@@ -55,6 +55,10 @@ using namespace Sdk;
 
 namespace {
 constexpr double kCheckMs = 250.0;
+// v0.21.184 (E4216-1): the lend's reason when its squadmate went with its level (the client reads it)
+constexpr const char* kLendGone = "its squadmate left this world";
+constexpr double kLendGoneMs = 3000.0;
+constexpr double kConvSettleMs = 1000.0;        // v0.21.185 (E4222-1): the next scene can start this long after a talk's end
 constexpr double kLendAfterMs = 500.0;          // a use must last this long (one-frame ops don't count)
 constexpr double kLendCinematicAfterMs = 1500.0;
 constexpr double kReturnAfterMs = 2000.0;       // nothing needs it and normal play for this long
@@ -203,6 +207,9 @@ std::string SquadManager::StoryUseOf(APawn* pawn, bool withCinematic, bool* cine
     auto opUse = [&](UObject* op) -> std::string {
         const char* cls = eb.Name(eb.ClassOf(op));
         if (const char* why = NoLendWhy(cls)) { skip(std::string(cls) + " (" + why + ")"); return {}; }
+        // v0.21.184 (me3-qa 004216, and the arena logs since 004117): an event only names the pawn, it does nothing with it; the arena's
+        // SeqEvent_TakeDamage on the squadmate counted as the story using it while it was being shot
+        if (eb.IsA(op, "SequenceEvent")) { skip(std::string(cls) + " (an event)"); return {}; }
         if (eb.IsA(op, "SeqAct_Interp")) {
             std::string why;
             std::string m = MatineeUse(op, objs, &why);
@@ -492,7 +499,20 @@ void SquadManager::HostStoryBorrowTick(double now) {
     }
     if (!enabled || now < m_lendNextCheckMs) return;
     m_lendNextCheckMs = now + kCheckMs;
-    if (!PawnSection() || !eb.WorldSettled()) return;   // v0.18.15 (L6.4): non-combat sections too
+    // v0.21.184 (E4216-1, me3-qa 004216: 'Your squadmate is needed by the story' through 3 min in the arena's lobby): a lend still open
+    // when the squadmate went with its level was never looked at again, since no squadmate is a pawn there. The client's own level is gone too.
+    if (!PawnSection()) {
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            Lend& l = m_lend[s];
+            if (!l.active || l.forcedUntilMs > 0) continue;
+            if (!eb.WorldSettled() || HostInScene() || FindCompanion(m_claims[s])) { l.goneSinceMs = 0; continue; }
+            if (l.goneSinceMs <= 0) l.goneSinceMs = now;
+            else if (now - l.goneSinceMs >= kLendGoneMs) SetLend(s, false, kLendGone);
+        }
+        return;
+    }
+    for (Lend& l : m_lend) l.goneSinceMs = 0;
+    if (!eb.WorldSettled()) return;   // v0.18.15 (L6.4): non-combat sections too
     for (uint8_t s = 1; s < kMaxPlayers; ++s) {
         Lend& l = m_lend[s];
         if (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s) || l.forcedUntilMs > 0) continue;
@@ -533,12 +553,19 @@ void SquadManager::HostStoryBorrowTick(double now) {
             // which would lend it again 1.5 s later), the lend goes on as a new one: its safety net and prediction start over.
             {
                 const int32_t conv = WorldSync::Get().LocalConversationResRef();
+                if (conv == l.convResRef) l.convEndedMs = 0;   // v0.21.185: the same talk goes on
                 if (l.convResRef != 0 && conv != l.convResRef && p && !section) {
                     const int32_t ended = l.convResRef;
-                    l.convResRef = conv;
                     bool opCine = false;
                     const std::string still = StoryUseOf(p, false, &opCine);   // ops only, not "the host is in a scene"
-                    if (still.empty() && conv == 0 && !WorldSync::Get().LocalCinematic()) {
+                    const bool quiet = still.empty() && conv == 0 && !WorldSync::Get().LocalCinematic();
+                    // v0.21.185 (E4222-1, me3-qa 004222: Brooks's talk ended, the next cutscene began within 0.4 s; Liara went back and was
+                    // lent again 1.8 s later): asked again until it has stayed quiet for kConvSettleMs
+                    if (quiet && l.convEndedMs <= 0) l.convEndedMs = now;
+                    if (quiet && now - l.convEndedMs < kConvSettleMs) continue;
+                    l.convEndedMs = 0;
+                    l.convResRef = conv;
+                    if (quiet) {
                         Log("SquadManager: conversation " + std::to_string(ended) + " ended and no story op uses " + eb.NameWithNumber(p) +
                             "; Player " + std::to_string(s + 1) + " gets it back");
                         SetLend(s, false, "its conversation ended");
@@ -751,6 +778,11 @@ void SquadManager::HandleStoryBorrow(const StoryBorrowPacket& p) {
         if (m_possessed) ReleasePossession(("the story needs " + name).c_str());
         m_possessionStatus = StoryBorrowBanner();
         if (!m_possessionStatus.empty()) GameState::Get().SetStatus(m_possessionStatus);   // v0.18.90: none during a scene
+        else {   // v0.21.185 (E4222-1): 'The host gave Liara back; taking control...' stayed up through the scene that lent her again
+            std::string shown;
+            GameState::Get().StatusSeq(&shown);
+            if (shown.find("back; taking control...") != std::string::npos) GameState::Get().SetStatus("");
+        }
     } else {
         m_snapOnReturn = m_haveLentPos;
         m_nextPossessAttemptMs = 0;
@@ -764,6 +796,11 @@ void SquadManager::HandleStoryBorrow(const StoryBorrowPacket& p) {
         char line[64];
         snprintf(line, sizeof(line), ", lent %.1f s here", lentSince > 0 ? (m_givenBackMs - lentSince) / 1000.0 : 0.0);
         Log("SquadManager: the host gave " + name + " back (" + reason + line + ")");
+        if (reason == kLendGone) {   // v0.21.184: nothing to take now; its last spot is no use for the next one
+            m_haveLentPos = m_snapOnReturn = m_returnPending = false;
+            m_possessionStatus.clear();
+            return;
+        }
         // v0.21.149 (003804): not when nothing can be controlled yet: the special section's own box shows, or the claim is gone
         if (!m_hostSpecialMode && m_squadLostNotice.empty()) GameState::Get().SetStatus("The host gave " + name + " back; taking control...");
     }
@@ -1008,6 +1045,7 @@ std::string SquadManager::StoryBorrowBanner() const {
     // v0.18.90 (user decision 7 Nov ~10:10: "I'd only want players to see that when they are expecting control and don't have
     // it"): not while our screen shows a cutscene or conversation, ours or the host's mirrored camera; the lend is unchanged
     if (WorldSync::Get().LocalCinematic() || WorldSync::Get().HostInCinematic()) return {};
+    if (CutsceneWatch::Get().OwnSceneStillPlays()) return {};   // v0.21.199 (004277: over the last 1.5 s of our own fall scene)
     return "Your squadmate is needed by the story. You get control back when the scene ends.";
 }
 

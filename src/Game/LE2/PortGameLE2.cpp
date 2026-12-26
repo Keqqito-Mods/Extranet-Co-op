@@ -27,6 +27,7 @@
 #include "LevelKeep.hpp"
 #include "StoreCredits.hpp"
 #include "FireBlock.hpp"
+#include "FocusSound.hpp"
 #include "Backport.hpp"
 #include "HeavyLE2.hpp"
 #include "GalaxyLE2.hpp"
@@ -38,6 +39,7 @@
 #include "MissionComputerLE2.hpp"
 #include "ClientDeathLE2.hpp"
 #include "CoverLE2.hpp"
+#include "ClassScan.hpp"
 
 namespace ME3Coop {
 namespace PortGame {
@@ -1374,6 +1376,7 @@ std::string ClearPause() {
     EngineBridge& eb = EngineBridge::Get();
     UObject* wi = eb.WorldInfo();
     if (!wi) return {};
+    FocusSound::Tick();   // v0.21.268
     std::string what;
     uint32_t& f = Field<uint32_t>(wi, WorldInfo_Flags7D8);
     if (f & (WorldInfo_bPlayersOnly | WorldInfo_bPlayersOnlyPending)) { f &= ~(WorldInfo_bPlayersOnly | WorldInfo_bPlayersOnlyPending); what = "bPlayersOnly"; }
@@ -1391,9 +1394,10 @@ std::vector<DoorInfo> Doors() {
     UClass* cls = eb.FindClass("SFXDoor");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs || !objs->Data) return out;
+    ClassScan doors(cls);   // v0.21.253
     for (int i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        if (!o || !doors.Is(o) || eb.IsPendingKill(o)) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
         out.push_back({ static_cast<AActor*>(o), Field<uint8_t>(o, Door_CurrentDoorState) });
@@ -2221,7 +2225,48 @@ bool PlotSetFloat(int index, float value) {
 }
 
 // ---- Kismet (CheckActivate: LE2 has no bSFXForceThisFrame; return at 0x28) ----------------------------------------
+// v0.21.262 (me1-code's E4266-1, the same in ME2's native code): SeqEvent_Touch's CheckActivate (0x723c30) calls the base one (0x724100) with
+// bTest set: it says yes and runs nothing, so no touch of the host's we replayed ever ran here. The game runs a touch through
+// CheckTouchActivate (0x724970: Touched, and the instigator goes into TouchedList) and CheckUnTouchActivate (0x724a80: only for somebody in
+// TouchedList; UnTouched, and Empty when nobody is left). bForceOverlapping asks that the instigator stands in the volume; the host's did,
+// our copy may lag: lifted for the call. SFXSeqEvt_Touch is one too.
+// Not for a touch that hands on who touched (me3-code's warning; 144 of ME2's 3478, docs/LE2/code_release/research): the host's message
+// doesn't say who, so ours would name our Shepard copy, and levels kill, hurt or destroy that Instigator. Those only test, as before.
+bool g_le2TouchRun = true;   // probe touchrun 0|1
+static bool HandsOnInstigator(UObject* seqEvent) {
+    auto& links = Field<TArray<uint8_t>>(seqEvent, SeqOp_VariableLinks);
+    for (int l = 0; links.Data && l < links.Count; ++l) {
+        uint8_t* vl = links.Data + static_cast<size_t>(l) * SeqVarLink_Stride;
+        if (Field<TArray<UObject*>>(vl, SeqVarLink_LinkedVariables).Count > 0 &&
+            _stricmp(EngineBridge::FStringToUtf8(Field<FStringRaw>(vl, SeqVarLink_LinkDesc)).c_str(), "Instigator") == 0) return true;
+    }
+    return false;
+}
+static bool RunTouch(UObject* seqEvent, AActor* originator, AActor* instigator, const int32_t* indices, int count) {
+    if (!originator || !instigator) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    bool in = count <= 0, out = false;
+    for (int i = 0; i < count; ++i) { in = in || indices[i] == 0; out = out || indices[i] == 1 || indices[i] == 2; }
+    // v0.21.264 (004273: three touches sent as 0x7 with the host's count up by one ran 3 times here, 2 there): one run is Touched or UnTouched.
+    // Both named, and the instigator is in already from the host's Touched: the Touched only looked fired there (another chain ran its ops)
+    if (in && out) {
+        auto& inside = Field<TArray<UObject*>>(seqEvent, SeqEventTouch_TouchedList);
+        for (int i = 0; inside.Data && i < std::min(inside.Count, 64); ++i) if (inside.Data[i] == instigator) { in = false; break; }
+    }
+    uint32_t& flags = Field<uint32_t>(seqEvent, SeqEventTouch_Flags);
+    const uint32_t force = flags & SeqEventTouch_bForceOverlapping;
+    flags &= ~SeqEventTouch_bForceOverlapping;
+    const int32_t before = Field<int32_t>(seqEvent, SeqEvent_TriggerCount);
+    Parms::CheckTouchActivate p{ originator, instigator, 0, 0 };
+    if (in) eb.Call(seqEvent, "CheckTouchActivate", "SeqEvent_Touch", &p);
+    p = Parms::CheckTouchActivate{ originator, instigator, 0, 0 };
+    if (out) eb.Call(seqEvent, "CheckUnTouchActivate", "SeqEvent_Touch", &p);
+    flags |= force;
+    return Field<int32_t>(seqEvent, SeqEvent_TriggerCount) > before;
+}
+
 bool ActivateEvent(UObject* seqEvent, AActor* originator, AActor* instigator, int32_t* indices, int count) {
+    if (g_le2TouchRun && EngineBridge::Get().IsA(seqEvent, "SeqEvent_Touch") && !HandsOnInstigator(seqEvent)) return RunTouch(seqEvent, originator, instigator, indices, count);
     Parms::CheckActivate p{};
     p.InOriginator = originator;
     p.InInstigator = instigator;
@@ -2371,6 +2416,27 @@ static std::string KeepPossessedLevel(APawn* me, const std::string& why) {
 
 // v0.21.5: PortSquad's hub grace (a played squadmate out of the pawn list) asks through the same keep
 std::string KeepPossessedLevelLE2(APawn* me, const std::string& why) { return KeepPossessedLevel(me, why); }
+
+// v0.21.251 (E4117-4, ME3's client crash when a claimed squadmate's level unloaded): when something other than our own pawn's
+// touch lets go of the level (Kismet, the Shepard copy), the watch asked it back up to 250 ms later. Now at the end of every
+// tick too. The level is found by pointer (the pawn's Outer), so a tick where nothing is wrong builds no strings.
+void KeepPossessedLevelTickEnd() {
+    APawn* me = NetManager::Get().IsClient() ? PortSquad::Get().PossessedPawn() : nullptr;
+    if (!me) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsLiveObject(me) || eb.IsPendingKill(me)) return;
+    UObject* home = Field<UObject*>(me, Object_Outer);
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    if (!home || !levels.Data) return;
+    for (int i = 0; i < levels.Count && i < 1024; ++i) {
+        UObject* ls = levels.Data[i];
+        if (!ls || Field<UObject*>(ls, LevelStreaming_LoadedLevel) != home) continue;
+        const uint32_t both = LevelStreaming_bShouldBeLoaded | LevelStreaming_bShouldBeVisible;
+        if ((Field<uint32_t>(ls, LevelStreaming_Flags) & both) != both) KeepPossessedLevel(me, "the end of our tick");
+        return;
+    }
+}
 
 // v0.21.12 (me2-qa 001412/001440: once the galaxy map had unloaded the level of the squadmate we handed back for it, no ask by
 // name loaded it again, and a re-claim of the same squadmate found nothing to take): PortSquad names that level at the hand-back,
@@ -2774,9 +2840,10 @@ static void ClientLoadoutCloseTick() {
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs || !objs->Data) return;
     UObject* active = nullptr;
+    ClassScan ops(cls);   // v0.21.253
     for (int i = 0; i < objs->Count && !active; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !ops.Is(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         if (Field<uint32_t>(o, SeqOp_Flags) & 0x1u) active = o;   // bActive: its menu is up
     }
     if (!active) { s_op = nullptr; return; }
@@ -2892,9 +2959,10 @@ static bool MatineeHolds(APawn* pawn, std::string& which) {
     EngineBridge& eb = EngineBridge::Get();
     UClass* cls = eb.FindClass("SeqAct_Interp");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan matinees(cls);   // v0.21.253
     for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || !(Field<uint32_t>(o, Interp_Flags) & Interp_bIsPlaying)) continue;
+        if (!o || !matinees.Is(o) || eb.IsPendingKill(o) || !(Field<uint32_t>(o, Interp_Flags) & Interp_bIsPlaying)) continue;
         auto& groups = Field<TArray<UObject*>>(o, Interp_GroupInst);
         for (int g = 0; groups.Data && g < std::min(groups.Count, 48); ++g) {
             UObject* gi = groups.Data[g];
@@ -2948,9 +3016,10 @@ static UObject* BlackScreenUpNow(float& alpha, int& mode) {
     alpha = 0.0f; mode = -1;
     UClass* cls = eb.FindClass("BioSFHandler_BlackScreen");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan handlers(cls);   // v0.21.253
     for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        if (!o || !handlers.Is(o) || eb.IsPendingKill(o)) continue;
         float a = 0; int m = -1;
         if (PortGame::ReadBlackScreen(o, a, m)) { alpha = a; mode = m; return o; }
     }

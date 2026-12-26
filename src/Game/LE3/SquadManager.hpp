@@ -255,6 +255,9 @@ private:
     PlayerVitalsEntry m_hostVitals{};          // client: slot 0
     PlayerVitalsEntry m_allVitals[kMaxPlayers] = {};   // v0.6.0: every slot (host: what it sends; client: received)
     bool m_haveVitals[kMaxPlayers] = {};
+    double m_vitalsMs[kMaxPlayers] = {};               // v0.21.183: the slot's last entry (host: made; client: received)
+    static constexpr double kDownGoneMs = 1500.0;
+    bool DropGoneDown(uint8_t slot, double now);       // true: a player "down" whose squadmate the host has no pawn for any more
     std::string m_playerNames[kMaxPlayers];      // v0.6.0: client, from the roster
     bool m_slotOnline[kMaxPlayers] = {};         // client, from the roster
     double m_downedSinceMs = 0;                // host: when Shepard went down (bleed-out timer)
@@ -330,8 +333,10 @@ private:
         bool pointForced = false;
         // v0.18.18 (WORKLIST_2026-10-25c N2): the host conversation the lend runs in (0 = none); when it ends the lend is
         // decided again. stallWhich: the matinee the stall check is about (a new one starts the check over)
+        double convEndedMs = 0;         // v0.21.185: its conversation ended with nothing after it yet, since
         int32_t convResRef = 0;
         std::string stallWhich;
+        double goneSinceMs = 0;         // v0.21.184: lent, and no such pawn here where squadmates aren't pawns, since
     };
     bool m_returnPending = false;       // client: given back, control not back yet ("yours again" only then)
     bool m_givenBackReleased = false;   // client: our copy of the scene has let go of the squadmate

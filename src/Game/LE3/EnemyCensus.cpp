@@ -243,7 +243,10 @@ void EnemyCensus::ClientTick(double now) {
             if (auto it = m_info.find(u.id); it != m_info.end()) {
                 if (now - u.sinceMs < kMissingAfterMs) continue;     // v0.21.143: known early, but still time for our own copy
                 if (!(it->second.flags & EnemyInfoFlags::Pet) && m_diagnosed.insert(u.id).second) Diagnose(it->second);
+                // v0.21.190 (E4242-1, me3-qa 004242: 178 ms in one tick, three stand-ins at some 57 ms each): one a tick, the next 150 ms later
+                const size_t had = m_standIns.size();
                 TrySpawnStandIn(u.id, now);
+                if (m_standIns.size() > had) { m_nextAskMs = now + 150.0; break; }
                 continue;
             }
             if (m_asked.count(u.id) || q.count >= kMaxEnemyInfoIds) continue;

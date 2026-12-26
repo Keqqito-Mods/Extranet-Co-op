@@ -1,5 +1,6 @@
 #include "PortWorld.hpp"
 
+#include <map>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include "PortScenes.hpp"
 #include "PortSave.hpp"
 #include "PortSquad.hpp"
+#include "ClassScan.hpp"
 
 namespace ME3Coop {
 
@@ -543,6 +545,15 @@ void PortWorld::ApplyDoors() {
             if (now < press->second && (it == m_hostDoors.end() || it->second != d.state)) continue;   // the host's answer is on its way
             m_doorPressUntil.erase(press);
         }
+        // v0.21.366 (me1-qa 004243: 'refused here' twice, yet both doors read closed within 30 s): how long a refused door stayed wrong, once each
+        static std::map<uint32_t, double> s_refused;
+        static uint64_t s_refusedEpoch = 0;
+        if (s_refusedEpoch != eb.WorldEpoch()) { s_refusedEpoch = eb.WorldEpoch(); s_refused.clear(); }
+        if (auto r = s_refused.find(id); r != s_refused.end() && r->second > 0 && it != m_hostDoors.end() && it->second == d.state) {
+            Log("PortWorld: door " + eb.NameWithNumber(d.door) + " is " + std::to_string(d.state) + " as the host's now, " +
+                std::to_string(static_cast<int>(now - r->second)) + " ms after it was refused here");
+            r->second = 0;   // logged
+        }
         if (it == m_hostDoors.end() || it->second == d.state) continue;
         // v0.19.23 (docs/LE2/WORKLIST_2026-10-31 item 5, the Normandy at 00:20:28-00:21:08: 13 presses on SFXDoor_3): the
         // host's copy of a door we walk through shuts again with nobody at it on the host's screen, and its "closed" shut
@@ -556,6 +567,7 @@ void PortWorld::ApplyDoors() {
         m_appliedDoors[id] = { it->second, now };
         const bool ok = PortGame::SetDoorState(d.door, it->second);
         if (ok) ++changed;
+        else if (s_refused.size() < 32) s_refused.emplace(id, now);
         if (firstTry && changed <= 3)   // later tries (a door that closes itself again, or won't move) stay quiet
             Log("PortWorld: door " + eb.NameWithNumber(d.door) + " " + std::to_string(d.state) + " -> " + std::to_string(it->second) +
                 " (the host's)" + (ok ? "" : ": refused here"));
@@ -779,9 +791,10 @@ UObject* PortWorld::BlackScreen() {
     UClass* cls = eb.FindClass("BioSFHandler_BlackScreen");
     TArray<UObject*>* objs = eb.GObjects();
     UObject* first = nullptr;
+    ClassScan handlers(cls);   // v0.21.253
     for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !handlers.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         float a = 0.0f; int m = -1;
         if (PortGame::ReadBlackScreen(o, a, m)) { m_blackScreen = o; break; }
         if (!first) first = o;

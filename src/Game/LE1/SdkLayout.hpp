@@ -254,6 +254,9 @@ static_assert(Conversation_Flags2C0 == 0x02C0 && Conversation_bAmbient == 0x200 
 constexpr size_t StartConversation_Flags124 = 0x0124;
 constexpr size_t SeqEventTouch_TouchedList = 0x0148;     // v0.21.281: TArray<AActor*> TouchedList (USeqEvent_Touch, Engine_classes.h LE1)
 static_assert(SeqEventTouch_TouchedList == 0x148, "SDK LE1 SeqEvent_Touch.TouchedList");
+constexpr size_t SeqEventTouch_Flags = 0x0158;           // v0.21.369: the bitfield after TouchedList (USeqEvent_Touch, Engine_classes.h LE1)
+static_assert(SeqEventTouch_Flags == SeqEventTouch_TouchedList + 0x10, "SDK LE1 SeqEvent_Touch flags");
+constexpr uint32_t SeqEventTouch_bForceOverlapping = 0x00000001;
 constexpr uint32_t StartConversation_bPreLoading = 0x00000080;
 constexpr uint32_t StartConversation_bPlayRequested = 0x00000100;
 static_assert(StartConversation_Flags124 == 0x124 && StartConversation_bPreLoading == 0x80 && StartConversation_bPlayRequested == 0x100, "SDK LE1 StartConversation flags");
@@ -1077,6 +1080,9 @@ static_assert(offsetof(ArtPlaceableUsed, ToState) == 0x08 && sizeof(ArtPlaceable
 // USequenceEvent_execCheckActivate_Parms (LE1: as LE2, return at 0x28)
 struct CheckActivate { void* InOriginator; void* InInstigator; uint32_t bTest; TArrayRaw ActivateIndices; uint32_t bPushTop; uint32_t ReturnValue; };
 static_assert(offsetof(CheckActivate, ActivateIndices) == 0x14 && offsetof(CheckActivate, ReturnValue) == 0x28, "CheckActivate layout (LE1)");
+// USeqEvent_Touch_execCheckTouchActivate_Parms, the same for CheckUnTouchActivate (Engine_f_structs.h LE1; v0.21.369)
+struct CheckTouchActivate { void* InOriginator; void* InInstigator; uint32_t bTest; uint32_t ReturnValue; };
+static_assert(offsetof(CheckTouchActivate, bTest) == 0x10 && offsetof(CheckTouchActivate, ReturnValue) == 0x14, "CheckTouchActivate layout (LE1)");
 struct ForceActivateInput { int32_t InputIdx; };
 struct InterpSetPosition { float NewPosition; uint32_t bJump; };   // v0.21.290: SeqAct_Interp.SetPosition (SDK LE1 0x8)
 static_assert(sizeof(InterpSetPosition) == 8, "SDK LE1 USeqAct_Interp_execSetPosition_Parms");

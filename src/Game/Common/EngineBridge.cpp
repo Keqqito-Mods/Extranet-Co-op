@@ -1,4 +1,5 @@
 #include "EngineBridge.hpp"
+#include "Game/Common/ClassScan.hpp"
 
 #include <MinHook.h>
 #include <algorithm>
@@ -398,11 +399,15 @@ void EngineBridge::RefreshContext() {
 }
 
 void EngineBridge::RunGameThreadTick() {
+    m_trace = TickTrace{};                    // v0.21.257
     RefreshContext();
     Gamepad::Get().Poll();                    // v0.6.0: controller state for this frame's mod actions
     GameLayer::PreTick();                     // before any handler looks up pawns this frame (ME3: pawn cache)
     NetManager::Get().Pump();
-    SteamService::Get().Tick(NowMs());        // v0.12.0: Steam callbacks when no Steam session pumps them, friends list
+    SteamService::TickTimes steam;
+    SteamService::Get().Tick(NowMs(), &steam);   // v0.12.0: Steam callbacks when no Steam session pumps them, friends list
+    m_trace.Part("Steam callbacks", steam.callbacksMs);
+    m_trace.Part("Steam friends list", steam.friendsMs);
     FuncTraceTick();                          // v0.13.0 probe functrace: ends the trace on time
 
     std::vector<std::function<void()>> tasks;
@@ -412,8 +417,11 @@ void EngineBridge::RunGameThreadTick() {
     }
     for (auto& t : tasks) {
         if (!t) continue;
+        const double t0 = NowMs();
         try { t(); }
         catch (const std::exception& e) { Log(std::string("EngineBridge: task threw: ") + e.what()); }
+        ++m_trace.tasks;
+        m_trace.taskMs = std::max(m_trace.taskMs, NowMs() - t0);
     }
 
     GameLayer::Tick();                        // v0.16.0: every module of the game layer, in its order
@@ -646,12 +654,85 @@ bool EngineBridge::IsA(const UObject* obj, const char* className) {
     return IsA(obj, FindClass(className));
 }
 
+// v0.21.189 (me3-qa 004235): a class that isn't loaded, asked for all the time, rebuilt the whole index every 5 s. Which classes and
+// functions are loaded, as one number (slot, address and name of each); the same number means the index has nothing new to find.
+uint64_t EngineBridge::ClassesFingerprint() {
+    const TArray<UObject*>* objs = GObjects();
+    if (!objs || objs->Count <= 0 || !objs->Data) return 0;
+    const UClass* classClass = nullptr;
+    const UClass* functionClass = nullptr;
+    uint64_t sum = 1;
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        const UObject* o = objs->Data[i];
+        if (!o) continue;
+        const UClass* c = ClassOf(o);
+        if (!c) continue;
+        if (!classClass || !functionClass) {
+            const char* cn = Name(c);
+            if (!classClass && strcmp(cn, "Class") == 0) classClass = c;
+            if (!functionClass && strcmp(cn, "Function") == 0) functionClass = c;
+        }
+        if (c != classClass && c != functionClass) continue;
+        uint64_t x = reinterpret_cast<uintptr_t>(o) ^ (static_cast<uint64_t>(i) << 40) ^ (reinterpret_cast<uintptr_t>(Name(o)) << 17);
+        x = (x ^ (x >> 31)) * 0x9E3779B97F4A7C15ull;
+        sum += x ^ (x >> 29);
+    }
+    m_indexSeen.assign(objs->Data, objs->Data + objs->Count);
+    m_classClass = classClass;
+    m_functionClass = functionClass;
+    m_indexFullMs = NowMs();
+    return sum;
+}
+
+// v0.21.192 (me2-code's proposal; me2-qa 004247: 5 to 12 ms every 5 s for one class that mission never loads): only the slots that changed
+// since the last look are read. A new object at a freed one's slot and address isn't seen: hence the full fingerprint every 30 s.
+bool EngineBridge::ClassInChangedSlot() {
+    const TArray<UObject*>* objs = GObjects();
+    if (!objs || !objs->Data || !m_classClass || !m_functionClass) return true;
+    if (m_indexSeen.size() < static_cast<size_t>(objs->Count)) m_indexSeen.resize(static_cast<size_t>(objs->Count), nullptr);
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        const UObject* o = objs->Data[i];
+        if (m_indexSeen[static_cast<size_t>(i)] == o) continue;
+        m_indexSeen[static_cast<size_t>(i)] = o;
+        if (!o) continue;
+        const UClass* c = ClassOf(o);
+        if (c == m_classClass || c == m_functionClass) return true;   // the full look follows and takes every slot anew
+    }
+    return false;
+}
+
+void EngineBridge::RefreshObjectIndex(const char* missing) {
+    const double t0 = NowMs();
+    const bool indexed = m_indexPrint != 0 && !m_classIndex.empty() && !m_funcIndex.empty();
+    const bool quick = indexed && t0 - m_indexFullMs < 30000.0 && !ClassInChangedSlot();   // v0.21.192
+    const uint64_t print = quick ? m_indexPrint : ClassesFingerprint();
+    if (indexed && print == m_indexPrint) {
+        m_lastIndexBuildMs = t0;
+        ++m_indexSame;
+    } else {
+        RebuildObjectIndex();
+        m_indexPrint = print;
+        ++m_indexBuilds;
+    }
+    const double t1 = NowMs();
+    m_indexWorstMs = std::max(m_indexWorstMs, t1 - t0);
+    if (t1 - m_indexLogMs < 60000.0) return;
+    char line[256];
+    snprintf(line, sizeof(line), "EngineBridge: names not in the class index since the last such line: %d looks with nothing new loaded, %d rebuilds, worst %.1f ms; the last one: %s",
+             m_indexSame, m_indexBuilds, m_indexWorstMs, missing);
+    Log(line);
+    m_indexLogMs = t1;
+    m_indexSame = m_indexBuilds = 0;
+    m_indexWorstMs = 0;
+}
+
 // One pass over GObjects indexes every UClass by name and every UFunction by
 // "OwnerClass.Function". Lookups are then hash lookups; a miss triggers a rebuild at most
 // every 5 s (packages can stream in during play).
 void EngineBridge::RebuildObjectIndex() {
     m_classIndex.clear();
     m_funcIndex.clear();
+    m_indexPrint = 0;   // v0.21.189: RefreshObjectIndex sets it again
     TArray<UObject*>* objs = GObjects();
     if (!objs || objs->Count <= 0 || !objs->Data) return;
     UClass* classClass = nullptr;
@@ -697,7 +778,7 @@ UClass* EngineBridge::FindClass(const char* className) {
         return it != m_classIndex.end() && IsLiveAt(it->second.cls, it->second.index) ? it->second.cls : nullptr;
     }
     if (NowMs() - m_lastIndexBuildMs > 5000.0) {
-        RebuildObjectIndex();
+        RefreshObjectIndex(className);
         it = m_classIndex.find(className);
         if (it != m_classIndex.end()) return it->second.cls;
     }
@@ -709,7 +790,7 @@ UFunction* EngineBridge::FindFunction(const char* functionName, const char* owne
     auto it = m_funcIndex.find(key);
     if (it != m_funcIndex.end()) return it->second;
     if (NowMs() - m_lastIndexBuildMs > 5000.0) {
-        RebuildObjectIndex();
+        RefreshObjectIndex(key.c_str());
         it = m_funcIndex.find(key);
         if (it != m_funcIndex.end()) return it->second;
     }
@@ -752,8 +833,15 @@ bool EngineBridge::Call(UObject* target, UFunction* fn, void* parms) {
         }
         iNative = 0;
     }
+    // v0.21.257: both names copied first: a long call (a load, a save) can free the target or the function (me1-code)
+    const FNameRaw fnName = Field<FNameRaw>(fn, Object_Name), targetName = Field<FNameRaw>(target, Object_Name);
+    const double t0 = NowMs();
     pe(target, fn, parms, nullptr);
     if (savedNative != 0) iNative = savedNative;
+    if (const double ms = NowMs() - t0; ms > 5.0 && ms > m_trace.callMs) {
+        m_trace.callMs = ms;
+        m_trace.call = FNameToString(fnName) + " on " + FNameToString(targetName);
+    }
     return true;
 }
 
@@ -957,9 +1045,10 @@ UObject* EngineBridge::FindObjectByPath(const std::string& path, const char* cla
     const std::string want = LowerAscii(path);
     const size_t dot = want.rfind('.');
     const std::string leaf = dot == std::string::npos ? want : want.substr(dot + 1);
+    ClassScan is(cls);   // v0.21.189: 25 ms a search before
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || (cls && !IsA(o, cls)) || IsPendingKill(o)) continue;
+        if (!o || (cls && !is.Is(o)) || IsPendingKill(o)) continue;
         if (LowerAscii(NameWithNumber(o)) != leaf) continue;           // cheap test first
         if (LowerAscii(FullPath(o, 12)) == want) return o;
     }

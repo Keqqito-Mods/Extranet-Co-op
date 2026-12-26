@@ -11,6 +11,7 @@
 #include <cwchar>
 #include <thread>
 
+#include "Config.hpp"
 #include "Log.hpp"
 
 namespace ME3Coop {
@@ -456,6 +457,7 @@ void StartStallWatch(std::function<double()> msSinceTick, std::function<bool()> 
         bool inStall = false;
         bool wasArmed = false;
         bool fullWritten = false;
+        bool fullOn = false;       // ME3 v0.21.183 (all games): [Debug] FullHangDump in <Mod>.ini, read while the game still ticks
         double stallDumpAt = 0;
         while (written < 3 || (inStall && !fullWritten)) {
             Sleep(1000);
@@ -466,14 +468,21 @@ void StartStallWatch(std::function<double()> msSinceTick, std::function<bool()> 
             if (since < 2000.0) {                                                   // ticking: remember whether in a world
                 inStall = false;
                 wasArmed = armed();
-                if (clock - lastModsMs > 60000.0) { lastModsMs = clock; RefreshModules(); }   // v0.18.6 (T1.3)
+                if (clock - lastModsMs > 60000.0) {   // v0.18.6 (T1.3)
+                    lastModsMs = clock;
+                    RefreshModules();
+                    const bool on = Config::FullHangDump();
+                    if (on != fullOn) Log(std::string("CrashDump: [Debug] FullHangDump is ") + (on ? "on: a hang of about 40 s writes one full-memory dump" : "off"));
+                    fullOn = on;
+                }
                 continue;
             }
             // v0.18.6 (WORKLIST_2026-10-21 T1.3): a stall still there 30 s after its dump gets one full-memory dump per run
             // (the heap too: the objects and locks the threads wait on), when the disk has room for it.
             if (inStall && !fullWritten && since - stallDumpAt >= 30000.0) {
                 fullWritten = true;
-                WriteFullStallDump(since);
+                if (fullOn) WriteFullStallDump(since);
+                else Log("CrashDump: the stall goes on; no full-memory dump ([Debug] FullHangDump=1 in the mod's ini turns it on)");
                 continue;
             }
             if (inStall || !wasArmed || since < 10000.0 || written >= 3) continue;

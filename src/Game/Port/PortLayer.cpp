@@ -3,7 +3,10 @@
 // EngineBridgeGame.cpp.
 #include "GameLayer.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <string>
+#include <vector>
 
 #include "Core/GameInfo.hpp"
 #include "Core/Log.hpp"
@@ -41,7 +44,13 @@
 #include "PortWorld.hpp"
 #include "ProbeConsole.hpp"
 
+#include <intrin.h>   // __rdtsc
+#include <psapi.h>    // K32GetProcessMemoryInfo
+
 namespace ME3Coop {
+#if ME_GAME == 2
+namespace PortGame { void KeepPossessedLevelTickEnd(); }   // PortGameLE2.cpp
+#endif
 namespace GameLayer {
 
 void Initialize() {
@@ -74,44 +83,160 @@ void Initialize() {
     Log(std::string("GameLayer (") + GameInfo::kGameTitle + "): co-op modules ready (squad, story borrowing, ranks, scenes, enemy census, host revive, co-op regen, loot, squad selection hold, saves, world, combat, shots, conversations, voting, Kismet, plot, chat)");
 }
 
+// v0.21.252 (me2-qa 004212: 18 and 35 ms between a probe command and the end of the same tick): what our tick costs the game's frame.
+// In a session, one line a minute: the average and worst tick, how many were slow, and the modules that took most. The work our
+// ProcessEvent hook does outside the tick isn't in it. Game thread only.
+namespace {
+struct Cost { const char* name; double sum = 0, worst = 0; };
+std::vector<Cost> s_costs;                          // one per module, by its name's address
+const char* s_tickMost = "";                        // this tick's slowest module
+double s_tickMostMs = 0;
+// v0.21.256 (me2-qa 004230, F4230-1: one tick of 703 ms, 9.5 of it in a module): when each part of this tick began, and how long the
+// game thread really ran in it (a thread's cycle count is in TSC ticks): far less than the tick means it waited or other work had the CPU
+double s_preAt = 0, s_preEnd = 0, s_modulesAt = 0, s_modulesEnd = 0;
+uint64_t s_cycles0 = 0, s_tsc0 = 0;
+// v0.21.257 (me2-qa 004240: four slow ticks in one second on both copies, in different modules, the threads running): the page faults of
+// the whole process and the thread's time inside Windows (counted in steps of about 16 ms) tell our work from memory being paged back in
+DWORD s_faults0 = 0;
+double s_kernel0 = 0;
+DWORD PageFaults() { PROCESS_MEMORY_COUNTERS c{}; c.cb = sizeof(c); return K32GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof(c)) ? c.PageFaultCount : 0; }
+double KernelMs() {
+    FILETIME a, b, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
+    return static_cast<double>((static_cast<uint64_t>(k.dwHighDateTime) << 32) | k.dwLowDateTime) / 10000.0;
+}
+uint64_t ThreadCycles() { ULONG64 c = 0; return QueryThreadCycleTime(GetCurrentThread(), &c) ? c : 0; }
+struct Lap {
+    double at = EngineBridge::NowMs();
+    void operator()(const char* name) {
+        const double now = EngineBridge::NowMs(), ms = now - at;
+        at = now;
+        auto it = std::find_if(s_costs.begin(), s_costs.end(), [&](const Cost& c) { return c.name == name; });
+        if (it == s_costs.end()) { s_costs.push_back(Cost{ name }); it = s_costs.end() - 1; }
+        it->sum += ms;
+        it->worst = std::max(it->worst, ms);
+        if (ms > s_tickMostMs) { s_tickMostMs = ms; s_tickMost = name; }
+    }
+};
+} // namespace
+
 void PreTick() {
+    s_tickMostMs = 0;
+    s_tickMost = "";
+    s_modulesAt = s_modulesEnd = 0;
+    s_faults0 = PageFaults();
+    s_kernel0 = KernelMs();
+    s_cycles0 = ThreadCycles();
+    s_tsc0 = __rdtsc();
+    Lap lap;
+    s_preAt = lap.at;
     PortSquad::Get().RefreshPawnCache();   // before any handler looks up pawns this frame
+    lap("pawn list");
+    s_preEnd = lap.at;
 }
 
 void Tick() {
-    PortSquad::Get().Tick();
-    PortBorrow::Get().Tick();              // after the squad: lends decided on this frame's claims
-    PortRevive::Get().Tick();
-    PortRegen::Get().Tick();               // v0.19.10: after the squad (its claims and possession are this frame's)
-    PortWorld::Get().Tick();
-    PortHelm::Get().Tick();                // v0.19.152
-    PortSave::Get().Tick();
-    ProbeConsole::Get().Tick();
-    PortProbe::Get().Tick();               // cooptest feed (single-PC tests)
-    PortGame::ProbeTick();                 // the Stage 1 watchers (pause, conversation, loadsave checks)
-    PortHud::Get().Tick();
-    PortTalk::Get().Tick();
-    PortRanks::Get().Tick();
-    PortPlot::Get().Tick();
-    PortCombat::Get().Tick();
-    PortCensus::Get().Tick();             // after the combat mirror: its unmatched list is fresh
-    PortLoot::Get().Tick();               // v0.19.12: pickups through the host
-    PortIntro::Get().Tick();              // v0.19.13: the squad selection hold and the clients' cover
-    PortReact::Get().Tick();              // v0.20.23
-    PortCastFx::Get().Tick();             // v0.19.16: other players' casts (fake casts on copies)
-    PortFx::Get().Tick();                  // after the combat mirror: the puppets it replays on are indexed
-    PortKismet::Get().Tick();
-    PortScenes::Get().Tick();             // after the Kismet mirror: a mirrored event may have run an op already
+    Lap lap;
+    s_modulesAt = lap.at;
+    PortSquad::Get().Tick(); lap("PortSquad");
+    PortBorrow::Get().Tick(); lap("PortBorrow");              // after the squad: lends decided on this frame's claims
+    PortRevive::Get().Tick(); lap("PortRevive");
+    PortRegen::Get().Tick(); lap("PortRegen");               // v0.19.10: after the squad (its claims and possession are this frame's)
+    PortWorld::Get().Tick(); lap("PortWorld");
+    PortHelm::Get().Tick(); lap("PortHelm");                // v0.19.152
+    PortSave::Get().Tick(); lap("PortSave");
+    ProbeConsole::Get().Tick(); lap("ProbeConsole");
+    PortProbe::Get().Tick(); lap("PortProbe");               // cooptest feed (single-PC tests)
+    PortGame::ProbeTick(); lap("ProbeTick");                 // the Stage 1 watchers (pause, conversation, loadsave checks)
+    PortHud::Get().Tick(); lap("PortHud");
+    PortTalk::Get().Tick(); lap("PortTalk");
+    PortRanks::Get().Tick(); lap("PortRanks");
+    PortPlot::Get().Tick(); lap("PortPlot");
+    PortCombat::Get().Tick(); lap("PortCombat");
+    PortCensus::Get().Tick(); lap("PortCensus");             // after the combat mirror: its unmatched list is fresh
+    PortLoot::Get().Tick(); lap("PortLoot");               // v0.19.12: pickups through the host
+    PortIntro::Get().Tick(); lap("PortIntro");              // v0.19.13: the squad selection hold and the clients' cover
+    PortReact::Get().Tick(); lap("PortReact");              // v0.20.23
+    PortCastFx::Get().Tick(); lap("PortCastFx");             // v0.19.16: other players' casts (fake casts on copies)
+    PortFx::Get().Tick(); lap("PortFx");                  // after the combat mirror: the puppets it replays on are indexed
+    PortKismet::Get().Tick(); lap("PortKismet");
+    PortScenes::Get().Tick(); lap("PortScenes");             // after the Kismet mirror: a mirrored event may have run an op already
 #if ME_GAME == 1
-    PortSquad::Get().ReleaseIfLevelLeaves();   // v0.21.360
+    PortSquad::Get().ReleaseIfLevelLeaves(); lap("level keep");   // v0.21.360
+#elif ME_GAME == 2
+    PortGame::KeepPossessedLevelTickEnd(); lap("level keep");     // v0.21.251: ME2 asks the level back instead
 #endif
-    OpNet::Tick();                        // v0.19.119 (census #4)
-    PortStateNet::Tick();                 // ME1 v0.21.147 (automation item 1): our reports, round robin
-    StateNet::Tick();                     // then the digests and comparisons
-    PortOpResult::Get().Tick();           // v0.19.121: RandomSwitch links back on after a run that took the host's pick
+    OpNet::Tick(); lap("OpNet");                        // v0.19.119 (census #4)
+    PortStateNet::Tick(); lap("PortStateNet");                 // ME1 v0.21.147 (automation item 1): our reports, round robin
+    StateNet::Tick(); lap("StateNet");                     // then the digests and comparisons
+    PortOpResult::Get().Tick(); lap("PortOpResult");           // v0.19.121: RandomSwitch links back on after a run that took the host's pick
+    s_modulesEnd = lap.at;
 }
 
-void NoteTickCost(double) {}
+void NoteTickCost(double ms) {
+    static double s_since = 0, s_sum = 0, s_worst = 0;
+    static const char* s_worstIn = "";
+    static double s_worstInMs = 0;
+    static int s_ticks = 0, s_over5 = 0, s_over10 = 0, s_over20 = 0;
+    static int s_slowLines = 0;
+    static SYSTEMTIME s_worstAt{};
+    const double now = EngineBridge::NowMs();
+    const bool on = NetManager::Get().IsActive() && EngineBridge::Get().InGame();
+    if (on && ms >= 100.0 && s_modulesEnd > 0 && s_slowLines < 10) {   // v0.21.256: at most 10 a minute, as they happen
+        ++s_slowLines;
+        const uint64_t cycles = ThreadCycles() - s_cycles0, tsc = __rdtsc() - s_tsc0;
+        const double span = now - s_preAt, ran = tsc ? span * static_cast<double>(cycles) / static_cast<double>(tsc) : 0.0;
+        char slow[420];
+        snprintf(slow, sizeof(slow), "PortLayer: this tick took %.1f ms: before the pawn list %.1f, packets and queued work %.1f, modules %.1f (most: %s %.1f), after them %.1f; the game thread ran for %.1f of the last %.1f ms (%.0f inside Windows); %u page faults in the game",
+                 ms, std::max(0.0, ms - span), s_modulesAt - s_preEnd, s_modulesEnd - s_modulesAt, s_tickMost, s_tickMostMs, now - s_modulesEnd, ran, span,
+                 KernelMs() - s_kernel0, static_cast<unsigned>(PageFaults() - s_faults0));
+        const EngineBridge::TickTrace& trace = EngineBridge::Get().Trace();
+        std::string text = slow;
+        snprintf(slow, sizeof(slow), "; %d packets (longest: type %d, %.1f), %d queued tasks (longest %.1f)", trace.packets, trace.packetType, trace.packetMs, trace.tasks, trace.taskMs);
+        text += slow;
+        if (trace.partMs >= 5.0) { snprintf(slow, sizeof(slow), "; %s %.1f", trace.part, trace.partMs); text += slow; }
+        if (trace.callMs > 0) { snprintf(slow, sizeof(slow), "; longest call into the game %.1f: ", trace.callMs); text += slow + trace.call; }
+        Log(text);
+    }
+    if (on && s_ticks > 0 && now - s_since < 60000.0) {
+        ++s_ticks;
+        s_sum += ms;
+        if (ms > s_worst) { s_worst = ms; s_worstIn = s_tickMost; s_worstInMs = s_tickMostMs; GetLocalTime(&s_worstAt); }
+        s_over5 += ms > 5.0; s_over10 += ms > 10.0; s_over20 += ms > 20.0;
+        return;
+    }
+    if (on && s_ticks > 0) {
+        double inModules = 0;
+        for (const Cost& c : s_costs) inModules += c.sum;
+        std::sort(s_costs.begin(), s_costs.end(), [](const Cost& a, const Cost& b) { return a.sum > b.sum; });
+        char line[320];
+        snprintf(line, sizeof(line), "PortLayer: our tick over %.0f s: %.2f ms on average of a %.1f ms frame; over 5 ms %d, 10 ms %d, 20 ms %d of %d; worst %.1f ms (%.1f in %s) at %02d:%02d:%02d.%03d; most:",
+                 (now - s_since) / 1000.0, s_sum / s_ticks, (now - s_since) / s_ticks, s_over5, s_over10, s_over20, s_ticks, s_worst, s_worstInMs, s_worstIn,
+                 s_worstAt.wHour, s_worstAt.wMinute, s_worstAt.wSecond, s_worstAt.wMilliseconds);
+        std::string text = line;
+        for (size_t i = 0; i < s_costs.size() && i < 6; ++i) {
+            snprintf(line, sizeof(line), " %s %.2f (worst %.1f),", s_costs[i].name, s_costs[i].sum / s_ticks, s_costs[i].worst);
+            text += line;
+        }
+        snprintf(line, sizeof(line), " outside the modules %.2f", std::max(0.0, s_sum - inModules) / s_ticks);
+        text += line;
+        std::string spikes;   // v0.21.256: the other modules that once took 20 ms or more
+        for (size_t i = 6; i < s_costs.size(); ++i) {
+            if (s_costs[i].worst < 20.0) continue;
+            snprintf(line, sizeof(line), "%s%s %.1f", spikes.empty() ? "" : ", ", s_costs[i].name, s_costs[i].worst);
+            spikes += line;
+        }
+        Log(text + (spikes.empty() ? "" : "; other worst values: " + spikes));
+    }
+    // a new minute (or none: no session, no world); this tick belongs to no minute
+    for (Cost& c : s_costs) c.sum = c.worst = 0;
+    s_since = now;
+    s_sum = s_worst = s_worstInMs = 0;
+    s_worstIn = "";
+    s_over5 = s_over10 = s_over20 = s_slowLines = 0;
+    s_worstAt = SYSTEMTIME{};
+    s_ticks = on ? 1 : 0;
+}
 
 void OnSessionStarted() {
     PortSquad::Get().OnSessionStarted();

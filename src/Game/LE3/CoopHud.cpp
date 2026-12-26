@@ -204,7 +204,8 @@ void CoopHud::StatusTick(double now) {
         // v0.21.156 (E3904-1): a status wait still queued behind another box is over too. "Hold on" waited behind "You have been
         // revived.", its "Go ahead" said nothing (no "Hold on" showed), and then "Hold on" came up and stayed through the car scene
         m_noticeQueue.erase(std::remove_if(m_noticeQueue.begin(), m_noticeQueue.end(), [](const Notice& q) { return q.fromStatus && q.wait; }), m_noticeQueue.end());
-        const bool skip = !NetManager::Get().IsActive() || !EngineBridge::Get().InGame() ||
+        const bool skip = text.empty() ||   // v0.21.185: only ends the wait that shows
+                          !NetManager::Get().IsActive() || !EngineBridge::Get().InGame() ||
                           text.find("needed by the story") != std::string::npos;   // the story banner says it already
         // a new status replaces one that hasn't shown yet ("Hold on" then "Go ahead" 50 ms later: neither shows)
         const bool cancels = m_hasPendingStatus && m_pendingStatus.text.rfind("Hold on", 0) == 0 && text == "Go ahead.";

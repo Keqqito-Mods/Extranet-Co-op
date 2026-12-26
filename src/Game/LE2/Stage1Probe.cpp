@@ -1,4 +1,5 @@
 #include "Stage1Probe.hpp"
+#include "FocusSound.hpp"
 #include "MedigelLE2.hpp"
 #include "HudWatchLE2.hpp"
 
@@ -30,6 +31,9 @@
 #include "PortSquad.hpp"
 
 namespace ME3Coop {
+extern bool g_followForcedSpawners;   // PortScenes.cpp (v0.21.264)
+extern bool g_holdEnemySpawners;      // PortScenes.cpp, v0.21.267
+namespace PortGame { extern bool g_le2TouchRun; }   // PortGameLE2.cpp (v0.21.262)
 void PortSquadMenuProbe(const std::string& line);   // v0.21.13: src/Game/Port/PortUI.cpp
 
 using namespace Sdk;
@@ -2220,6 +2224,22 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "henchrecords") HenchRecords();
     else if (cmd == "door") Door(arg);
     else if (cmd == "skillgame") SkillGame(arg);   // v0.21.186
+    else if (cmd == "followforced") {   // v0.21.264 (F4273-1): 0 = a spawner we started for the host may run by itself again, as before
+        if (!arg.empty()) g_followForcedSpawners = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: followforced ") + (g_followForcedSpawners ? "1 (a spawner we had to start follows the host's runs)" : "0 (as up to v0.21.263)"));
+    }
+    else if (cmd == "focusmute") {   // v0.21.268 (F4284-1): 1 = the game mutes itself without the focus, as up to v0.21.267
+        if (!arg.empty()) FocusSound::SetGameMutes(std::atoi(arg.c_str()) != 0);
+        Log("Probe: focusmute " + FocusSound::Describe());
+    }
+    else if (cmd == "holdspawners") {   // v0.21.267 (F4284-1)
+        if (!arg.empty()) g_holdEnemySpawners = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: holdspawners ") + (g_holdEnemySpawners ? "1 (a client's enemy spawners run for the host's runs only)" : "0 (as up to v0.21.266)"));
+    }
+    else if (cmd == "touchrun") {   // v0.21.262: 0 = a replayed touch only tests, as before
+        if (!arg.empty()) PortGame::g_le2TouchRun = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: touchrun ") + (PortGame::g_le2TouchRun ? "1 (the host's touch events run here)" : "0 (they only test, as up to v0.21.261)"));
+    }
     else if (cmd == "kismetwatch") {
         m_kismetWatch = Lower(arg) != "off";
         m_usedEvents.clear();

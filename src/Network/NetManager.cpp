@@ -238,6 +238,7 @@ void NetManager::Pump() {
     if (IsHost() && !IsSimulated() && HostingOnSteam()) {
         const double now = EngineBridge::NowMs();
         if (now >= m_nextPresenceMs) {
+            struct Timed { double t0; ~Timed() { EngineBridge::Get().Trace().Part("Steam rich presence", EngineBridge::NowMs() - t0); } } timed{ now };
             m_nextPresenceMs = now + 10000.0;
             if (GameState::Get().Settings().steamJoinable.load()) {
                 const int players = 1 + ConnectedClientCount();
@@ -249,7 +250,10 @@ void NetManager::Pump() {
             }
         }
     }
-    for (NetEvent& ev : m_transport.PollEvents()) {
+    const double pollAt = EngineBridge::NowMs();
+    std::vector<NetEvent> events = m_transport.PollEvents();
+    EngineBridge::Get().Trace().Part("taking the network thread's packets", EngineBridge::NowMs() - pollAt);
+    for (NetEvent& ev : events) {
         switch (ev.kind) {
         case NetEvent::Kind::Connected:
             if (IsClient()) {
@@ -284,7 +288,14 @@ void NetManager::Pump() {
             OnSessionEnded("Could not reach the host (timed out). Check the IP, port and firewall.");
             break;
         case NetEvent::Kind::Packet: {
-            if (!ev.data.empty()) Dispatch(ev.slot, ev.data.data(), ev.data.size());
+            if (!ev.data.empty()) {
+                const double t0 = EngineBridge::NowMs();
+                Dispatch(ev.slot, ev.data.data(), ev.data.size());
+                const double ms = EngineBridge::NowMs() - t0;
+                EngineBridge::TickTrace& trace = EngineBridge::Get().Trace();   // v0.21.257
+                ++trace.packets;
+                if (ms > trace.packetMs) { trace.packetMs = ms; trace.packetType = ev.data[0]; }
+            }
             break;
         }
         }

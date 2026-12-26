@@ -3,6 +3,7 @@
 // keeps health, shields and the squad on the pawn's behavior (BioPawn.m_oBehavior), freezes an AI by swapping its
 // controller (ChangeAI(BioAI_Inactive) / RestoreAI), and loads a save by name through the console as its QuickLoad does.
 #include "EngineBridge.hpp"
+#include "ClassScan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -515,9 +516,10 @@ void PlayerGroupSwapTick() {
     UClass* playerVar = eb.FindClass("SeqVar_Player");
     TArray<UObject*>* objs = eb.GObjects();
     if (!interpCls || !playerVar || !objs || !objs->Data) return;
+    ClassScan interps(interpCls);   // v0.21.365: every tick, up to 2 s
     for (int i = 0; i < objs->Count; ++i) {
         UObject* op = objs->Data[i];
-        if (!op || !eb.IsA(op, interpCls) || eb.IsPendingKill(op) || !(Field<uint32_t>(op, Interp_Flags) & Interp_bIsPlaying)) continue;
+        if (!op || !interps.Is(op) || eb.IsPendingKill(op) || !(Field<uint32_t>(op, Interp_Flags) & Interp_bIsPlaying)) continue;
         auto& insts = Field<TArray<UObject*>>(op, Interp_GroupInst);
         for (int g = 0; insts.Data && g < std::min(insts.Count, 64); ++g) {
             UObject* gi = insts.Data[g];

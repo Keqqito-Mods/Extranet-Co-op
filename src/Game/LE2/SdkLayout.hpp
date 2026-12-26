@@ -321,6 +321,17 @@ static_assert(PartySelect_lstAppearances == PartySelect_lstMemberInfo + 0x10 && 
 constexpr size_t BioWorldInfo_CurrentConversation = 0x0A4C;  // UBioConversation* m_oCurrentConversation (no controller in LE2)
 constexpr size_t BioWorldInfo_FlagsB0C = 0x0B0C;
 constexpr uint32_t BioWorldInfo_bPausedByFocusLoss = 0x00000400;
+// v0.21.268 (F4284-1), MassEffect2.exe 2.0.0.48602, read in the image: the window procedure's WM_ACTIVATEAPP case (0x97ca15) writes AppActive
+// and calls the sound device's slot 0x338 (posts the Wwise event 'Game_Mute') or 0x340 ('Game_UnMute')
+constexpr uintptr_t RVA_AppActive = 0x1b64718;               // int: our program is the active one
+constexpr uintptr_t RVA_WwiseDeviceVtable = 0x11f1098;       // UWwiseAudioDevice's class table
+constexpr uintptr_t RVA_WwiseGameMute = 0x8ef790;
+constexpr uintptr_t RVA_WwiseGameUnMute = 0x8ef7f0;
+constexpr uintptr_t RVA_GEngine = 0x175ef28;
+constexpr size_t WwiseDevice_SlotMute = 0x338, WwiseDevice_SlotUnMute = 0x340;
+constexpr size_t Engine_Client = 0x798;                      // UClient*
+constexpr size_t Client_SlotGetAudioDevice = 0x2E8;
+constexpr size_t WwiseDevice_Flags330 = 0x330;               // bit 0: running (the device posts 'Game_Pause'/'Game_Resume' when it changes, 0x8eb7a0)
 constexpr size_t BioPawn_Squad = 0x0834;                     // ABioBaseSquad*
 // v0.21.247 (F4127-1): what BioPawn.IsHostile goes by (native, exe+0xaa4c00): the pawn's FactionClass, else its squad's SquadFaction, else not hostile
 constexpr size_t BioPawn_FactionClass = 0x0770;              // UClass* (ABioPawn; OldFactionClass follows)
@@ -684,7 +695,9 @@ constexpr uint32_t AttachToActor_bDetach = 0x1u;
 constexpr size_t Interp_Flags170       = 0x0170;           // bIsPlaying 0x1, bPaused 0x2
 constexpr size_t SeqVarFloat_FloatValue = 0x0090;          // float (USeqVar_Float)
 static_assert(Interp_PlayRate + 4 == Interp_Position && Interp_Flags170 == Interp_Position + 0x18, "USeqAct_Interp (LE2)");
+constexpr size_t InterpData_InterpLength = 0x00B8;         // float (UInterpData, Engine_classes.h LE2; v0.21.260, S1)
 constexpr size_t InterpData_InterpGroups = 0x0090;         // TArray<UInterpGroup*> (UInterpData)
+static_assert(InterpData_InterpLength == InterpData_InterpGroups + 0x28, "UInterpData (LE2)");
 constexpr size_t Actor_Base            = 0x01A0;           // AActor*
 // v0.19.116 (probe pets): AActor.Owner / Instigator (Engine_classes.h LE2)
 constexpr size_t Actor_OwnerField      = 0x0198;
@@ -703,6 +716,9 @@ constexpr size_t SeqEvent_ReTriggerDelay = 0x0118;         // float
 constexpr size_t SeqEvent_WhoTriggers  = 0x0125;           // byte
 constexpr size_t SeqEventUsed_InteractDistance = 0x0160;   // float (USeqEvent_Used)
 constexpr size_t SeqEventUsed_Flags    = 0x0164;
+constexpr size_t SeqEventTouch_Flags   = 0x0158;          // bForceOverlapping 0x1, bUseInstigator 0x2, m_bIgnoreVehicleTransitions 0x4, bAllowDeadPawns 0x8
+constexpr uint32_t SeqEventTouch_bForceOverlapping = 0x00000001;
+static_assert(SeqEventTouch_Flags == 0x0148 + 0x10, "USeqEvent_Touch (LE2): after TouchedList");
 constexpr uint32_t SeqEventUsed_bAimToInteract = 0x00000001;
 constexpr size_t Sequence_Flags        = 0x0190;           // USequence
 constexpr uint32_t Sequence_bEnabled   = 0x00000002;
@@ -975,6 +991,9 @@ struct PlotSetFloat { int32_t nIndex; float fValue; };
 struct PlotGetInt { int32_t nIndex; int32_t ReturnValue; };
 struct PlotGetFloat { int32_t nIndex; float ReturnValue; };
 // USequenceEvent_execCheckActivate_Parms (LE2: no bSFXForceThisFrame, return at 0x28)
+// USeqEvent_Touch_execCheckTouchActivate_Parms, the same for CheckUnTouchActivate (Engine_f_structs.h LE2)
+struct CheckTouchActivate { void* InOriginator; void* InInstigator; uint32_t bTest; uint32_t ReturnValue; };
+static_assert(offsetof(CheckTouchActivate, bTest) == 0x10 && offsetof(CheckTouchActivate, ReturnValue) == 0x14, "CheckTouchActivate layout (LE2)");
 struct CheckActivate { void* InOriginator; void* InInstigator; uint32_t bTest; TArrayRaw ActivateIndices; uint32_t bPushTop; uint32_t ReturnValue; };
 static_assert(offsetof(CheckActivate, ActivateIndices) == 0x14 && offsetof(CheckActivate, bPushTop) == 0x24 &&
               offsetof(CheckActivate, ReturnValue) == 0x28, "CheckActivate layout (LE2)");

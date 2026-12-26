@@ -9,8 +9,10 @@
 //   * Live ENet loopback: host + 2 clients, fixed slots, gating, kick, slot reuse
 //   * Injection builders (v0.6.0 single-PC harness): every built packet passes PacketRules
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -1233,6 +1235,89 @@ static void TestInterpolation() {
     CHECK(yawNorm > 64000 || yawNorm < 1000);
 }
 
+static void TestInterpMeter() {
+    std::printf("[interpolation meter]\n");
+    // A pawn runs in a circle; messages every `gapMs`, each up to `jitterMs` late (never out of order); shown at 60 fps.
+    const auto run = [](double gapMs, double jitterMs, InterpMeter& m, bool follow = false) {
+        InterpolationBuffer b;
+        b.FollowConnection(follow);
+        uint32_t seed = 12345, seq = 0;
+        double nextSend = 0, lastArrive = 0;
+        std::vector<std::pair<double, TransformSample>> wire;
+        for (double t = 0; t < 20000.0; t += 1000.0 / 60.0) {
+            while (nextSend <= t) {
+                TransformSample s{};
+                const double a = nextSend / 1000.0 * 2.0;   // 300 units round, 600 units a second
+                s.sequence = ++seq; s.senderTimeMs = static_cast<uint32_t>(nextSend);
+                s.pos[0] = static_cast<float>(300.0 * std::cos(a)); s.pos[1] = static_cast<float>(300.0 * std::sin(a));
+                s.vel[0] = static_cast<float>(-600.0 * std::sin(a)); s.vel[1] = static_cast<float>(600.0 * std::cos(a));
+                seed = seed * 1103515245u + 12345u;
+                lastArrive = std::max(lastArrive, nextSend + 30.0 + jitterMs * ((seed >> 16) & 0x7FFF) / 32767.0);
+                wire.push_back({ lastArrive, s });
+                nextSend += gapMs;
+            }
+            while (!wire.empty() && wire.front().first <= t) { b.PushMeasured(wire.front().second, t, m); wire.erase(wire.begin()); }
+            b.NoteShown(t, m);
+        }
+        return b.DelayMs(20000.0);
+    };
+    InterpMeter good, longGap, jitter;
+    run(50.0, 0.0, good); run(117.0, 0.0, longGap); run(100.0, 80.0, jitter);
+    std::printf("  50 ms apart: %s\n  117 ms apart: %s\n  100 ms apart, up to 80 late: %s\n", good.Line().c_str(), longGap.Line().c_str(), jitter.Line().c_str());
+    CHECK(good.shown > 1000 && good.past == 0 && good.fixes == 0);
+    CHECK(longGap.past > 0 && longGap.held == 0);
+    CHECK(jitter.past > longGap.past && jitter.fixMax > longGap.fixMax && jitter.late > 0);
+    CHECK(jitter.Fix95() > 1.0 && jitter.Fix95() <= jitter.fixMax && jitter.teleports == 0);
+    // C1 step 2: a buffer that follows the connection waits longer on an uneven one, and stays at 100 ms on a good one
+    InterpMeter good2, jitter2;
+    const double d1 = run(50.0, 0.0, good2, true), d2 = run(100.0, 80.0, jitter2, true);
+    std::printf("  following: 50 ms apart, delay %.0f: %s\n  100 ms apart, up to 80 late, delay %.0f: %s\n", d1, good2.Line().c_str(), d2, jitter2.Line().c_str());
+    CHECK(std::fabs(d1 - kInterpDelayMs) < 10.0 && good2.past == 0 && good2.fixes == 0);
+    CHECK(d2 > 120.0 && d2 <= kMaxFollowDelayMs && jitter2.past * 4 < jitter.past && jitter2.fixes < jitter.fixes);
+    {   // the shown time never runs backwards or jumps while the delay changes, and a hold-up doesn't stretch it
+        InterpolationBuffer f; f.FollowConnection(true);
+        TransformSample p{}, o; double at = 0, last = -1, lastT = 0; uint32_t q = 0;
+        for (double t = 0; t < 30000.0; t += 10.0) {
+            if (t >= at) { p.sequence = ++q; p.senderTimeMs = static_cast<uint32_t>(at); f.Push(p, t); at += 100.0; }
+            const double shown = t - f.DelayMs(t);
+            if (last >= 0) CHECK(shown > lastT && shown - lastT < 10.0 * 1.06);
+            last = 0; lastT = shown;
+        }
+        CHECK(f.Sample(30000.0, o));
+        p.sequence = ++q; p.senderTimeMs = 30000; f.Push(p, 31200.0);   // 1.2 s late
+        CHECK(f.DelayMs(40000.0) < 120.0);
+        f.Reset(); CHECK(f.DelayMs(0.0) == kInterpDelayMs);
+    }
+    {   // C1 step 3: a message earlier than all before moves the clock by the slew, not in one step
+        InterpolationBuffer f, plain; f.FollowConnection(true);
+        TransformSample p{}, a, b; p.vel[0] = 1000.0f; uint32_t q = 0; double worst = 0, worstPlain = 0;
+        for (int i = 0; i < 60; ++i) {
+            const double sent = i * 50.0, at = sent + (i == 40 ? 10.0 : 60.0);   // the 41st is 50 ms early
+            p.sequence = ++q; p.senderTimeMs = static_cast<uint32_t>(sent); p.pos[0] = static_cast<float>(sent);   // 1 unit a millisecond
+            const bool had = f.Sample(at, a) && plain.Sample(at, b);
+            const float wasF = a.pos[0], wasP = b.pos[0];
+            f.Push(p, at); plain.Push(p, at);
+            if (!had || !f.Sample(at, a) || !plain.Sample(at, b)) continue;
+            if (i > 5) { worst = std::max(worst, std::fabs(static_cast<double>(a.pos[0]) - wasF)); worstPlain = std::max(worstPlain, std::fabs(static_cast<double>(b.pos[0]) - wasP)); }
+        }
+        std::printf("  a message 50 ms early: the shown place jumps %.1f units, without following %.1f\n", worst, worstPlain);
+        CHECK(worst < 1.0 && worstPlain > 40.0);
+    }
+    {   // a pawn whose messages stopped is counted apart
+        InterpolationBuffer f; InterpMeter q2; TransformSample p{}; p.sequence = 1; p.vel[0] = 300.0f; f.Push(p, 0.0);
+        for (double t = 0; t < 2000.0; t += 10.0) f.NoteShown(t, q2);
+        CHECK(q2.silent > 130 && q2.shown > 50 && q2.shown + q2.silent == 200 && q2.pastMaxMs <= InterpMeter::kSilentMs);
+    }
+    // Measuring changes nothing that is shown
+    InterpolationBuffer x, y; InterpMeter m; TransformSample s{}, a, b;
+    for (uint32_t i = 1; i <= 40; ++i) {
+        s.sequence = i; s.senderTimeMs = i * 100; s.pos[0] = static_cast<float>(i * i); s.vel[0] = 50.0f;
+        const double at = i * 100.0 + (i % 3) * 25.0;
+        CHECK(x.Push(s, at) == y.PushMeasured(s, at, m));
+        CHECK(x.Sample(at + 40.0, a) && y.Sample(at + 40.0, b) && a.pos[0] == b.pos[0]);
+    }
+}
+
 static void Pump(std::vector<NetTransport*> ts, std::vector<std::vector<NetEvent>>& sinks, int ms) {
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (std::chrono::steady_clock::now() < end) {
@@ -1568,6 +1653,7 @@ int main() {
     TestZip();
     TestKeyNames();
     TestInterpolation();
+    TestInterpMeter();
     TestLoopback();
     TestRejoinSlot();
     TestCompositeP2P();   // v0.12.0

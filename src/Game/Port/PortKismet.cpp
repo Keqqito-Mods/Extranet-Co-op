@@ -1,4 +1,5 @@
 #include "PortKismet.hpp"
+#include "EngineHook.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,12 +10,14 @@
 #include "Network/NetManager.hpp"
 #include "Util/Validation.hpp"
 #include "GameState.hpp"
+#include "PortBorrow.hpp"
 #include "PortCombat.hpp"
 #include "PortGame.hpp"
 #include "PortPlot.hpp"
 #include "PortScenes.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
+#include "ClassScan.hpp"
 
 namespace ME3Coop {
 
@@ -128,6 +131,7 @@ void PortKismet::OnSessionEnded() {
     m_noSquadSinceMs = 0; m_noSquadStage = 0;
 #endif
     m_hostAsks.clear();
+    m_hostBusy.clear();
     m_hubPrompt = HubPromptState{};
     m_hubWaiting = false;
     m_hubWaitLine.clear();
@@ -146,9 +150,12 @@ void PortKismet::ResetWorld() {
     m_shutGates.clear();
 #endif
     m_hostAsks.clear();
+    m_hostBusy.clear();
     m_cursor = 0;
     m_fullPass = false;
     m_logged = m_problemLogs = m_dupLogs = 0;
+    m_dupSaid.clear();
+    m_dupRan.clear();
     m_touchBlocked = 0;
     m_hubBlockedCount = m_hubLogs = m_hubPressLogs = 0;   // v0.19.12: the old world's events are gone with it
     m_lockerBlocked = 0;
@@ -281,18 +288,52 @@ uint32_t PortKismet::TouchSide(const Entry& e, uint32_t mask) const {
         for (int b = 0; b < count(1) && !shared; ++b) shared = linked(0, a) && linked(0, a) == linked(1, b);
     if (!shared) return mask;
     const auto& touched = Field<TArray<UObject*>>(e.evt, SeqEventTouch_TouchedList);
-    const bool inside = touched.Data && touched.Count > 0;
+    // v0.21.371 (me1-qa 004286: HenchmenBanter Touch_3, two in it, one left: 'someone in it' read as Touched): someone new in it = Touched, else
+    // someone gone = UnTouched; the same as last time, or a first run: by whether anyone is in it
+    std::vector<const void*> in;
+    for (int i = 0; touched.Data && i < std::min(touched.Count, 64); ++i) in.push_back(touched.Data[i]);
+    const auto has = [](const std::vector<const void*>& v, const void* o) { return std::find(v.begin(), v.end(), o) != v.end(); };
+    const bool came = std::any_of(in.begin(), in.end(), [&](const void* o) { return !has(e.touchIn, o); });
+    const bool left = std::any_of(e.touchIn.begin(), e.touchIn.end(), [&](const void* o) { return !has(in, o); });
+    const bool inside = e.touchInKnown && !came && left ? false : !in.empty();
+    const size_t before = e.touchIn.size(), nowIn = in.size();
+    e.touchIn = std::move(in);
+    e.touchInKnown = true;
     const uint32_t side = inside ? 0x1u : 0x2u;
     static int s_logs = 0;
     if (s_logs < 20) {
         ++s_logs;
-        Log("PortKismet: " + e.path + ": Touched and UnTouched lead to the same op; " + std::to_string(inside ? touched.Count : 0) +
-            " in it now, so this run was its " + (inside ? "Touched" : "UnTouched") + " (only that output sent)");
+        Log("PortKismet: " + e.path + ": Touched and UnTouched lead to the same op; " + std::to_string(nowIn) +
+            " in it now (" + std::to_string(before) + " before), so this run was its " + (inside ? "Touched" : "UnTouched") + " (only that output sent)");
     }
     return (mask & ~0x3u) | side;
 #else
     return mask;
 #endif
+}
+
+// v0.21.367: a linked output that isn't sent and may have run all the same: its ops all ran at the snapshot already (their counts don't move
+// then), or its link is delayed past our look. Said once per event; not sent, since a guess would run the wrong chain on the clients
+void PortKismet::SayUnjudged(Entry& e, uint32_t mask) {
+    auto& outs = Field<TArray<uint8_t>>(e.evt, SeqOp_OutputLinks);
+    uint32_t running = 0, delayed = 0;
+    size_t n = 0;
+    for (int i = 0; outs.Data && i < outs.Count && i < 32; ++i) {
+        uint8_t* out = outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride;
+        const int links = std::min(std::max(Field<TArray<uint8_t>>(out, SeqOutputLink_Links).Count, 0), 64);
+        bool all = links > 0;
+        for (int k = 0; k < links; ++k, ++n) if (n >= e.targetCounts.size() || e.targetCounts[n] >= 0) all = false;
+        if (links == 0 || (mask & (1u << i)) || (Field<uint32_t>(out, SeqOutputLink_Flags) & SeqOutputLink_bDisabled)) continue;
+        if (Field<float>(out, SeqOutputLink_ActivateDelay) * 1000.0f >= m_settleMs) delayed |= 1u << i;
+        else if (all) running |= 1u << i;
+    }
+    if (!running && !delayed) return;
+    e.unjudgedSaid = true;
+    static int s_logs = 0;
+    if (++s_logs > 60) return;
+    char line[160];
+    snprintf(line, sizeof(line), ": outputs 0x%X sent; can't be judged: 0x%X (their ops were running already), 0x%X (delayed links)", mask, running, delayed);
+    Log("PortKismet: " + e.path + line);
 }
 
 uint32_t PortKismet::ImpulseMask(const Entry& e) const {
@@ -321,9 +362,10 @@ void PortKismet::ScanSlice() {
         for (size_t i = 0; i < m_events.size(); ++i) { m_byPtr[m_events[i].evt] = i; m_byHash.emplace(m_events[i].hash, i); }
     }
     const int end = std::min(objs->Count, m_cursor + kScanSlice);
+    ClassScan events(m_seqEventClass);   // v0.21.253
     for (int i = m_cursor; i < end; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, m_seqEventClass) || m_byPtr.count(o)) continue;
+        if (!o || !events.Is(o) || m_byPtr.count(o)) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         Entry e;
         e.evt = o;
@@ -524,11 +566,12 @@ const std::string& PortKismet::PersonalOf(Entry& e) {
 // ---------------------------------------------------------------------------------------------------------------
 void PortKismet::Tick() {
     EngineBridge& eb = EngineBridge::Get();
+    m_pathMemo.clear();   // v0.21.254
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); ResetWorld(); m_ownUse = OwnUseCheck{}; }
     NetManager& net = NetManager::Get();
     const bool enabled = GameState::Get().Settings().kismetSync.load();
     const bool active = m_watch || (enabled && net.IsActive());
-    if (m_touchBlocked && (!active || !net.IsClient() || !PortSquad::Get().IsPossessing())) TouchBlock(false);
+    if (m_touchBlocked && (!active || !net.IsClient() || !TouchesOff())) TouchBlock(false);
     if (!active || !eb.InGame() || !eb.WorldSettled()) { if (m_hubBlockedCount && !net.IsActive()) HubRestore("no session"); return; }
     if (!m_watch && !eb.InMission()) {   // v0.19.12 (Track 3 item 3): hubs sort their uses
         if (m_hostOnlyBlocked) HostOnlyBlockTick(false);   // v0.20.75: the host's fires are sent in missions only
@@ -555,7 +598,8 @@ void PortKismet::Tick() {
     m_lastMissionMs = now;
 #endif
     if (net.IsClient()) {
-        if (now >= m_touchNextMs) { m_touchNextMs = now + 500.0; TouchBlock(PortSquad::Get().IsPossessing() && GameState::Get().Settings().hostOnlyTriggers.load()); }
+        if (const void* p = PortSquad::Get().PossessedPawn(); p != m_touchPawn) { m_touchPawn = p; m_touchNextMs = 0; }   // v0.21.370: at once
+        if (now >= m_touchNextMs) { m_touchNextMs = now + 500.0; OwnTouchLog(); TouchBlock(TouchesOff() && GameState::Get().Settings().hostOnlyTriggers.load()); }
         ClientApplyPending(now);
 #if ME_GAME == 2
         ClientShutGates(now);
@@ -582,6 +626,17 @@ void PortKismet::Tick() {
         else if (m_hubBlockedCount) HubRestore("hub uses are all local now (setting hubUseMode)");
     }
 #endif
+}
+
+// v0.21.370 (E4278-1): PortPlot asks before it sends or takes plot values
+bool PortKismet::HostSettling() {
+    for (auto& e : m_events)
+        if (e.evt && !e.localOnly && Alive(e) && (e.pendingSinceMs > 0 || Field<int32_t>(e.evt, SeqEvent_TriggerCount) > e.lastCount)) return true;
+    return false;
+}
+bool PortKismet::EventWaitsFrom(double ms) const {
+    for (const auto& pd : m_pending) if (pd.firstMs <= ms && ms - pd.firstMs < 1000.0) return true;
+    return false;
 }
 
 // Host (and the kismetwatch probe): a count that rose is sent once its outputs have run.
@@ -613,6 +668,7 @@ void PortKismet::HostPoll(double now, bool hubJustBegan) {
         if (e.pendingSinceMs <= 0 || now - e.pendingSinceMs < m_settleMs) continue;
         uint32_t mask = TouchSide(e, e.impulseMask | FiredOutputs(e));   // v0.21.281 (ME1)
         if (!mask) mask = SilentOutput(e);   // ME2 v0.21.194, ME1 v0.21.310
+        if (send && mask && !e.localOnly && !e.unjudgedSaid) SayUnjudged(e, mask);   // v0.21.367
         e.lastCount = std::max(c, e.pendingCount);
         e.pendingSinceMs = 0;
         Snapshot(e);
@@ -905,7 +961,11 @@ void PortKismet::ClientNoSquadTick(double now) {
 // talk; then our own scene ended, went black (BIOA_JUG80_07_CIN BioSeqAct_BlackScreen_4) and raised the same event (SeqAct_ActivateRemoteEvent_1):
 // the talk started a second time, over the first. A host remote event that a cutscene of ours in its last 5 s has an op for (same event name, same
 // level as the cutscene) waits for our own; it fires here 1 s after that cutscene is over if ours didn't come, or after 8 s in any case.
-bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now) {
+// v0.21.363 (E4190-1, E4214-1; me1-qa 004148, 004178, 004190, 004214): one step further. RE_JUG80_nukeactivation_END waited so, but the event its
+// level answers it with (BIOA_JUG80_07_DSG SeqAct_ActivateRemoteEvent_0: RE_JUG80_Wounded_BEGIN) was fired here at once, so Wounded began under the
+// last half second of nukeactivation, whose end then took Ashley's place in it. A host remote event that the level of a waiting one has an op for
+// waits as well, with that level's (`waiting`), and then up to 1 s for our own.
+bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now, const std::vector<std::string>& waiting) {
     EngineBridge& eb = EngineBridge::Get();
     if (now - pd.firstMs > 8000.0) return false;
     if (pd.raisers < 0) {
@@ -914,18 +974,30 @@ bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now) {
         TArray<UObject*>* objs = eb.GObjects();
         if (act && eb.IsA(e.evt, "SeqEvent_RemoteEvent") && PortScenes::Get().OurCinematicPlaying(nullptr)) {
             const uint64_t name = Field<uint64_t>(e.evt, SeqEvtRemote_EventName);
+            ClassScan raisers(act);   // v0.21.364
             for (int i = 0; objs && objs->Data && i < objs->Count && !pd.raisers; ++i) {
                 UObject* o = objs->Data[i];
-                if (!o || !eb.IsA(o, act) || eb.IsPendingKill(o) || Field<uint64_t>(o, SeqActRemote_EventName) != name) continue;
+                if (!o || !raisers.Is(o) || eb.IsPendingKill(o) || Field<uint64_t>(o, SeqActRemote_EventName) != name) continue;
                 const std::string path = eb.FullPath(o, 12);
                 const std::string pkg = path.substr(0, path.find('.'));
-                if (!PortScenes::Get().OurSceneNearEnd(pkg, 5.0f, nullptr)) continue;
-                pd.raisers = 1;
+                if (PortScenes::Get().OurSceneNearEnd(pkg, 5.0f, nullptr)) pd.raisers = 1;
+                else if (std::find(waiting.begin(), waiting.end(), pkg) != waiting.end()) pd.raisers = 2;
+                else continue;
                 pd.raiserPkg = pkg;
             }
         }
     }
     if (!pd.raisers) return false;
+    if (pd.raisers == 2) {
+        if (std::find(waiting.begin(), waiting.end(), pd.raiserPkg) != waiting.end()) {
+            if (pd.sceneMs <= 0 && m_problemLogs < kMaxProblemLogs) {
+                ++m_problemLogs;
+                Log("PortKismet: host event " + e.path + " waits: " + pd.raiserPkg + " raises it once its own waiting event has run here");
+            }
+            pd.sceneMs = now;
+        }
+        return pd.sceneMs > 0 && now - pd.sceneMs < 1000.0;
+    }
     std::string scene;
     if (PortScenes::Get().OurSceneNearEnd(pd.raiserPkg, 5.0f, &scene)) {
         if (pd.sceneMs <= 0 && m_problemLogs < kMaxProblemLogs) {
@@ -955,6 +1027,12 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
         if (!e) {
             // R1.3 (ME3 V10/V2): an event in a level that is still streaming in here waits for it (up to 3 minutes)
             if (m_fullPass && now - pd.firstMs > kPendingTtlMs && !PortWorld::Get().LevelStillLoading(path, now - pd.firstMs < 180000.0)) {
+                // v0.21.258 (me2-qa 004247, F4247-1): the host's second fire of a hub's TakeDamage copy; the level had destroyed the hub here after
+                // our own run of it, and a copy is found by its object
+                if (const std::string key = DupKey(path, std::string(pd.pkt.originator)); !key.empty() && m_dupRan.count(key) && !ObjectByPath(std::string(pd.pkt.originator))) {
+                    if (m_logged < kMaxLogged) { ++m_logged; Log("PortKismet: host event " + path + " dropped: it ran here before, and its object is gone here since"); }
+                    continue;
+                }
                 if (m_problemLogs < kMaxProblemLogs) { ++m_problemLogs; Log("PortKismet: host event not found here, dropped: " + path); }
                 // ME2 v0.21.45 (automation item 5, the 26 Nov session's D2): an attached copy the originator match couldn't place
 #if ME_GAME == 1
@@ -987,6 +1065,8 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
         if (path.find("TakeDamage") != std::string::npos && !PortScenes::Get().HostGatesKnown(now)) { keep.push_back(pd); continue; }
         if (TimedBarOf(*e)) { BarApply(*e, "the host's game"); continue; }   // v0.21.300: a finished bar's result (cancelled tries make the counts differ)
 #endif
+        if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) > 0)   // v0.21.258
+            if (std::string key = DupKey(path, std::string(pd.pkt.originator)); !key.empty()) m_dupRan.insert(std::move(key));
         if (Field<int32_t>(e->evt, SeqEvent_TriggerCount) >= pd.pkt.triggerCount) {   // our Kismet fired it already
             // v0.20.80 (ME1 QA's 000942: an op-net flag on a host touch the client never logged): say so, capped per world
             if (m_logged < kMaxLogged) {
@@ -1002,8 +1082,21 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
         }
         if (now < pd.nextTryMs) { keep.push_back(pd); continue; }
 #if ME_GAME == 1
-        if (SceneRaisesIt(*e, pd, now)) { waiting.push_back(path.substr(0, path.find('.'))); keep.push_back(pd); continue; }   // v0.21.352
+        if (SceneRaisesIt(*e, pd, now, waiting)) { waiting.push_back(path.substr(0, path.find('.'))); keep.push_back(pd); continue; }   // v0.21.352
 #endif
+#if ME_GAME == 1
+        // v0.21.367: ME1 queues an event that is still active without our outputs, and the queue then runs all of them: the next tick takes
+        // it. One second at most (a sequence that isn't ticked keeps its event active)
+        if (pd.pkt.outputMask && (Field<uint32_t>(e->evt, SeqOp_Flags) & SeqOp_bActive)) {
+            if (pd.activeMs <= 0) pd.activeMs = now;
+            if (now - pd.activeMs < 1000.0) { keep.push_back(pd); continue; }
+        }
+#endif
+        // v0.21.369: the host couldn't tell which of a touch's outputs ran (Touched or UnTouched): neither runs here, as before
+        if (e->isTouch && !pd.pkt.outputMask) {
+            if (m_logged < kMaxLogged) { ++m_logged; Log("PortKismet: host event " + path + ": which output ran isn't known, not run here"); }
+            continue;
+        }
         if (Activate(*e, pd.pkt.outputMask, std::string(pd.pkt.originator), nullptr, "host")) continue;
         if (++pd.tries < 3) { pd.nextTryMs = now + kRetryMs; keep.push_back(pd); }
         else if (!e->isTouch) ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);   // the host's game ran it: so do its outputs
@@ -1028,6 +1121,11 @@ PortKismet::Entry* PortKismet::Find(uint32_t hash, const std::string& path) {
 // copies). Kismet's SeqAct_AttachToEvent copies an event at runtime and numbers the copy in creation order, so the number differs
 // between screens. Our copy is the one with the same path up to the number whose Originator has the sender's originator path.
 // Without an originator only a single candidate is taken (two would be a guess).
+std::string PortKismet::DupKey(const std::string& path, const std::string& originator) {
+    const size_t cut = path.rfind("_AttachDup_");
+    return cut == std::string::npos || originator.empty() ? std::string() : path.substr(0, cut) + "|" + originator;
+}
+
 PortKismet::Entry* PortKismet::FindOrDup(uint32_t hash, const std::string& path, const std::string& originatorPath) {
     if (Entry* e = Find(hash, path)) return e;
     const size_t cut = path.rfind("_AttachDup_");
@@ -1050,20 +1148,45 @@ PortKismet::Entry* PortKismet::FindOrDup(uint32_t hash, const std::string& path,
         if (m_dupLogs < kMaxLogged) { ++m_dupLogs; Log("PortKismet: " + path + ": " + std::to_string(candidates) + " attached copies here and no originator to tell them apart; none taken"); }
         return nullptr;
     }
-    if (best && m_dupLogs < kMaxLogged) { ++m_dupLogs; Log("PortKismet: " + path + " is " + best->path + " here (attached copy, same originator)"); }
+    if (best && m_dupLogs < kMaxLogged && m_dupSaid.insert(path + ">" + best->path).second) { ++m_dupLogs; Log("PortKismet: " + path + " is " + best->path + " here (attached copy, same originator)"); }
     return best;
 }
 
+// v0.21.254 (me2-qa 004218, F4218-1: 42 host events in one tick cost a client 25.6 ms each, a freeze of 1.16 s): the events of one
+// tick share a lookup. An object that an event of this very tick makes can be missed; a refused event is tried again with a new lookup
 UObject* PortKismet::ObjectByPath(const std::string& path) {
     if (path.empty()) return nullptr;
     EngineBridge& eb = EngineBridge::Get();
+    auto it = m_pathMemo.find(path);
+    if (it != m_pathMemo.end() && (!it->second || (!eb.IsPendingKill(it->second) && eb.FullPath(it->second, 12) == path))) return it->second;
+    UObject* found = ScanForPath(path);
+    m_pathMemo[path] = found;
+    return found;
+}
+
+// Every object's name is compared as the engine holds it, without building its text or checking its memory first (what GObjects lists
+// is live); the full checks run for objects with the right name
+UObject* PortKismet::ScanForPath(const std::string& path) {
+    EngineBridge& eb = EngineBridge::Get();
+    static const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     TArray<UObject*>* objs = eb.GObjects();
     const size_t dot = path.find_last_of('.');
     const std::string leaf = dot == std::string::npos ? path : path.substr(dot + 1);
+    // "Name_4" is held as {Name, 5}, or (rarely) as the whole text with number 0
+    std::string stem;
+    int32_t number = 0;
+    const size_t us = leaf.find_last_of('_');
+    if (us != std::string::npos && us + 1 < leaf.size() && leaf.size() - us <= 10 && leaf.find_first_not_of("0123456789", us + 1) == std::string::npos) {
+        stem = leaf.substr(0, us);
+        number = atoi(leaf.c_str() + us + 1) + 1;
+    }
     for (int i = 0; objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o) || eb.NameWithNumber(o) != leaf) continue;
-        if (eb.FullPath(o, 12) == path) return o;
+        if (!o) continue;
+        const int32_t n = Field<FNameRaw>(o, Object_Name).Number;
+        const std::string* want = n <= 0 ? &leaf : n == number ? &stem : nullptr;
+        if (!want || strcmp(EngineHook::FastNameOf(o, base), want->c_str()) != 0) continue;
+        if (!eb.IsPendingKill(o) && eb.FullPath(o, 12) == path) return o;
     }
     return nullptr;
 }
@@ -1092,6 +1215,20 @@ bool PortKismet::Activate(Entry& e, uint32_t mask, const std::string& originator
     uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
     const bool wasEnabled = (flags & SeqEvent_bEnabled) != 0;
     if (e.hostOnlyBlocked) flags |= SeqEvent_bEnabled;   // v0.20.75: we switched it off; the host's fire runs it
+    // v0.21.367 (me3-qa 004252, E4252-1: a door's 'locked' message on a client, though the host's event ran 'unlocked' only): ME1's
+    // CheckActivate never gets our ActivateIndices (its wrapper reads the list with a null result, and execNativeParm then returns before it
+    // sets GPropAddr), and ActivateEvent without a list starts every output that isn't bDisabled. The outputs the host didn't name are off
+    // for this call. ME2's gets the list; there this covers TriggerEventClass below, which takes one output or all
+    uint32_t turnedOff = 0;
+    const bool wasActive = (Field<uint32_t>(e.evt, SeqOp_Flags) & SeqOp_bActive) != 0;
+    const int32_t countWas = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+    if (mask && nIdx > 0)
+        for (int i = 0; i < nOut && i < 32; ++i) {
+            uint32_t& f = Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags);
+            if ((mask & (1u << i)) || (f & SeqOutputLink_bDisabled)) continue;
+            f |= SeqOutputLink_bDisabled;
+            turnedOff |= 1u << i;
+        }
     bool ok = false;
     for (int attempt = 0; attempt < 4 && !ok; ++attempt) {
         APawn* inst = attempt < 3 ? candidates[attempt] : candidates[0];
@@ -1110,6 +1247,13 @@ bool PortKismet::Activate(Entry& e, uint32_t mask, const std::string& originator
         eb.Call(originator, "TriggerEventClass", "Actor", &t);
         ok = t.ReturnValue != 0 && Field<int32_t>(e.evt, SeqEvent_TriggerCount) > before;
     }
+    // only the bDisabled bit goes back: the call sets bHasImpulse in the same word
+    uint32_t started = 0;
+    for (int i = 0; outs.Data && i < outs.Count && i < 32; ++i) {
+        uint32_t& f = Field<uint32_t>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Flags);
+        if (turnedOff & (1u << i)) f &= ~SeqOutputLink_bDisabled;
+        if (f & SeqOutputLink_bHasImpulse) started |= 1u << i;
+    }
     if (e.savedWho >= 0) Field<uint8_t>(e.evt, SeqEvent_WhoTriggers) = kWhoTagList;
     if (usedFields) {
         Field<float>(e.evt, SeqEventUsed_InteractDistance) = savedDist;
@@ -1118,8 +1262,16 @@ bool PortKismet::Activate(Entry& e, uint32_t mask, const std::string& originator
     if (ok) { ++m_applied; e.lastCount = Field<int32_t>(e.evt, SeqEvent_TriggerCount); }
     if ((ok && m_logged < kMaxLogged) || (!ok && m_problemLogs < kMaxProblemLogs)) {
         if (ok) ++m_logged; else ++m_problemLogs;
-        char line[96];
-        snprintf(line, sizeof(line), " (outputs 0x%X%s) -> %s", mask, wasEnabled ? "" : ", was disabled here", ok ? "fired" : "refused");
+        char line[160], got[64] = "";
+        // v0.21.369: CheckActivate also says yes to an event that is off, and runs nothing: its count stays
+        if (ok && Field<int32_t>(e.evt, SeqEvent_TriggerCount) <= countWas) {
+            snprintf(got, sizeof(got), ", but it didn't run here");
+#if ME_GAME == 1
+            if (e.isTouch && PortGame::TouchLeftOut(e.evt)) snprintf(got, sizeof(got), "; not run here on purpose (Instigator)");
+#endif
+        }
+        else if (ok) snprintf(got, sizeof(got), ", started 0x%X%s", started, wasActive ? " (it was still active)" : "");   // v0.21.367
+        snprintf(line, sizeof(line), " (outputs 0x%X%s) -> %s%s", mask, wasEnabled ? "" : ", was disabled here", ok ? "fired" : "refused", got);
         Log(std::string("PortKismet: ") + why + " event " + e.path + line);
     }
     return ok;
@@ -1157,6 +1309,31 @@ void PortKismet::ForceOutputs(Entry& e, uint32_t mask, int32_t count) {
 
 // Player-only touch triggers: our controlled squadmate is the PlayerController's pawn here, so it would fire story
 // triggers only the host's Shepard should (ME3 v0.11.0). They are set to TagList for us; host events still fire them.
+// v0.21.370 (me1-qa E4276-1: the client alone ran PRO10_01's FloaterEncounter touch and its plot change during the ambush scene): while
+// our squadmate is lent we are behind our copy of the host's Shepard. The mirror's skip covers the script Touch only; the game runs the
+// Kismet touches itself, and they passed as a player's.
+bool PortKismet::TouchesOff() const {
+#if ME_GAME == 1
+    if (PortBorrow::Get().MineLent()) return true;
+#endif
+    return PortSquad::Get().IsPossessing();
+}
+void PortKismet::OwnTouchLog() {
+#if ME_GAME == 1
+    EngineBridge& eb = EngineBridge::Get();
+    for (auto& e : m_events) {
+        if (!e.isTouch || !e.evt || !Alive(e)) continue;
+        const int32_t c = Field<int32_t>(e.evt, SeqEvent_TriggerCount);
+        const int32_t seen = e.touchSeen < 0 ? c : std::max(e.touchSeen, e.lastCount);   // lastCount: the host's runs we replayed
+        e.touchSeen = c;
+        if (c <= seen || m_ownTouchLogs >= 100) continue;
+        ++m_ownTouchLogs;
+        UObject* who = Field<UObject*>(e.evt, SeqEvent_Instigator);
+        Log("PortKismet: our own game ran touch " + e.path + " (count " + std::to_string(c) + "), last by " +
+            (who && eb.IsLiveObject(who) ? eb.NameWithNumber(who) : std::string("nobody")) + (PortBorrow::Get().MineLent() ? "; our squadmate is lent" : ""));
+    }
+#endif
+}
 void PortKismet::TouchBlock(bool on) {
     int n = 0;
     for (auto& e : m_events) {
@@ -1195,6 +1372,7 @@ void PortKismet::HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p)
             return;
         }
     }
+    if (WaitWhileActive(slot, p, *e)) return;   // v0.21.367
     Activate(*e, p.outputMask, std::string(p.originator), comp, (who + " use").c_str());
 }
 
@@ -1409,7 +1587,29 @@ static bool StreamingLevelHidden(const std::string& objectPath) {
     return false;   // not a streaming level of this world
 }
 
+// v0.21.367: ME1 queues a run of an event that is still active without its outputs and then runs all of them (see Activate), on the host too:
+// a player's request for one is asked again each tick, with every check, for one second at most
+bool PortKismet::WaitWhileActive(uint8_t slot, const KismetUseRequestPacket& p, const Entry& e) {
+#if ME_GAME == 1
+    if (!p.outputMask || !(Field<uint32_t>(e.evt, SeqOp_Flags) & SeqOp_bActive) || m_hostBusy.size() >= kMaxHostAsks) return false;
+    const double now = EngineBridge::NowMs(), first = m_busyFirstMs > 0 ? m_busyFirstMs : now;
+    if (now - first >= 1000.0) return false;
+    m_hostBusy.push_back({ slot, p, first });
+    return true;
+#else
+    (void)slot; (void)p; (void)e;
+    return false;
+#endif
+}
+
 void PortKismet::HostRetryAsks(double now) {
+    std::vector<BusyAsk> busy;
+    busy.swap(m_hostBusy);
+    for (const BusyAsk& a : busy) {
+        m_busyFirstMs = a.firstMs;
+        HandleUseRequest(a.slot, a.pkt);
+        m_busyFirstMs = 0;
+    }
     if (m_hostAsks.empty() || now < m_hostAskNextMs) return;
     m_hostAskNextMs = now + kRetryMs;
     std::vector<PendingAsk> due, keep;
@@ -1474,6 +1674,7 @@ void PortKismet::HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p) {
         return;
     }
 #endif
+    if (WaitWhileActive(slot, p, *e)) return;   // v0.21.367
     const bool ok = Activate(*e, p.outputMask, std::string(p.originator), comp, (who + " own fire").c_str());
     // v0.21.287 (ME1 people session 19 Dec, #7: Eden Prime's DemolitionCharges; each client's ArtPlaceableUsed fired here but never on
     // the other client, so their charge counts differed and Alex used Hannah's charge _3 again): Activate takes the new count as

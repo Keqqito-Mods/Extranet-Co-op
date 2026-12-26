@@ -64,6 +64,7 @@ private:
     void StartGatedSpawner(const EnemyInfoPacket& p);
     static bool PlotBoolHere(uint32_t idx, int& bit);   // v0.20.79
     int m_standInsThisMap = 0, m_logs = 0;
+    double m_nextStandInMs = 0;   // v0.21.366
     std::set<std::string> m_sourceLevelsLogged;
     // v0.21.179 (me2-qa 003450, PtyMtL: the car ride's level, shown here for the host's enemies, stayed after the host unloaded it):
     // the levels we showed for host enemies (package -> how many checks in a row the host had it out)

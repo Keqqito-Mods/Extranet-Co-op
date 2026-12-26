@@ -11,6 +11,7 @@
 #include "Util/Validation.hpp"
 #include "SquadMenu.hpp"
 #include "GameState.hpp"
+#include "ClassScan.hpp"
 #include "Util/KeyNames.hpp"
 #include "SaveSync.hpp"
 #include "SquadManager.hpp"
@@ -36,9 +37,10 @@ UObject* MissionIntro::FindTeamSelect() {
     UClass* cls = eb.FindClass("SFXGUI_TeamSelect");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs) return nullptr;
+    ClassScan is(cls);   // v0.21.196
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !is.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         if (Field<uint32_t>(o, TeamSelect_Flags358) & TeamSelect_bIsFinished) continue;
         return o;
     }
@@ -800,9 +802,14 @@ void MissionIntro::LaunchTick(double now) {
         m_nextRecordCheckMs = now + 1000.0;
         UClass* cls = eb.FindClass("SFXGUI_SquadRecord");
         TArray<UObject*>* objs = eb.GObjects();
+        std::vector<UObject*> records;   // v0.21.196: the scripts run after the pass (ClassScan's rule)
+        ClassScan is(cls);
         for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
-            if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            if (o && is.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) records.push_back(o);
+        }
+        for (UObject* o : records) {
+            if (!eb.IsLiveObject(o) || eb.IsPendingKill(o) || !eb.IsA(o, cls)) continue;
             Parms::BoolReturn open{ 0 };
             if (!eb.Call(o, "IsOpen", "SFXGUIMovie", &open) || !open.ReturnValue) continue;
             const bool called = eb.Call(o, "ExShutdownRecord", "SFXGUI_SquadRecord", nullptr);
@@ -940,21 +947,31 @@ void MissionIntro::LoadoutTick(double now) {
         return;
     }
     if (now > m_loadoutWatchUntilMs || now < m_nextLoadoutScanMs) return;
-    m_nextLoadoutScanMs = now + 1000.0;
     UClass* guiClass = eb.FindClass("SFXGUI_WeaponSelection");
     UClass* opClass = eb.FindClass("SFXSeqAct_LaunchWeaponSelection");
     TArray<UObject*>* objs = eb.GObjects();
     if (!guiClass || !objs || !objs->Data) return;
-    for (int32_t i = 0; i < objs->Count && !m_loadoutGui; ++i) {
+    // v0.21.196 (me3-qa 004257: 22 to 30 ms in one frame every second, for four minutes after a launch): 20,000 objects a frame, the next
+    // pass 0.75 s after the last one ended; the scripts run after the slice (ClassScan's rule)
+    std::vector<UObject*> screens;
+    ClassScan guis(guiClass);
+    const int32_t end = std::min(objs->Count, m_loadoutCursor + 20000);
+    for (int32_t i = m_loadoutCursor; i < end; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, guiClass) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (o && guis.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) screens.push_back(o);
+    }
+    m_loadoutCursor = end;
+    if (end >= objs->Count) { m_loadoutCursor = 0; m_nextLoadoutScanMs = now + 750.0; }
+    for (UObject* o : screens) {
+        if (m_loadoutGui || !eb.IsLiveObject(o) || eb.IsPendingKill(o) || !eb.IsA(o, guiClass)) continue;
         Parms::BoolReturn open{ 0 };
         if (eb.Call(o, "IsOpen", "SFXGUIMovie", &open) && open.ReturnValue) m_loadoutGui = o;
     }
     if (!m_loadoutGui) return;
+    ClassScan ops(opClass);
     for (int32_t i = 0; opClass && i < objs->Count && !m_loadoutOp; ++i) {
         UObject* o = objs->Data[i];
-        if (o && eb.IsA(o, opClass) && !eb.IsPendingKill(o) && Field<UObject*>(o, LaunchWeaponSelection_oMovie) == m_loadoutGui) m_loadoutOp = o;
+        if (o && ops.Is(o) && !eb.IsPendingKill(o) && Field<UObject*>(o, LaunchWeaponSelection_oMovie) == m_loadoutGui) m_loadoutOp = o;
     }
     m_loadoutEpoch = eb.WorldEpoch();
     m_loadoutTries = 0;

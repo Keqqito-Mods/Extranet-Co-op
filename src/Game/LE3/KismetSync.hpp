@@ -1,4 +1,5 @@
 #pragma once
+#include "Game/Common/SlotWatch.hpp"
 // KismetSync (v0.4.4, protocol 403): mirrors the host's Kismet events to clients.
 //
 // Stage 3 run 2: after loading the host's mission save, the client's world never ran the host's
@@ -167,6 +168,7 @@ private:
     struct FiredCheck { uint32_t hash = 0; std::string path; UObject* evt = nullptr; uint64_t epoch = 0; double untilMs = 0;
                         uint32_t mask = 0; int32_t hostCount = 0; int32_t evtCount = 0; bool reblock = false;
                         double waitMs = 1500.0;   // v0.21.102: 400 ms for a player-only touch we block
+                        double lendUntilMs = 0;   // v0.21.201: its scene waits until then for our squadmate's lend
                         std::vector<std::pair<UObject*, int32_t>> next; };
     std::vector<FiredCheck> m_firedChecks;
     int m_firedCheckLogs = 0;
@@ -302,18 +304,20 @@ private:
     std::vector<Entry> m_events;
     std::unordered_map<UObject*, size_t> m_byPtr;
     std::unordered_multimap<uint32_t, size_t> m_byHash;
+    SlotWatch m_slots;               // v0.21.189
     int32_t m_scanCursor = 0;
     bool m_fullPassDone = false;
     uint64_t m_epoch = 0;
     UClass* m_seqEventClass = nullptr;
 
-    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; };
+    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; double activeSinceMs = 0; };
     double m_hubFightDropped = 0;       // v0.21.178 (E4117-1): client: the hub fight whose held events were dropped
     std::vector<Pending> m_pending;     // client: events not found / world not ready yet
     std::vector<UObject*> m_waitingEvts;   // v0.21.95: found here, still waiting to run (not touches); see WaitingHostEvents
 
     bool m_watch = false;
     bool m_scanAlways = false;          // v0.13.0 storywatch
+    bool m_activateFired = false;       // v0.21.195: the last Activate really fired its event
     int m_sent = 0, m_applied = 0, m_logged = 0;
 };
 

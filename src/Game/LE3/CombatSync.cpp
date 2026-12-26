@@ -1,3 +1,4 @@
+#include "ClassScan.hpp"
 #include "CombatSync.hpp"
 
 #include <algorithm>
@@ -23,6 +24,8 @@ using namespace Sdk;
 
 namespace {
 constexpr double kSnapshotIntervalMs = 100.0;   // 10 Hz
+constexpr double kMovesIntervalMs = 45.0;       // v0.21.198 (C1): the moving ones again halfway (a frame may pass before it is due)
+constexpr float kMovesMinSpeed = 20.0f;         // the speed from which InterpMeter counts one as moving
 constexpr double kReconcileIntervalMs = 100.0;
 constexpr double kOrphanGraceMs = 3000.0;
 constexpr double kRebindAfterMs = 2000.0;     // v0.7.0: both sides unmatched this long before a proximity rebind
@@ -33,6 +36,7 @@ constexpr double kPowerHoldMs = 4000.0;       // v0.7.0 item 20: how long our da
 constexpr float kPowerHoldRadius = 500.0f;
 constexpr double kAIRestoreDelayMs = 2500.0;
 constexpr float kDamageEpsilon = 0.5f;
+constexpr float kHitRoom = 2.0f;   // v0.21.182: client: the least health an enemy's copy is kept at (our floor is 1)
 
 bool SameMapName(const std::string& a, const std::string& b) {
     if (a.size() != b.size() || a.empty()) return false;
@@ -366,6 +370,9 @@ void CombatSync::Tick() {
         m_hudId = 0;
         m_latestSnapshotSeq = 0;
         m_firstSnapshotMs = 0;
+        m_c1 = InterpMeter{};
+        m_c1Ids.clear();
+        m_c1SinceMs = 0;
         m_stats = {};
     }
     if (!NetManager::Get().IsActive() || !eb.InGame()) return;
@@ -435,8 +442,11 @@ void CombatSync::HostTick(double now) {
     if (NetManager::Get().ConnectedClientCount() == 0) return;
     if (now - m_lastPowerListMs > 3000.0) { m_lastPowerListMs = now; SendPowerLists(false); }
     if (eb.InMission() && now - m_lastSnapshotMs >= kSnapshotIntervalMs) {
-        m_lastSnapshotMs = now;
+        m_lastSnapshotMs = m_lastMovesMs = now;
         SendSnapshot(now);
+    } else if (eb.InMission() && now - m_lastMovesMs >= kMovesIntervalMs) {
+        m_lastMovesMs = now;
+        SendMoves(now);
     }
 }
 
@@ -658,7 +668,38 @@ void CombatSync::SendSnapshot(double now) {
         entries.push_back(e);
     }
     m_stats.tracked = static_cast<int>(entries.size());
+    m_sentEntries.clear();
+    for (const EnemySnapshotEntry& e : entries) m_sentEntries[e.netID] = e;
+    SendEntries(entries, now);
+    if (fire.count) NetManager::Get().Broadcast(CH_COMBAT, fire, false);   // v0.17.0 (P3.3)
+}
 
+// v0.21.198 (C1; me3-qa 004270, no netsim: snapshots 110 ms apart against a shown delay of 100 ms, so a tenth of the frames showed an
+// enemy past its newest place): halfway between two snapshots the moving enemies' places go out again, in the same packet. Health,
+// shields and flags are the last snapshot's (no script calls here); a client takes each enemy by itself, so the others may be missing.
+void CombatSync::SendMoves(double now) {
+    if (m_sentEntries.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const auto moving = [](const EnemySnapshotEntry& e) {
+        return e.velX * e.velX + e.velY * e.velY + e.velZ * e.velZ >= kMovesMinSpeed * kMovesMinSpeed;
+    };
+    std::vector<EnemySnapshotEntry> entries;
+    for (auto& [id, pawn] : BuildLocalIndex()) {
+        auto it = m_sentEntries.find(id);
+        if (it == m_sentEntries.end() || (it->second.flags & (EnemyFlags::Dead | EnemyFlags::Ragdoll | EnemyFlags::Hidden))) continue;
+        if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) continue;   // the next snapshot tells it
+        EnemySnapshotEntry& e = it->second;
+        const bool wasMoving = moving(e);   // one that just stopped goes out once more
+        const FVector l = eb.Location(pawn), v = eb.Velocity(pawn);
+        e.posX = l.X; e.posY = l.Y; e.posZ = l.Z;
+        e.velX = v.X; e.velY = v.Y; e.velZ = v.Z;
+        e.yaw = eb.Rotation(pawn).Yaw;
+        if (wasMoving || moving(e)) entries.push_back(e);
+    }
+    if (!entries.empty()) SendEntries(entries, now);
+}
+
+void CombatSync::SendEntries(const std::vector<EnemySnapshotEntry>& entries, double now) {
     const uint32_t seq = ++m_snapshotSeq;
     const size_t chunks = std::max<size_t>(1, (entries.size() + kMaxEnemiesPerPacket - 1) / kMaxEnemiesPerPacket);
     for (size_t c = 0; c < chunks; ++c) {
@@ -675,7 +716,6 @@ void CombatSync::SendSnapshot(double now) {
         if (n) memcpy(buf.data() + sizeof(h), entries.data() + off, n * sizeof(EnemySnapshotEntry));
         NetManager::Get().BroadcastRaw(CH_TRANSFORM, buf.data(), buf.size(), false);
     }
-    if (fire.count) NetManager::Get().Broadcast(CH_COMBAT, fire, false);   // v0.17.0 (P3.3)
 }
 
 APawn* CombatSync::CopyOrStandIn(uint32_t id, const std::unordered_map<uint32_t, APawn*>& index) {
@@ -756,14 +796,18 @@ void CombatSync::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
     const float ds = std::clamp(p.shieldDamage, 0.0f, std::max(sMax, 0.0f) * 1.5f);
     APawn* instigator = SquadManager::Get().FindCompanion(SquadManager::Get().ClaimOf(slot));
 
-    const float newH = h - dh;
+    // v0.21.182: an enemy the game itself holds at 1 health (none of ours is floored on the host) and that is there already can't be
+    // killed by a hit; a client's copy has room for hits now, so its reports go on. They count on the shields only, as before.
+    const bool held = h <= 1.01f && eb.IsA(victim, "BioPawn") && (Field<uint32_t>(victim, BioPawn_FlagsE1C) & BioPawn_bMin1Health);
+    const float newH = held ? h : h - dh;
+    const bool kill = !held && (p.lethal || newH <= kDamageEpsilon);
     float refillDelay = -1.0f;
-    if (p.lethal || newH <= kDamageEpsilon) {
+    if (kill) {
         // Kill through the normal damage path so XP, Kismet death events and reactions fire.
         eb.ApplyDamage(victim, h + std::max(s, 0.0f) + 1000.0f, instigator);
     } else {
         if (ds > 0 && s >= 0) eb.SetShields(victim, std::max(0.0f, s - ds));
-        if (dh > 0) eb.SetHealth(victim, newH);
+        if (dh > 0 && !held) eb.SetHealth(victim, newH);
         if (dh + ds > 0) refillDelay = RestartShieldRefillDelay(eb, victim);   // v0.21.174
         // v0.18.6 (WORKLIST_2026-10-21 T7.5, d14): health set directly plays no hit reaction; the enemy reacts the game's
         // way (BioPawn.RequestReaction: light, or the shield breach when its shields just broke), at most every 0.6 s, and
@@ -780,10 +824,11 @@ void CombatSync::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
         }
     }
     ++m_stats.reportsApplied;
-    if (DamageLogDue(p.victimNetID)) {   // v0.18.0 (P3.3)
+    static int s_killLogs = 0;   // v0.21.182: a kill is logged past the per-enemy pause too
+    if (DamageLogDue(p.victimNetID) || (kill && s_killLogs++ < 200)) {   // v0.18.0 (P3.3)
         char line[220];
         snprintf(line, sizeof(line), "CombatSync: damage report from %s applied to %s: -%.0f health -%.0f shields (was %.0f/%.0f)%s",
-                 who.c_str(), eb.NameWithNumber(victim).c_str(), dh, ds, h, s, (p.lethal || newH <= kDamageEpsilon) ? ", killed" : "");
+                 who.c_str(), eb.NameWithNumber(victim).c_str(), dh, ds, h, s, kill ? ", killed" : held ? ", the game holds it at 1 health" : "");
         if (refillDelay >= 0.0f) {
             char more[64];
             snprintf(more, sizeof(more), ", its shield refills in %.1f s at the soonest", refillDelay);
@@ -974,7 +1019,11 @@ void CombatSync::HandleSnapshot(const uint8_t* data, size_t size) {
         s.pos[0] = e.posX; s.pos[1] = e.posY; s.pos[2] = e.posZ;
         s.vel[0] = e.velX; s.vel[1] = e.velY; s.vel[2] = e.velZ;
         s.yaw = e.yaw;
-        r.interp.Push(s, now);
+        // v0.21.197 (C1, measuring only): live, shown, standing ones, as ME1 and ME2 count them
+        r.interp.FollowConnection(true);   // v0.21.199 (C1): the shown clock moves gradually (004274: the jumps left at netsim 60 40 1)
+        const bool newer = (e.flags & (EnemyFlags::Dead | EnemyFlags::Ragdoll | EnemyFlags::Hidden)) ? r.interp.Push(s, now)
+                                                                                                    : r.interp.PushMeasured(s, now, m_c1);
+        if (!newer) continue;   // v0.21.198: a message overtaken by a newer one no longer puts its old health and dead mark back
         r.health = e.health; r.healthMax = e.healthMax;
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
@@ -1030,6 +1079,16 @@ void CombatSync::ClientTick(double now) {
     if (reconcile) m_lastReconcileMs = now;
     if (reconcile) RebindOrphans(local, now);   // v0.7.0: same spawn under two ids
     PowerCastWatch(now);                        // v0.7.0 item 20: our casts -> host re-cast
+
+    // v0.21.197 (C1, measuring only): once a minute, how far this screen had to guess where the host's enemies are
+    if (m_c1SinceMs <= 0) m_c1SinceMs = now;
+    if (now - m_c1SinceMs >= 60000.0) {
+        if (m_c1.shown) Log("CombatSync: host enemies here over " + std::to_string(static_cast<int>((now - m_c1SinceMs) / 1000.0)) + " s: " +
+                            std::to_string(m_c1Ids.size()) + " characters; " + m_c1.Line());
+        m_c1 = InterpMeter{};
+        m_c1Ids.clear();
+        m_c1SinceMs = now;
+    }
 
     int matched = 0, orphaned = 0, liveEnemies = 0, squadmates = 0;
     std::unordered_set<APawn*> stillPuppets;
@@ -1166,6 +1225,7 @@ void CombatSync::ClientTick(double now) {
         }
         TransformSample s;
         if (!localRagdoll && r.interp.Sample(now, s)) {
+            if (!r.dead && !r.ragdoll && !r.hidden) { r.interp.NoteShown(now, m_c1); m_c1Ids.insert(id); }   // v0.21.197
             FRotator rot = eb.Rotation(pawn);
             rot.Yaw = s.yaw;
             eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
@@ -1184,13 +1244,16 @@ void CombatSync::ClientTick(double now) {
                     rep.victimNetID = id;
                     rep.healthDamage = std::max(0.0f, dh);
                     rep.shieldDamage = std::max(0.0f, ds);
-                    rep.lethal = (h <= 1.01f && dh > 0.0f) ? 1 : 0;
+                    // v0.21.182 (E4194-1, me3-qa 004194: a Centurion at 1 health lived through four bursts): a hit that left 1.01 to 1.5
+                    // wasn't lethal, and with our floor of 1 every later one dropped less than kDamageEpsilon, so none was ever sent
+                    rep.lethal = (h <= 1.0f + kDamageEpsilon && dh > 0.0f) ? 1 : 0;
                     if (!HoldReport(id, pawn, rep, now)) {      // v0.7.0 item 20: our power's damage comes from the host's cast
                         NetManager::Get().SendToHost(CH_COMBAT, rep, true);
                         ++m_stats.reportsSent;
                         m_hitMs[id] = now;                        // v0.18.10 (B2): the target bar lingers after a hit
                         const bool standIn = EnemyCensus::Get().StandInFor(id) == pawn;   // v0.18.4 (S8, X14): always logged
-                        if (standIn || DamageLogDue(id)) {        // v0.18.0 (P3.3)
+                        static int s_lethalLogs = 0;
+                        if (standIn || DamageLogDue(id) || (rep.lethal && s_lethalLogs++ < 200)) {        // v0.18.0 (P3.3)
                             char line[200];
                             snprintf(line, sizeof(line), "CombatSync: damage report sent: %s (host enemy %u%s) -%.0f health -%.0f shields%s",
                                      eb.NameWithNumber(pawn).c_str(), id, standIn ? ", our stand-in" : "", rep.healthDamage, rep.shieldDamage, rep.lethal ? ", lethal" : "");
@@ -1202,8 +1265,20 @@ void CombatSync::ClientTick(double now) {
                 }
             }
             // Snap to the host's numbers (shield regen, other players' damage, etc.).
-            const float targetH = std::max(1.0f, r.health);
-            if (h < 0 || std::fabs(h - targetH) > kDamageEpsilon) eb.SetHealth(pawn, targetH);
+            // v0.21.182 (E4194-1; ME2's v0.21.234): a live enemy the host has below 2 is kept at 2 here, so the next hit shows as a drop
+            // to our floor and goes out as lethal, whoever took it down that far. The host decides.
+            const bool room = !friendly && !pet && r.health > 0.01f && r.health < kHitRoom;
+            const float targetH = room ? kHitRoom : std::max(1.0f, r.health);
+            if (h < 0 || std::fabs(h - targetH) > (room ? 0.01f : kDamageEpsilon)) {
+                eb.SetHealth(pawn, targetH);
+                static int s_roomLogs = 0;
+                if (room && s_roomLogs < 60 && ++s_roomLogs) {
+                    char line[200];
+                    snprintf(line, sizeof(line), "CombatSync: %s (host enemy %u) has %.2f health on the host: our copy is kept at %.2f, so our next hit counts",
+                             eb.NameWithNumber(pawn).c_str(), id, r.health, eb.GetHealth(pawn));
+                    Log(line);
+                }
+            }
             if (r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon)) {
                 eb.SetShields(pawn, r.shields);
                 // v0.21.177 (E4078-1, me3-qa 004078: "-205 shields" with nobody shooting): a copy that is refilling and is lifted past its
@@ -1812,9 +1887,10 @@ UObject* CombatSync::HudHandler() {
     m_hudHandler = nullptr;
     UClass* cls = eb.FindClass("SFXSFHandler_HUD");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan is(cls);   // v0.21.189
     for (int i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_hudHandler = o; break; }
+        if (o && is.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_hudHandler = o; break; }
     }
     return m_hudHandler;
 }

@@ -2616,6 +2616,24 @@ void BodyProbe::RunCommand(const std::string& line) {
         Log("BodyProbe: sethealth -> health " + std::to_string(static_cast<int>(eb.GetHealth(me))) + (okH ? "" : " (SetHealth FAILED)") +
             ", shields " + std::to_string(static_cast<int>(eb.GetShields(me))) + (okS ? "" : " (SetShields FAILED)"));
     }
+    else if (cmd == "enemyhealth") {            // v0.21.182 (E4194-1): "<actor|nearest> <hp>" on the host: one enemy's health
+        EngineBridge& eb = EngineBridge::Get();
+        std::istringstream in(arg);
+        std::string who;
+        float hp = -1.0f;
+        in >> who >> hp;
+        if (NetManager::Get().IsClient() || who.empty() || !(hp > 0.0f)) { Log("BodyProbe: enemyhealth <actor|nearest> <hp above 0> (host)"); return; }
+        int found = 0;
+        UObject* t = who == "nearest" ? static_cast<UObject*>(RecipeSteps::NearestHostEnemy()) : FindActorArg(who, &found);
+        if (!t || !eb.IsLiveObject(t) || !eb.IsA(t, "BioPawn")) { Log("BodyProbe: enemyhealth FAILED " + who + ": no such pawn here"); return; }
+        APawn* p = reinterpret_cast<APawn*>(t);
+        if (CombatSync::IsFriendly(p) || eb.IsA(p, "SFXPawn_PlayerParty") || eb.IsDead(p)) { Log("BodyProbe: enemyhealth FAILED " + who + ": a squad member or dead"); return; }
+        const float was = eb.GetHealth(p);
+        const bool ok = eb.SetHealth(p, hp);
+        char line[200];
+        snprintf(line, sizeof(line), "BodyProbe: enemyhealth %s: %.2f -> %.2f (shields %.0f)%s", eb.NameWithNumber(p).c_str(), was, eb.GetHealth(p), eb.GetShields(p), ok ? "" : " SetHealth FAILED");
+        Log(line);
+    }
     else if (cmd == "console") {
         // Allowed in a simulated session (Cowork: needed for the single-PC revive checks); never in a real one.
         if ((NetManager::Get().IsActive() && !NetManager::Get().IsSimulated()) || arg.empty()) { Log("BodyProbe: console refused (real session active or empty)"); return; }

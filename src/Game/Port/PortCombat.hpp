@@ -107,6 +107,9 @@ private:
     double m_holdReportsUntilMs = 0;   // ME1 v0.21.2: HoldReportsUntil
     uint32_t m_snapshotSeq = 0;
     Stats m_stats;
+    InterpMeter m_meterFight, m_meterRest;   // C1: client: hostile copies, the others; a line a minute
+    double m_meterSinceMs = 0;
+    void MeterTick(double now, int matched);
     struct PendingAIRestore { APawn* pawn; double atMs; uint64_t epoch; };
     std::vector<PendingAIRestore> m_aiRestores;   // host: puppets whose AI we woke for a power order
     // v0.21.15 (ME1 D4): host: a client's ordered power waits for the game's cast event; none in time: one retry with the AI on,

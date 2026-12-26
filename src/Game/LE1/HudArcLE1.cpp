@@ -10,9 +10,10 @@
 // the power columns and the command menu's picks never see the swap. Not while the command menu is open: its columns take their bars
 // from the same Flash calls by slot (me1-qa 002661: our column showed Shepard's full bars during a swap), so there the game's own
 // order stays. The hook makes no engine call; our tick works out which squad index we play.
-// v0.21.221 (coordinator's review of v0.21.220): the hook is enabled only while we are a client that plays a squadmate and disabled
-// again otherwise (a host, a client playing its own Shepard, no session, out of a world); DllMain's MH_DisableHook(MH_ALL_HOOKS)
-// takes it out on an unload. Across a load, the index our tick found is good for 250 ms only: no tick (a load, a new HUD at the
+// v0.21.368 (E4258-1, me1-qa 004258; v0.21.221 switched it off whenever we play no squadmate): the hook is placed when we first play
+// a squadmate and then stays: every MH_EnableHook/MH_DisableHook freezes the game's threads and stopped the picture for about 0.1 s. With
+// s_mine -1 (a host, our own Shepard, no session, out of a world) the detour only calls the game's function. DllMain's
+// MH_DisableHook(MH_ALL_HOOKS) takes it out on an unload. Across a load, the index our tick found is good for 250 ms only: no tick (a load, a new HUD at the
 // old address) and the update runs as the game's (CLAUDE.md: never identify an engine object by its address alone across a load).
 // v0.21.222 (me1-qa 002666: with the menu open, Kaidan's column still showed Shepard's full bars): the menu fills its columns when it
 // opens, in BioSFHandler_PCHUD.HandleEvent(18) (E:\ME LE 1 Dump\SFXGame.txt #22146: UpdateSquadStatusWidgets, then the sift and
@@ -35,6 +36,7 @@
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
 #include "EngineBridge.hpp"
+#include "ClassScan.hpp"
 #include "PortSquad.hpp"
 #include "SdkLayout.hpp"
 
@@ -54,8 +56,6 @@ double s_scanMs = 0, s_logMs = 0;
 std::atomic<int32_t> s_mine{ -1 };        // the squad index of the member we play; -1: swap nothing
 std::atomic<uint64_t> s_mineAt{ 0 };      // GetTickCount64() of the tick that set it (good for kFreshMs)
 constexpr uint64_t kFreshMs = 250;
-void* s_target = nullptr;                 // the hooked function (created once, enabled only while needed)
-bool s_hookOn = false;
 uint64_t s_epoch = 0;
 std::atomic<UObject*> s_hookHud{ nullptr };
 std::atomic<int> s_calls{ 0 }, s_swapped{ 0 };
@@ -98,9 +98,10 @@ UObject* FindHud(double now) {
     UClass* cls = eb.FindClass("BioSFHandler_HUD");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs || !objs->Data) return nullptr;
+    ClassScan huds(cls);   // v0.21.364
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || eb.IsPendingKill(o) || !eb.IsA(o, cls) || eb.NameWithNumber(o).rfind("Default__", 0) == 0) continue;
+        if (!o || !huds.Is(o) || eb.IsPendingKill(o) || eb.NameWithNumber(o).rfind("Default__", 0) == 0) continue;
         UObject* panel = Field<UObject*>(o, SFHandler_Panel);
         if (!panel || !eb.IsLiveObject(panel)) continue;
         s_hud = o; s_hudIndex = i;
@@ -129,20 +130,11 @@ void TryHook(UObject* hud) {
     }
     const MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&UpdateDetour), reinterpret_cast<void**>(&s_orig));
     const MH_STATUS en = st == MH_OK ? MH_EnableHook(target) : st;
-    if (en == MH_OK) { s_target = target; s_hookOn = true; }
     snprintf(line, sizeof line, "HudArc: hook of %s's UpdateSquadStatusWidgets (image +0x%llx, vtable slot 0x%x): %s",
              eb.NameWithNumber(hud).c_str(), static_cast<unsigned long long>(RVA_HudUpdateSquadStatusWidgets), slot * 8,
              en == MH_OK ? "in place" : "FAILED");
     Log(line);
     if (en != MH_OK) s_orig = nullptr;
-}
-
-// Enabled only while needed: a host or a client playing its own Shepard runs the game's code untouched.
-void SetHookOn(bool on) {
-    if (!s_target || on == s_hookOn) return;
-    const MH_STATUS st = on ? MH_EnableHook(s_target) : MH_DisableHook(s_target);
-    if (st == MH_OK) s_hookOn = on;
-    Log(std::string("HudArc: hook ") + (on ? "enabled" : "disabled") + (st == MH_OK ? "" : " FAILED " + std::to_string(st)));
 }
 
 } // namespace
@@ -152,13 +144,12 @@ void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_mine = -1; s_hookHud = nullptr; s_hud = nullptr; s_loggedMine = -2; }
     APawn* me = PortSquad::Get().PossessedPawn();   // a client playing a squadmate; null: our own Shepard, or the host
-    if (!s_enabled || !net.IsClient() || !me || !eb.InGame()) { s_mine = -1; SetHookOn(false); return; }
+    if (!s_enabled || !net.IsClient() || !me || !eb.InGame()) { s_mine = -1; return; }
     const double now = EngineBridge::NowMs();
     UObject* hud = FindHud(now);
     if (!hud) { s_mine = -1; return; }
     if (!s_hookTried) TryHook(hud);
     if (!s_orig) { s_mine = -1; return; }
-    SetHookOn(true);
     s_hookHud = hud;
     const bool menuMode = eb.CurrentGameMode() == kGameModeCommand;
     if (s_menuHold) {
@@ -234,7 +225,7 @@ void OnCommandMenuFill() {
 
 void SetEnabled(bool on) {
     s_enabled = on;
-    if (!on) { s_mine = -1; SetHookOn(false); }
+    if (!on) s_mine = -1;
     Log(std::string("HudArc: ") + (on ? "on: a client's big arc shows the squadmate it plays" : "off: the HUD as the game has it (the hook stays, it swaps nothing)"));
 }
 

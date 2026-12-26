@@ -1,3 +1,4 @@
+#include "ClassScan.hpp"
 #include "WorldSync.hpp"
 #include "SaveSync.hpp"
 
@@ -279,7 +280,8 @@ void WorldSync::HostTick(double now) {
     if (now - m_lastDoorPollMs > 250.0) {
         m_lastDoorPollMs = now;
         if (settings.doorSync.load() && anyone && !WalkBodies::Get().Active()) {
-            if (m_doors.empty() || now - m_lastDoorScanMs > 10000.0) ScanDoors();
+            // v0.21.189 (me3-qa 004235: 20 ms, four times a second, on a map without doors): an empty list is tried again every 2 s
+            if (now - m_lastDoorScanMs > (m_doors.empty() ? 2000.0 : 10000.0)) ScanDoors();
             static double s_lastFull = 0;
             bool full = now - s_lastFull > 5000.0;     // periodic full refresh heals late loads
             if (full) s_lastFull = now;
@@ -420,9 +422,10 @@ static std::string RetouchStreamTriggers() {
     if (s_epoch != eb.WorldEpoch() || !s_op || !eb.IsLiveObject(s_op) || !eb.IsA(s_op, cls)) {
         s_op = nullptr;
         s_epoch = eb.WorldEpoch();
+        ClassScan is(cls);   // v0.21.196 (me3-qa 004257: 59 ms for the host's streaming states, with StateNameFromTriggers)
         for (int32_t i = 0; i < objs->Count && !s_op; ++i) {
             UObject* o = objs->Data[i];
-            if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+            if (!o || !is.Is(o) || eb.IsPendingKill(o)) continue;
             if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
             s_op = o;
         }
@@ -524,9 +527,10 @@ bool WorldSync::StateNameFromTriggers(const std::string& name, FNameRaw& out, st
     UClass* cls = eb.FindClass("BioTriggerStream");
     TArray<UObject*>* objs = eb.GObjects();
     if (!cls || !objs) return false;
+    ClassScan is(cls);   // v0.21.196
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        if (!o || !is.Is(o) || eb.IsPendingKill(o)) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         auto& st = Field<TArray<uint8_t>>(o, BioTriggerStream_StreamingStates);
@@ -553,9 +557,10 @@ void WorldSync::ScanDoors() {
     m_doors.clear();
     TArray<UObject*>* objs = eb.GObjects();
     if (!objs) return;
+    ClassScan is(doorClass);
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, doorClass) || eb.IsPendingKill(o)) continue;
+        if (!o || !is.Is(o) || eb.IsPendingKill(o)) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;   // archetypes / other worlds
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         DoorRef ref{ o, Fnv1a32(eb.FullPath(o).c_str()), 0xFF };
@@ -817,6 +822,11 @@ void WorldSync::FollowHostMap(const std::string& map) {
     }
     if (!GameState::Get().Settings().autoFollowMap.load()) {
         GameState::Get().SetStatus("Host is in " + map + ". Load the host's save from inside that mission to join.");
+        return;
+    }
+    // v0.21.188 (E4229-2): the host came here by a load we follow already; its save for the mission would only load us a second time
+    if (SaveSync::Get().TakeHostLoadUnderWay()) {
+        Log("WorldSync: host started " + map + " by loading a save; we load the same save, no other one is waited for");
         return;
     }
     // v0.4.3: follow through the host's save, never `open <map>`. Stage 3 run 1: `open` gave the
@@ -1542,9 +1552,10 @@ UObject* WorldSync::BlackScreen() {
     m_blackScanMs = now;
     UClass* cls = eb.FindClass("BioSFHandler_BlackScreen");
     TArray<UObject*>* objs = eb.GObjects();
+    ClassScan is(cls);
     for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_blackScreen = o; break; }
+        if (o && is.Is(o) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) { m_blackScreen = o; break; }
     }
     return m_blackScreen;
 }
@@ -1968,9 +1979,10 @@ void WorldSync::ScanPlaceables() {
     if (!cls || !objs || !objs->Data) return;
     std::vector<PlaceRef> previous;
     previous.swap(m_placeables);
+    ClassScan is(cls);
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        if (!o || !is.Is(o) || eb.IsPendingKill(o)) continue;
         if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;   // archetypes / other worlds
         if (strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         PlaceRef r{ o, i, PlaceableDestroyedNow(o), false };   // a new one: its state now is the baseline (nothing sent)
@@ -2476,9 +2488,10 @@ void WorldSync::VehicleWatchTick(double now) {
         m_vehicleScanMs = now;
         UClass* cls = eb.FindClass("Vehicle");
         TArray<UObject*>* objs = eb.GObjects();
+        ClassScan is(cls);
         for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
-            if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+            if (!o || !is.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
             if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo()) continue;
             bool known = false;
             for (const auto& w : m_vehicles) if (w.v == o) { known = true; break; }

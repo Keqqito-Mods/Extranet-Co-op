@@ -164,7 +164,7 @@ void SaveSync::Tick() {
     if (!net.IsActive()) return;
     if (now - m_lastPollMs < 1000.0) return;
     m_lastPollMs = now;
-    if (net.IsHost()) { HostTick(); HostSaveRequestTick(now); } else ClientTick();
+    if (net.IsHost()) { HostTick(); HostSaveRequestTick(now); } else { ClientTick(); if (net.IsClient() && net.IsHandshaken()) WrongMapTick(now); }
 }
 
 // ===========================================================================
@@ -186,6 +186,7 @@ void SaveSync::HostTick() {
             (newest.valid ? newest.career + "/" + newest.file : std::string("(none)")));
         return;
     }
+    LoadStartTick();                       // v0.21.188
     // v0.4.8. Stage 3 run 8: when the host died, the game reloaded the mission (a new world on the
     // same map) from its last save, but the engine's current save name didn't change, so nothing
     // was announced and the client kept playing the old world (enemies invisible to it). A new
@@ -300,6 +301,9 @@ void SaveSync::HostTick() {
 void SaveSync::OnLoadStarting(const std::string& career, uint8_t type, int32_t index) {
     NetManager& net = NetManager::Get();
     if (!net.IsHost() || !net.IsActive() || !EngineBridge::Get().IsOnGameThread()) return;
+    m_loadStartMs = EngineBridge::NowMs();   // v0.21.188
+    m_loadStartEpoch = EngineBridge::Get().WorldEpoch();
+    m_loadStartTold = false;
     HostSaveInfo info;
     std::string why;
     if (!SaveFromDescriptor(career, type, index, info, why)) {
@@ -311,6 +315,62 @@ void SaveSync::OnLoadStarting(const std::string& career, uint8_t type, int32_t i
     m_earlyLoadPath = info.fullPath;
     m_earlyLoadMs = EngineBridge::NowMs();
     if (info.writeTime > m_lastWriteTime) m_lastWriteTime = info.writeTime;
+    m_loadStartTold = type != Sdk::SaveGameType_Chapter;   // a chapter save can open a mission's squad screen: its later save still counts
+}
+
+// v0.21.188 (E4229-1, me3-qa 004229: the host loaded the clone mission's AutoSave 6 s after it had come to the hotel; the hotel's
+// ChapterSave, written 1 s before the load, went out from the mission as "the save for the mission", and the client loaded it and stood in
+// the hotel for 4 min): what the old world wrote is taken as seen, until the first look at the new one.
+void SaveSync::LoadStartTick() {
+    if (m_loadStartMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const bool oldWorld = eb.WorldEpoch() == m_loadStartEpoch;
+    if (oldWorld && EngineBridge::NowMs() - m_loadStartMs > 60000.0) { m_loadStartMs = 0; return; }   // the load never came
+    if (!oldWorld && (eb.MapName().empty() || eb.MapName() == "None")) return;
+    const HostSaveInfo newest = NewestSaveOnDisk();
+    bool before = newest.valid;
+    if (before && !oldWorld) {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        const uint64_t nowFt = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        before = newest.writeTime + static_cast<uint64_t>(eb.MsSinceWorldStart() * 10000.0) < nowFt;
+    }
+    if (before && newest.writeTime > m_lastWriteTime) {
+        Log("SaveSync: " + newest.career + "/" + newest.file + " was written before the load, in the world we left; it is not sent to the clients");
+        if (m_saveWantedWrite == m_lastWriteTime) m_saveWantedWrite = newest.writeTime;   // a save asked for still has to be made
+        m_lastWriteTime = newest.writeTime;
+        m_settlingWriteTime = 0;
+    }
+    if (!oldWorld) {
+        m_toldLoadEpoch = m_loadStartTold ? eb.WorldEpoch() : 0;
+        m_loadStartMs = 0;
+    }
+}
+
+bool SaveSync::TakeHostLoadUnderWay() {
+    if (!m_hostLoadMapDue) return false;
+    m_hostLoadMapDue = false;
+    return EngineBridge::NowMs() - m_hostLoadMs < 90000.0 && (m_loadAfterDownload || m_menuLoad.pending || m_loadCheck.active);
+}
+
+// v0.21.188 (E4229-1): nothing said that our map wasn't the host's, and nothing brought us back until the host loaded again.
+void SaveSync::WrongMapTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string& theirs = WorldSync::Get().HostMap();
+    const std::string& mine = eb.MapName();
+    if (theirs.empty() || SameNoCase(theirs, mine)) { m_wrongMapSinceMs = 0; if (!theirs.empty()) m_wrongMapAsked.clear(); return; }
+    const auto& set = GameState::Get().Settings();
+    const bool busy = !eb.InGame() || !eb.WorldSettled() || SameNoCase(mine, "EntryMenu") || SameNoCase(theirs, "EntryMenu") || SameNoCase(theirs, "BioP_Char") ||
+                      m_hostWhere != HostMenuWhere::InGame || m_awaitingSave || !WorldSync::Get().AwaitingMissionSave().empty() || m_loadAfterDownload ||
+                      m_menuLoad.pending || m_loadCheck.active || m_leave.pending || MissionIntro::Get().ClientIntroBusy() ||
+                      !set.autoFollowMap.load() || !set.autoLoadHostSave.load();
+    if (busy || SameNoCase(m_wrongMapAsked, theirs)) { m_wrongMapSinceMs = 0; return; }
+    if (m_wrongMapSinceMs <= 0) { m_wrongMapSinceMs = now; return; }
+    if (now - m_wrongMapSinceMs < 20000.0) return;
+    m_wrongMapSinceMs = 0;
+    m_wrongMapAsked = theirs;
+    Log("SaveSync: we are on " + mine + ", the host on " + theirs + ", for 20 s with nothing under way; asking for the host's save (once)");
+    RequestHostSave(true);
 }
 
 // The file a save descriptor names (SFXEngine.SFXSaveDescriptor: career folder, type, number).
@@ -505,6 +565,7 @@ void SaveSync::HandleSaveChanged(const HostSaveChangedPacket& p) {
     // mid-session crashed the client), so leave it. With the file already here, load it at once.
     m_hostLoadMs = EngineBridge::NowMs();          // v0.18.6 (T1.4)
     m_hostLoadEpoch = EngineBridge::Get().WorldEpoch();
+    m_hostLoadMapDue = !SameNoCase(file, "ChapterSave.pcsav");   // v0.21.188
     m_awaitingSave = false;
     WorldSync::Get().ClearAwaitingMissionSave();
     const bool autoLoad = GameState::Get().Settings().autoLoadHostSave.load();
@@ -823,7 +884,8 @@ void SaveSync::HostSaveRequestTick(double now) {
         bool someoneWaits = m_saveWhy.rfind("mission ", 0) != 0;
         // v0.21.178 (004113): a fight that starts on a hub's own map (the arena): the players are on that map already
         const bool hubFight = !someoneWaits && WalkBodies::IsBodyMap(eb.MapName());
-        for (uint8_t s = 1; s < kMaxPlayers && !someoneWaits && !hubFight; ++s)
+        const bool sameSave = !someoneWaits && m_toldLoadEpoch != 0 && m_toldLoadEpoch == eb.WorldEpoch();   // v0.21.188 (E4229-2)
+        for (uint8_t s = 1; s < kMaxPlayers && !someoneWaits && !hubFight && !sameSave; ++s)
             if (NetManager::Get().IsSlotReady(s) && !MissionIntro::Get().SlotLaunchedWithIntro(s)) someoneWaits = true;
         if (cause != m_saveWaitChatCause && NetManager::Get().ConnectedClientCount() > 0) {
             m_saveWaitChatCause = cause;
@@ -831,7 +893,7 @@ void SaveSync::HostSaveRequestTick(double now) {
             if (someoneWaits)
                 CoopHud::Get().SendChat(std::string("[co-op] The host can't save for you yet (") + cause + "). It saves as soon as it can.", false);
             else
-                Log(std::string("SaveSync: no wait line to the clients: ") + (hubFight ? "the fight is on the map they are on (" : "every player launched through its own intro (") + m_saveWhy + ")");
+                Log(std::string("SaveSync: no wait line to the clients: ") + (hubFight ? "the fight is on the map they are on (" : sameSave ? "they load the save we loaded (" : "every player launched through its own intro (") + m_saveWhy + ")");
         }
         // v0.18.17 (M5.1): a joining player waits for this save rather than load a last save made in another part of the map
         // v0.18.21 (S3): and the players who follow us after a travel (our last save is on the map we left)
@@ -1001,6 +1063,7 @@ HostSaveInfo SaveSync::EngineSaveInfo() {
 }
 
 HostSaveInfo SaveSync::NewestSaveOnDisk() {
+    struct Timed { double t0 = EngineBridge::NowMs(); ~Timed() { EngineBridge::Get().Trace().Part("looking through the save folders", EngineBridge::NowMs() - t0); } } timed;
     HostSaveInfo info;
     const std::wstring root = SaveRoot();
     if (root.empty()) return info;

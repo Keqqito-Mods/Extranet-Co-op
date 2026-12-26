@@ -238,7 +238,8 @@ void SteamService::Pump() {
     }
 }
 
-void SteamService::Tick(double nowMs) {
+void SteamService::Tick(double nowMs, TickTimes* times) {
+    const double t0 = NowMs();
     bool pump = false;
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -246,6 +247,8 @@ void SteamService::Tick(double nowMs) {
         pump = nowMs - m->lastPumpMs > 50.0;       // nobody (no Steam session thread) pumped lately
     }
     if (pump) Pump();
+    const double t1 = NowMs();
+    if (times) times->callbacksMs = t1 - t0;
     std::lock_guard<std::mutex> lk(m_mu);
     Impl& s = *m;
     if (nowMs < s.nextFriendsMs) return;
@@ -271,6 +274,7 @@ void SteamService::Tick(double nowMs) {
         rows.push_back(r);
     }
     s.friendRows.swap(rows);
+    if (times) times->friendsMs = NowMs() - t1;
 }
 
 void SteamService::SetRichPresence(const std::string& connect, const std::string& status) {

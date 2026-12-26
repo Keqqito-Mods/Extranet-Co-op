@@ -5,6 +5,7 @@
 // launcher's socket, sets Instigator and hands it the damage type and the grenade item; SetTargetPoint #14170 sends it off. Explode
 // #14111 does the damage and then BioVISGrenade.ApplyGrenadeVisualImpact #15049, which only shows it.
 #include "GrenadeLE1.hpp"
+#include "ClassScan.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -353,9 +354,10 @@ void HostTick(double now) {
         s_findMs = now;
         UClass* cls = eb.FindClass("BioGrenadeProjectile");
         TArray<UObject*>* objs = eb.GObjects();
+        ClassScan grenades(cls);   // v0.21.365: every 50 ms after a throw
         for (int32_t i = 0; cls && objs && objs->Data && i < objs->Count; ++i) {
             UObject* o = objs->Data[i];
-            if (!o || !eb.IsA(o, cls) || strncmp(eb.Name(o), "Default__", 9) == 0 || !Alive(o, i)) continue;
+            if (!o || !grenades.Is(o) || strncmp(eb.Name(o), "Default__", 9) == 0 || !Alive(o, i)) continue;
             bool known = false;
             for (const Real& r : s_real) known = known || r.g == o;
             if (known) continue;

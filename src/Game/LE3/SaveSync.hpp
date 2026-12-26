@@ -73,6 +73,8 @@ public:
     // Host: the last save announced to clients and when (NowMs).
     std::wstring LastAnnouncedPath() const { return m_lastAnnouncedPath; }
     double LastAnnouncedMs() const { return m_lastAnnounceMs; }
+    // v0.21.188 (E4229-1/2). Client: the save the host just loaded is on its way in here, so the host's map comes with it. True once a load.
+    bool TakeHostLoadUnderWay();
 
     void ProbeManualSave(int32_t index, bool force = false); // v0.21.64: a new Save_<index> in the current career, never over a file
     static std::wstring SaveRoot();      // ...\Documents\BioWare\Mass Effect Legendary Edition\Save\ME3
@@ -193,6 +195,17 @@ public:
 private:
     std::wstring m_earlyLoadPath;
     double m_earlyLoadMs = 0;
+    // v0.21.188 (E4229-1): host: from a load's start until its world is up, a save written in the old world is no news
+    void LoadStartTick();
+    double m_loadStartMs = 0;
+    uint64_t m_loadStartEpoch = 0;
+    bool m_loadStartTold = false;          // clients were told which save it is (and it isn't the chapter save)
+    uint64_t m_toldLoadEpoch = 0;          // the world that load made: the clients load the same save (E4229-2)
+    // client: our map isn't the host's though nothing is under way: asked once per map of the host's
+    void WrongMapTick(double now);
+    double m_wrongMapSinceMs = 0;
+    std::string m_wrongMapAsked;
+    bool m_hostLoadMapDue = false;
     bool EarlyLoadAnnounced(const HostSaveInfo& engine);
     bool AwaitingTravelSave() const { return m_awaitWhy.rfind("the host went to ", 0) == 0; }
     bool m_loadAfterDownload = false;

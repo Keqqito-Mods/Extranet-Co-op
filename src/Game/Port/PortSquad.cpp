@@ -1,4 +1,5 @@
 #include "PortSquad.hpp"
+#include "ClassScan.hpp"
 #include "PortTalk.hpp"
 #include "PortFx.hpp"
 
@@ -1429,9 +1430,10 @@ void PortSquad::ScanHubSquad(double now) {
     TArray<UObject*>* objs = eb.GObjects();
     if (!bioPawn || !objs || !objs->Data) return;
     std::string added;
+    ClassScan pawns(bioPawn);   // v0.21.253
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, bioPawn) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !pawns.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         APawn* p = static_cast<APawn*>(o);
         const uint8_t id = PortGame::Identify(p);
         if (!id || p == eb.PlayerPawn() || p == LocalShepard()) continue;
@@ -1678,9 +1680,10 @@ void PortSquad::RefreshHiddenSquad(double now) {
     UClass* hench = eb.FindClass("SFXPawn_Henchman");
     TArray<UObject*>* objs = eb.GObjects();
     if (!hench || !objs || !objs->Data) return;
+    ClassScan pawns(hench);   // v0.21.253
     for (int32_t i = 0; i < objs->Count; ++i) {
         UObject* o = objs->Data[i];
-        if (!o || !eb.IsA(o, hench) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!o || !pawns.Is(o) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
         APawn* p = static_cast<APawn*>(o);
         if (std::find(m_pawns.begin(), m_pawns.end(), p) != m_pawns.end()) continue;   // in our world: the usual path
         if (eb.StreamingLevelState(PackageOfPawn(o)) != 1 || !PortGame::Identify(p)) continue;

@@ -50,6 +50,7 @@ private:
         bool hostSaidTaken = false; // client: the host's PickupTaken came (our copy emptied by us)
         bool asked = false;         // client: our request went out
         bool announced = false;     // host: PickupTaken sent
+        bool levelLogged = false;   // v0.21.371: "its level isn't shown" logged
         double askedMs = 0;         // v0.20.23: client: when the request went out
         bool noAnswerLogged = false;// v0.20.23: client: "no answer in 5 s" logged
     };

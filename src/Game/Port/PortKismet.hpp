@@ -37,6 +37,8 @@ public:
     void OnSessionEnded();
     void HostTellShutGates(uint8_t slot);   // ME2 v0.21.250: a player in a new world: the gates our story uses have shut so far
     void SetWatch(bool on) { m_watch = on; }
+    bool HostSettling();                        // v0.21.370: host: an event ran and isn't sent yet
+    bool EventWaitsFrom(double ms) const;       // v0.21.370: client: a host event that came by then (and within the last second) hasn't run yet
     void ProbeSettle(double ms) { m_settleMs = ms; }   // v0.21.312 (cooptest settle): how long the host waits before it sends a fired event
     void ProbeList(const std::string& filter);
     // One-PC test (sim client): the first event here whose path contains `filter` (not a Used event unless `uses`), as if
@@ -89,6 +91,7 @@ private:
         double lastSentMs = 0;           // v0.20.68 (ME1 QA's 000868): a touch re-firing every frame or two is sent once a second
         uint32_t lastSentMask = 0;
         int repeatsHeld = 0;
+        bool unjudgedSaid = false;   // v0.21.367
         double rateWindowMs = 0; int rateCount = 0; int32_t rateSeen = 0;   // v0.20.87: touch fires per second (HostPoll)
         float savedRetrigger = -1.0f;    // v0.20.87: our 1 s ReTriggerDelay replaced this (-1 = not touched)
         bool isUsed = false, isTouch = false;
@@ -98,6 +101,9 @@ private:
         int32_t leaveSeen = 0;           // v0.21.54: its count as the client's once-a-second check last saw it
         bool squadSpawned = false;       // ME2 v0.21.89: the squad setup's re_SpawnHenchmenFinished: ours is waited for before the host's
         int8_t savedWho = -1;            // client: WhoTriggers before we blocked a player-only touch
+        mutable std::vector<const void*> touchIn;   // v0.21.371: who was in the zone at the last run TouchSide judged (compared, never read)
+        mutable bool touchInKnown = false;
+        int32_t touchSeen = -1;          // v0.21.370 (ME1): a touch's count as OwnTouchLog last saw it
         std::string personal;            // what personal screen the event opens ("" none; "?" not looked at yet)
         bool personalKnown = false;
         std::string poiStory;            // v0.21.24 (ME2): the story op a point of interest's chain starts ("" none)
@@ -125,12 +131,19 @@ private:
 #endif
     };
     struct PendingEvt { KismetEventPacket pkt; double firstMs, nextTryMs; int tries; bool waited = false;
-                        int raisers = -1; std::string raiserPkg{}; double sceneMs = 0; };   // ME1 v0.21.352 (SceneRaisesIt): -1 = not looked up yet
+                        int raisers = -1; std::string raiserPkg{}; double sceneMs = 0;
+                        double activeMs = 0;   // ME1 v0.21.367: since when our copy of the event has been active
+                        };   // ME1 v0.21.352 (SceneRaisesIt): -1 = not looked up yet
+    struct BusyAsk { uint8_t slot; KismetUseRequestPacket pkt; double firstMs; };   // v0.21.367 (ME1)
+    std::vector<BusyAsk> m_hostBusy;
+    double m_busyFirstMs = 0;                                                        // set while one of them is asked again
+    bool WaitWhileActive(uint8_t slot, const KismetUseRequestPacket& p, const Entry& e);
+    void SayUnjudged(Entry& e, uint32_t mask);
     struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; };   // v0.21.72: visibleMs 0 = level still hidden
 
     void ResetWorld();
 #if ME_GAME == 1
-    bool SceneRaisesIt(Entry& e, PendingEvt& pd, double now);   // v0.21.352 (E4053-1)
+    bool SceneRaisesIt(Entry& e, PendingEvt& pd, double now, const std::vector<std::string>& waiting);   // v0.21.352 (E4053-1), v0.21.363
 #endif
     bool Alive(const Entry& e) const;
     void ScanSlice();
@@ -175,9 +188,14 @@ private:
     // order, so the number differs between screens) our copy of the same event on the same originator (ME3 KismetSync v0.11.0)
     Entry* FindOrDup(uint32_t hash, const std::string& path, const std::string& originatorPath);
     int m_dupLogs = 0;
+    std::unordered_set<std::string> m_dupSaid;              // v0.21.258: attached copies whose match is logged already
+    std::unordered_set<std::string> m_dupRan;               // v0.21.258: attached copies that ran here ("path up to the number|originator")
+    static std::string DupKey(const std::string& path, const std::string& originator);   // "" = no attached copy
     bool Activate(Entry& e, uint32_t mask, const std::string& originatorPath, APawn* user, const char* why);
     void ForceOutputs(Entry& e, uint32_t mask, int32_t count);
     UObject* ObjectByPath(const std::string& path);
+    UObject* ScanForPath(const std::string& path);
+    std::unordered_map<std::string, UObject*> m_pathMemo;   // v0.21.254: this tick's ObjectByPath answers, nullptr = not here
     // v0.19.12 hub uses (PortKismetHub.cpp)
     bool HubActive() const;
     void HubTick(double now);
@@ -258,6 +276,10 @@ private:
     int m_sent = 0, m_applied = 0, m_logged = 0, m_problemLogs = 0;
     int m_touchBlocked = 0;
     double m_touchNextMs = 0;
+    const void* m_touchPawn = nullptr;   // v0.21.370: the squadmate the player-only touches were last looked at for (compared, never read)
+    int m_ownTouchLogs = 0;              // v0.21.370
+    bool TouchesOff() const;
+    void OwnTouchLog();
 #if ME_GAME == 1
     double m_lastMissionMs = 0;   // v0.21.311 (ME1): the last tick this world counted as a mission
     double m_noSquadSinceMs = 0;   // v0.21.302: since when the host's mission events wait here while we have no mission squad
