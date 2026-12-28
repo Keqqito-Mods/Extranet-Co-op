@@ -17,7 +17,7 @@ One player hosts their own save and plays Shepard. Up to two friends join, and e
 - **Join over Steam or direct IP**, with an optional session password. Every player needs the same mod version and the same DLC; mismatches are refused or warned about when joining.
 - **Saves & loads follow the host.** The host's save downloads and loads on your PC. Clients never save while connected.
 - **Play as a squadmate.** Claim any squadmate the host has recruited, with that character's weapons, powers and camera. Swap to another one at any time, or hand the companion back to the AI and spectate while you step away.
-- **Conversations with voting.** The host picks the replies, and everyone watches the conversation. While the dialogue wheel is up, other players vote with <kbd>1</kbd>–<kbd>6</kbd> or the gamepad. If the host waits out the 10 seconds, the majority's choice plays.
+- **Conversations with voting.** The party picks the replies with the host, and everyone watches the conversation. While the dialogue wheel is up, other players vote with <kbd>1</kbd>–<kbd>6</kbd> or the gamepad.
 - **Shared cutscenes and story scenes.** When the story needs your squadmate, it's borrowed for the scene and handed back to you when the scene ends. Mission briefings pull everyone in.
 - **Revive each other.** Revive any player with the squad's medi-gel. If everyone goes down, the game reloads like the base game.
 - **Co-op squad menu** (<kbd>K</kbd> by default). Rank up your squadmate's talents, change weapons and mods, and change outfits. This includes some extra depth, like being able to teach yourself almost any power in the game as a squadmate.
@@ -31,7 +31,7 @@ One player hosts their own save and plays Shepard. Up to two friends join, and e
 
 | Game | Status |
 |------|--------|
-| **ME1** | Still deep in the bugfixing/development cycle. Feel free to take a look at the mod, but no feedback is needed at this time. |
+| **ME1** | Partially playable. Feel free to take a look at the mod, but no feedback is needed at this time. |
 | **ME2** | Still deep in the bugfixing/development cycle. Feel free to take a look at the mod, but no feedback is needed at this time. |
 | **ME3** | **Please provide feedback, logs & screenshots!** This game is largely playable with friends, but absolutely nothing is perfect. |
 
