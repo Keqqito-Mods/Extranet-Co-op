@@ -27,6 +27,10 @@ using namespace Sdk;
 
 static constexpr double kSnapshotIntervalMs = 100.0;
 static constexpr double kReconcileIntervalMs = 250.0;
+#if ME_GAME == 1   // v0.21.383 (G6)
+static constexpr double kSoonMs = 30.0;    // ReconcileSoon: a hit here is measured and reported this soon
+static constexpr double kOwedMs = 700.0;   // the longest a copy keeps damage the host's numbers don't show
+#endif
 static constexpr double kDeathResendMs = 1500.0;       // v0.21.198: how long the host goes on sending a death whose body left the pawn list
 static constexpr double kOrphanGraceMs = 3000.0;
 static constexpr double kRebindAfterMs = 2000.0;
@@ -426,6 +430,50 @@ std::vector<PortCombat::Unmatched> PortCombat::UnmatchedHostEnemies(double minMs
     }
     return out;
 }
+
+#if ME_GAME == 2
+int PortCombat::HostMissesFrom(UObject* factory) const {   // v0.21.269
+    const auto lb = m_factoryLastBase.find(factory);
+    if (lb == m_factoryLastBase.end()) return -1;
+    const auto ord = m_factoryOrdinal.find(lb->second);
+    const int upTo = (ord == m_factoryOrdinal.end() ? 0 : ord->second) + 32;   // a joiner's numbers are behind the host's
+    const std::vector<Unmatched> missing = UnmatchedHostEnemies(0.0);
+    for (int n = 0; n < upTo && !missing.empty(); ++n) {
+        uint32_t id = Fnv1a32((lb->second + "#" + std::to_string(n)).c_str());
+        if (id == 0) id = 1;   // as NetIdOf
+        for (const Unmatched& u : missing) if (u.id == id) return 1;
+    }
+    return 0;
+}
+
+std::string PortCombat::TakeHostKey(const std::string& hostKey, uint32_t id) {   // v0.21.269
+    EngineBridge& eb = EngineBridge::Get();
+    const size_t cut = hostKey.rfind('#');
+    if (cut == std::string::npos || PawnByNetId(id)) return {};
+    const std::string base = hostKey.substr(0, cut);
+    const double now = EngineBridge::NowMs();
+    APawn* best = nullptr;
+    int bestN = 0;
+    for (const auto& [pawn, key] : m_factoryKey) {
+        if (key.size() <= cut + 1 || key.compare(0, cut + 1, hostKey, 0, cut + 1) != 0) continue;
+        if (!eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || eb.IsDownOrDead(pawn)) continue;
+        const auto cached = m_idCache.find(pawn);
+        if (cached == m_idCache.end() || HostHas(cached->second, nullptr)) continue;
+        const auto since = m_orphanSince.find(cached->second);
+        if (since == m_orphanSince.end() || since->second <= 0 || now - since->second < kRebindAfterMs) continue;   // the host's may be about to come
+        const int n = std::atoi(key.c_str() + cut + 1);
+        if (!best || n < bestN) { best = pawn; bestN = n; }
+    }
+    if (!best) return {};
+    m_orphanSince.erase(m_idCache[best]);
+    m_factoryKey[best] = hostKey;
+    m_idCache[best] = id;
+    if (auto r = m_remote.find(id); r != m_remote.end()) r->second.unmatchedSince = 0;
+    int& next = m_factoryOrdinal[base];
+    next = std::max(next, std::atoi(hostKey.c_str() + cut + 1) + 1);   // the host's next one of this spawner has a higher number
+    return eb.NameWithNumber(best) + " (was #" + std::to_string(bestN) + ")";
+}
+#endif
 
 bool PortCombat::HostHas(uint32_t id, bool* dead) const {
     auto it = m_remote.find(id);
@@ -1527,6 +1575,17 @@ void PortCombat::HandleSnapshot(const uint8_t* data, size_t size) {
             ? r.interp.PushMeasured(s, now, (e.flags & EnemyFlags::Hostile) ? m_meterFight : m_meterRest)
             : r.interp.Push(s, now);
         if (!fresh) { r.lastSeenMs = now; continue; }   // C1 step 2: overtaken by a newer one, which has its health and state already
+#if ME_GAME == 1
+        {   // v0.21.383 (G6): the host's fall pays off what we reported, oldest first
+            float fellH = r.health >= 0 && e.health >= 0 ? r.health - e.health : 0.0f, fellS = r.shields >= 0 && e.shields >= 0 ? r.shields - e.shields : 0.0f;
+            if (std::fabs(fellH) > kDamageEpsilon || std::fabs(fellS) > kDamageEpsilon) m_reconcileSoon = true;
+            for (auto& o : r.owed) {
+                const float ph = std::clamp(fellH, 0.0f, o.health), ps = std::clamp(fellS, 0.0f, o.shields);
+                o.health -= ph; fellH -= ph;
+                o.shields -= ps; fellS -= ps;
+            }
+        }
+#endif
         r.health = e.health; r.healthMax = e.healthMax;
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
@@ -2008,6 +2067,31 @@ std::vector<uint32_t> PortCombat::HiddenOrphanIds() const {
 }
 
 // v0.19.24: every tick, a remembered fight room the host's streaming let go is asked back loaded and shown (see above).
+#if ME_GAME == 1
+void PortCombat::HoldRoom(const std::string& pkg, const std::string& why, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto it = m_fightRooms.find(pkg);
+    if (it == m_fightRooms.end() || !it->second.level) {
+        UObject* wi = eb.WorldInfo();
+        if (!wi) return;
+        auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+        UObject* ls = nullptr;
+        for (int i = 0; levels.Data && i < levels.Count && i < 1024 && !ls; ++i)
+            if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), pkg.c_str()) == 0)
+                ls = levels.Data[i];
+        if (!ls) return;
+        FightRoom& room = m_fightRooms[pkg];
+        room.level = ls;
+        room.why = why;
+        Log("PortCombat: holding " + pkg + " (" + LevelState(eb.StreamingLevelState(pkg)) + " here) shown: " + why);
+        it = m_fightRooms.find(pkg);
+    }
+    it->second.neededMs = now;
+    it->second.floor = true;   // asked for by a player's use: loaded again too
+    it->second.held = true;    // v0.21.384 (004439): the talk can have moved the host into it, so the game's wish from before is out of date
+}
+#endif
+
 void PortCombat::KeepFightRooms(double now) {
     if (m_fightRooms.empty()) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -2021,7 +2105,8 @@ void PortCombat::KeepFightRooms(double now) {
             // stream.bioa_nor_100sndstagecic host=3,1 client=0'): a room we kept against the game's streaming gets the game's own
             // wish back (as it was when we first overrode it), unless something has changed its state since
             std::string back;
-            if (room.overrode && room.level && eb.IsLiveObject(room.level) && eb.PC()) {
+            if (room.held) back = "; left as it is for the game's own streaming";
+            if (!room.held && room.overrode && room.level && eb.IsLiveObject(room.level) && eb.PC()) {
                 const uint32_t f = Field<uint32_t>(room.level, LevelStreaming_Flags);
                 if ((f & LevelStreaming_bShouldBeLoaded) && (f & LevelStreaming_bShouldBeVisible) && (!room.wantLoad || !room.wantShow)) {
                     Parms::UpdateLevelStreaming u{ Field<FNameRaw>(room.level, LevelStreaming_PackageName), room.wantLoad ? 1u : 0u,
@@ -2254,8 +2339,14 @@ void PortCombat::ClientTick(double now) {
     if (!active) { if (!m_puppets.empty() || !m_hidden.empty()) Unpuppet(local); return; }
 
     for (auto it = m_remote.begin(); it != m_remote.end();) it = (now - it->second.lastSeenMs > 5000.0) ? m_remote.erase(it) : std::next(it);
+#if ME_GAME == 1   // v0.21.383 (G6): at once (30 ms) after a hit here or a change of the host's numbers; the rest of its work keeps the old beat
+    const bool reconcile = now - m_lastReconcileMs >= (m_reconcileSoon ? kSoonMs : kReconcileIntervalMs);
+    if (reconcile) { m_lastReconcileMs = now; m_reconcileSoon = false; }
+    if (now - m_lastRebindMs >= kReconcileIntervalMs) { m_lastRebindMs = now; RebindOrphans(local, now); }
+#else
     const bool reconcile = now - m_lastReconcileMs >= kReconcileIntervalMs;
     if (reconcile) { m_lastReconcileMs = now; RebindOrphans(local, now); }
+#endif
 
     int matched = 0, orphaned = 0;
     std::unordered_set<APawn*> still;
@@ -2457,7 +2548,11 @@ void PortCombat::ClientTick(double now) {
         }
         TransformSample s;
         const bool localRagdoll = Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody;
-        const bool sampled = !localRagdoll && r.interp.Sample(now, s);
+        bool sampled = !localRagdoll && r.interp.Sample(now, s);
+#if ME_GAME == 2
+        // v0.21.273 (F4378-1): held by a cutscene of ours that isn't level with the host's: our scene places it
+        if (sampled && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortScenes::Get().OurSceneApart()) sampled = false;
+#endif
         if (sampled) {
             if (!r.hidden && !r.ragdoll) r.interp.NoteShown(now, r.hostile ? m_meterFight : m_meterRest);
             FRotator rot = eb.Rotation(pawn);
@@ -2521,6 +2616,9 @@ void PortCombat::ClientTick(double now) {
                 if (r.haveApplied && s_newPawnLogs < 80 && ++s_newPawnLogs)
                     Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is a new pawn for that enemy: its health is taken from the host, no damage report");
                 r.haveApplied = false;
+#if ME_GAME == 1
+                r.owed.clear();
+#endif
             }
             const float h = eb.GetHealth(pawn);
             const float sh = eb.GetShields(pawn);
@@ -2566,6 +2664,9 @@ void PortCombat::ClientTick(double now) {
                     rep.lethal = (h <= 1.01f && dh > 0.0f) ? 1 : 0;
                     NetManager::Get().SendToHost(CH_COMBAT, rep, true);
                     ++m_stats.reportsSent;
+#if ME_GAME == 1
+                    if (r.owed.size() < 64) r.owed.push_back({ now, rep.healthDamage, rep.shieldDamage });
+#endif
                     const std::string sum = TakeReportSum(id, rep.healthDamage, rep.shieldDamage);
                     if (DueLog(id) || rep.lethal) {
                         char line[200];
@@ -2577,11 +2678,21 @@ void PortCombat::ClientTick(double now) {
                 }
             }
             const HostileTest hostileTo = HostileSlot();
-            bool room = !friendly && r.health < kHitRoom && hostileTo && hostileTo(pawn) == 1;   // never a bystander's
+            float hostH = r.health, hostS = r.shields;   // what the copy is set to
+#if ME_GAME == 1
+            // v0.21.383 (G6): the copy keeps the damage we reported until the host's numbers show it; the host refused it: back after 700 ms
+            r.owed.erase(std::remove_if(r.owed.begin(), r.owed.end(), [&](const RemoteEnemy::Owed& o) {
+                return now - o.ms > kOwedMs || (o.health <= kDamageEpsilon && o.shields <= kDamageEpsilon); }), r.owed.end());
+            for (const auto& o : r.owed) { hostH -= o.health; hostS -= o.shields; }
+            hostH = std::max(hostH, std::min(r.health, 1.0f));
+            if (r.shields >= 0) hostS = std::max(hostS, 0.0f);
+            if (!r.owed.empty()) m_reconcileSoon = m_reconcileSoon || now - r.owed.front().ms > kOwedMs - 50.0;
+#endif
+            bool room = !friendly && hostH < kHitRoom && hostileTo && hostileTo(pawn) == 1;   // never a bystander's
 #if ME_GAME == 1
             if (room && (r.min1 || eb.GetMaxHealth(pawn) < kHitRoom)) room = false;   // SetMaxHealth does nothing in ME1, so 2 wouldn't hold there
 #endif
-            const float targetH = std::max(room ? kHitRoom : 1.0f, r.health);
+            const float targetH = std::max(room ? kHitRoom : 1.0f, hostH);
             if (room) {
                 if (const float mh = eb.GetMaxHealth(pawn); mh > 0.0f && mh < kHitRoom && eb.SetMaxHealth(pawn, kHitRoom)) {
                     static std::unordered_set<const void*> s_roomLogged;   // once per pawn
@@ -2590,22 +2701,22 @@ void PortCombat::ClientTick(double now) {
                 }
             }
             const bool setH = h < 0 || std::fabs(h - targetH) > kDamageEpsilon;
-            const bool setS = r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon);
+            const bool setS = r.shields >= 0 && (sh < 0 || std::fabs(sh - hostS) > kDamageEpsilon);
             if (setH) eb.SetHealth(pawn, targetH);
-            if (setS) eb.SetShields(pawn, r.shields);
+            if (setS) eb.SetShields(pawn, hostS);
             // v0.20.72 (ME1 QA's 000895: a stand-in geth holds at most 54 health and the host's had 114, so the write clamped to 54
             // and the next tick reported the 60 as damage; four host enemies died of it): the baseline is what the pawn holds after
             // our write, read back, not what we asked for
             const float gotH = setH ? eb.GetHealth(pawn) : h, gotS = setS ? eb.GetShields(pawn) : sh;
             r.appliedHealth = gotH >= 0 ? gotH : targetH;
-            r.appliedShields = gotS >= 0 ? gotS : std::max(0.0f, r.shields);
-            if ((setH && gotH >= 0 && std::fabs(gotH - targetH) > 1.0f) || (setS && gotS >= 0 && std::fabs(gotS - r.shields) > 1.0f)) {
+            r.appliedShields = gotS >= 0 ? gotS : std::max(0.0f, hostS);
+            if ((setH && gotH >= 0 && std::fabs(gotH - targetH) > 1.0f) || (setS && gotS >= 0 && std::fabs(gotS - hostS) > 1.0f)) {
                 static std::unordered_set<const void*> s_clampLogged;   // once per pawn (000898: every 5 s)
                 if (s_clampLogged.size() > 512) s_clampLogged.clear();
                 if (s_clampLogged.insert(pawn).second) {
                     char line[200];
                     snprintf(line, sizeof(line), " (host %u) holds %.0f health / %.0f shields of the host's %.0f / %.0f (its own maximum); measured from there",
-                             id, gotH, gotS, targetH, r.shields);
+                             id, gotH, gotS, targetH, hostS);
                     Log("PortCombat: " + eb.NameWithNumber(pawn) + line);
                 }
             }

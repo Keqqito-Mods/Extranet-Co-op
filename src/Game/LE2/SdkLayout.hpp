@@ -47,6 +47,9 @@ constexpr size_t Actor_PrePivot     = 0x013C;   // FVector (v0.21.222): LocalToW
 constexpr size_t Actor_Velocity     = 0x0148;
 constexpr size_t Actor_WorldInfo    = 0x01B0;
 constexpr size_t Actor_Tag          = 0x01B8;      // FName
+constexpr size_t Actor_UniqueTag    = 0x01C0;      // FName (LE2 SDK Engine_classes.h, AActor)
+constexpr size_t SeqActPossess_Flags = 0x0100;     // USeqAct_Possess: bKillOldPawn 0x1, bTryToLeaveVehicle 0x2
+constexpr uint32_t SeqActPossess_bKillOldPawn = 0x1;
 constexpr size_t Pawn_Controller    = 0x03D8;      // APawn
 // v0.19.96 (REVIEW O2, the probe animwatch): the pawn's mesh and the anim tree (LE2 SDK Engine_classes.h / Engine_structs.h)
 constexpr size_t Pawn_Mesh                  = 0x0458;   // USkeletalMeshComponent* (APawn)

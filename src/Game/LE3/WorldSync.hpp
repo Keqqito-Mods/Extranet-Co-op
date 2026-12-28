@@ -91,6 +91,8 @@ public:
     void SetConvWatch(bool on) { m_convWatch = on; }
     bool ConvWatch() const { return m_convWatch; }
     void LogPauseState();
+    void ProbeConvClick(const std::string& what);   // v0.21.220: the host's click on its dialogue wheel
+    void ProbeVoteRaw(const std::string& args);     // v0.21.220: a client's vote past its own checks
     void LogConversationState();
     void ProbeReply(int reply);
     void ProbeVote(int line);                        // v0.21.51: client: "vote <n>" = Ctrl+n (the n-th line of the vote box)
@@ -127,7 +129,9 @@ private:
     // m_voteInvestigate (-1 none); a majority for it opens the wheel's sub-menu and a new round votes on its replies
     UObject* m_convHandler = nullptr;
     int32_t m_convHandlerResRef = 0, m_convHandlerEntry = -1;
+    bool VoterHere(uint8_t slot) const;          // v0.21.221: the vote waits for this player (Voter::Here)
     int m_voteInvestigate = -1;
+    int m_voteLevel = -1;                        // v0.21.220: the wheel's level in this round: 0 top, 1 the Investigate sub-menu, -1 not known yet
     int m_voteReturn = -1;                       // v0.21.53 (DECISIONS 088492eb): the sub-menu's Return line, as one more vote line
     void VoteListSlotsCheck();                                          // v0.21.56: V2119-2 when a vote ends on the fallback list
     bool HostWheelSlots(UObject* ctrl, uint16_t& mask, int& investigateWheelPos, int* returnWheelPos = nullptr) const;
@@ -311,6 +315,9 @@ private:
     // v0.10.0 voting. Host: the open wheel and each player's vote; client: our vote for the host's wheel.
     int32_t m_voteResRef = 0, m_voteEntry = -1;
     double m_voteStartMs = 0;
+    double m_voteGraceMs = -1;                   // v0.21.218: the time is up and a vote is in, since then (-1: not yet): kVoteGraceMs more
+    double m_voteLateStartMs = -1;               // v0.21.218: the m_voteStartMs of the vote whose "stays open" line is written
+    std::string m_myVoteText;                    // v0.21.218: client: the line we voted for
     bool m_voteDone = false;
     int m_votes[kMaxPlayers] = { -1, -1, -1 };
     int m_myVote = -1;

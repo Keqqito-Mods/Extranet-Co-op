@@ -49,6 +49,23 @@ private:
     bool SetZoomedOn(APawn* pawn, bool zoomed);
     bool AimOffsetOn(APawn* pawn, float x, float y, float dt);
     bool ReloadOn(APawn* pawn, const char* why);
+    void QuietWeapon(APawn* pawn);   // v0.21.214 (E4416-1): a copy's own weapon: no trigger held, magazine never empty
+    int m_quietLogs = 0;
+    // v0.21.215: the copies' guns whose bWeaponCanBeReloaded is off; back on 0.5 s after the last QuietWeapon, or at once when we drive the pawn
+    struct QuietGun { APawn* pawn = nullptr; double lastMs = 0; };
+    std::unordered_map<UObject*, QuietGun> m_quietGuns;
+    void QuietGunsTick(double now);
+    int m_reloadLogs = 0;
+    bool m_guardOff = false;           // probe copyguard off: no QuietWeapon at all
+    APawn* m_jamPawn = nullptr;        // probe copyjam
+    bool m_jamRaw = false;
+    double m_jamUntilMs = 0;
+    int m_jamTicks = 0;
+    void JamTick(double now);
+public:
+    void ProbeCopyJam(const std::string& args);
+    void ProbeCopyGuard(const std::string& args);   // v0.21.217: "on|off", for this run of the game
+private:
     void EndReloadSoon(APawn* pawn, double inMs);   // v0.7.1: BioPawn.EndCustomAction if still reloading then
     void ReloadEndTick();
     struct ReloadEnd { APawn* pawn; double atMs; uint64_t epoch; };
@@ -106,7 +123,12 @@ private:
     // the link). EnterCoverAt finds the nearest slot (cached per world from WorldInfo.CoverList) and runs the
     // game's own SetCoverInfoFromLocation + SetCoverAction + Claim; without a slot nearby it falls back to
     // the bare CoverType. LeaveCoverOn calls BioPawn.LeaveCover (unclaims) and clears the bytes.
-    struct CoverSlotRef { UObject* link = nullptr; int slot = -1; FVector at; };
+    struct CoverSlotRef { UObject* link = nullptr; int slot = -1; FVector at; uint8_t type = 0; };   // v0.21.208: type = the slot's own ECoverType
+    const CoverSlotRef* NearestCoverSlot(APawn* pawn, uint8_t type, float& dist);   // type 0 = any
+    int m_coverActionLogs = 0;                                // v0.21.210
+    uint8_t CoverTypeAt(size_t i, const FVector& at) const;   // v0.21.210: the ECoverType a pawn standing at `at` gets from m_coverSlots[i]
+    double m_coverOffMs[kMaxPlayers] = {};   // v0.21.208: the copy's cover type differs from its player's since (0 = no)
+    int m_coverTypeLogs = 0;
     std::vector<CoverSlotRef> m_coverSlots;
     uint64_t m_coverSlotsEpoch = ~0ull;
     double m_coverSlotsBuiltMs = 0;
@@ -144,6 +166,7 @@ private:
     bool m_shotWatch = false;
     int m_playLogs = 0;
     double m_lastBurstMs = 0;                          // v0.7.1: per-burst log cap
+    void ShotEndTick(double now);
     double m_lastRemoteShotMs[kMaxPlayers] = {};   // v0.11.0: per player, for cover pop-up while firing
     struct Queue { int shots = 0; FVector hit; double nextMs = 0; APawn* firing = nullptr; double lastShotMs = 0; };   // v0.18.0: firing = whom we started
     void StopShots(APawn* pawn);           // v0.18.0 (P3.5): FlashLocationUpdated with a zero location ends the muzzle flash
@@ -152,6 +175,11 @@ private:
     std::unordered_map<APawn*, Queue> m_enemyQueue;   // v0.17.0 (P3.3): host enemies' shots on our copies
     int m_enemyShotLogs = 0;
 public:
+    // v0.21.206 (C2, ME1's measure of v0.21.374): where shots end against the pawns on this screen. Log only.
+    enum ShotEnd { EnemySent = 0, EnemyShown, PlayerSent, PlayerShown, ShotEndKinds };
+    void NoteShotEnd(ShotEnd kind, const APawn* shooter, const FVector& hit);
+    struct EndCounts { int at = 0, beside = 0, elsewhere = 0; double firstMs = 0, lastMs = 0; };
+    EndCounts m_shotEnds[ShotEndKinds];
     void QueueEnemyShots(APawn* pawn, int shots, const FVector& hit, bool squadmate = false);   // v0.17.0 (client, EnemyFire); v0.18.17: squadmate for the log
 private:
     // ProbeFire: replay n shots on a tagged pawn, one per 80 ms.

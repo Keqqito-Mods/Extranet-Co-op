@@ -612,6 +612,9 @@ void PortKismet::HubClientTick(double now, bool talksOnly) {
             return;
         }
     }
+#if ME_GAME == 1
+    if (AwayUsePress(target)) return;   // v0.21.385
+#endif
     // v0.21.38 (ME1 QA 001484: 228 units from Port Hanshan's lift console the client got no selection target at all: an elevator
     // use switched off here leaves its useable unselectable): the nearest host-run elevator within 300 units and 40 degrees in front
     // gets the same notice as a selected one

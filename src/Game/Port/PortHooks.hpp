@@ -41,7 +41,7 @@ bool GuardPlayerOp(UObject* object, const void* parms);   // PortScenes (game th
 // report, counting it twice. Class pointers set by PortScenes while that holds, else null.
 // v0.19.118 (census N7): and SFXSeqAct_SaveGame (ME2) anywhere in a session: saves are the host's (its latent Update still fires the outputs).
 // census N5 (ME2): and SFXSeqAct_ExplodingPlaceable (an exploding object's blast damage) in missions, as the damage ops.
-constexpr int kSkipOpClasses = 5;   // v0.21.153: ME2's BioSeqAct_KillPawn
+constexpr int kSkipOpClasses = 6;   // v0.21.153: ME2's BioSeqAct_KillPawn; v0.21.276: its SFXSeqAct_ForcePlayerIntoCover
 extern std::atomic<const void*> g_skipOpClass[kSkipOpClasses];
 // v0.21.169 (ME2, me2-qa 003402-003408): a client's own plot transitions inside a level's SEQ_DEBUG_* sequence (a directly opened map's
 // default plot set-up, BioP_EndGm1's SEQ_DEBUG_SetDefaultVariables) are skipped: the host ran them and its plot reaches us (PortPlot)

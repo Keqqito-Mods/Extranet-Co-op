@@ -16,6 +16,7 @@
 #include "LevelData.hpp"
 #include "PortCombat.hpp"
 #include "PortGame.hpp"
+#include "PortScenes.hpp"
 #include "PortSquad.hpp"
 #include "StateNet.hpp"
 
@@ -30,9 +31,16 @@ constexpr double kAskAfterMs = 3000.0;       // missing this long: ask the host 
 // ME1 asks after 1 s, so the host's answer (and the room it names, ShowSourceLevel) comes ~2 s sooner. ME2 keeps 3 s.
 constexpr double kAskAfterMsLE1 = 1000.0;
 constexpr double kAskEveryMs = 1000.0;
+#if ME_GAME == 2
+constexpr double kCatchUpAfterMs = 10000.0;  // v0.21.269: missing this long: past a host start's own wait and its first tries here
+constexpr int kMaxCatchUps = 4;              // per spawner and world
+#endif
 constexpr int kMaxStandInsPerMap = 30;
 constexpr int kMaxLogsPerMap = 250;
 }
+#if ME_GAME == 2
+bool g_joinSpawn = true;   // v0.21.269 (F4308-1): see CatchUp. Probe joinspawn 0|1
+#endif
 
 PortCensus& PortCensus::Get() {
     static PortCensus instance;
@@ -55,6 +63,10 @@ void PortCensus::OnSessionEnded() {
     m_standIns.clear();   // they stay as ordinary (AI-run) enemies; the next map drops them
     m_standInFailed.clear();
     m_spawnersStarted.clear();
+#if ME_GAME == 2
+    m_catchUps.clear();
+    m_catchUpLogged.clear();
+#endif
     m_sourceLevelsLogged.clear();
     m_censusShown.clear();
     m_lastCensus.clear();
@@ -79,6 +91,10 @@ void PortCensus::Tick() {
         m_standIns.clear();
         m_standInFailed.clear();
     m_spawnersStarted.clear();
+#if ME_GAME == 2
+        m_catchUps.clear();
+        m_catchUpLogged.clear();
+#endif
         m_standInsThisMap = m_logs = 0;
         m_sourceLevelsLogged.clear();
         m_censusShown.clear();
@@ -226,6 +242,11 @@ void PortCensus::ClientTick(double now) {
                 q.ids[q.count++] = id;
             }
         if (q.count) net.SendToHost(CH_COMBAT, q, true);
+#if ME_GAME == 2
+        if (g_joinSpawn && EngineBridge::Get().InMission())   // v0.21.269
+            for (const auto& u : pc.UnmatchedHostEnemies(kCatchUpAfterMs))
+                if (auto it = m_info.find(u.id); it != m_info.end()) CatchUp(it->second);
+#endif
     }
     if (now >= m_nextCensusMs) {
         m_nextCensusMs = now + kCensusEveryMs;
@@ -253,6 +274,40 @@ void PortCensus::ClientTick(double now) {
         if (line != m_lastCensus) { m_lastCensus = line; Log(line); }
     }
 }
+
+#if ME_GAME == 2
+// v0.21.269 (me2-qa 004308, 004309, F4308-1: two enemies alive at a join were missing on the joiner for 60 s, until the host killed them): the
+// host's starts go to those connected at that moment, and since v0.21.267 our own chain can't run a spawner. So for a host enemy from
+// a spawner, missing here for 10 s: first a pawn of ours from the same spawner that the host doesn't know takes its number; if there is
+// none, the spawner is started here the way a host start is. A pawn too many (the host's is dead already) stays hidden, as any other.
+void PortCensus::CatchUp(const EnemyInfoPacket& p) {
+    if (!(p.flags & EnemyInfoFlags::FromSpawner) || !(p.flags & EnemyInfoFlags::Combat) || p.spawnerActivations <= 0) return;
+    PortCombat& pc = PortCombat::Get();
+    if (pc.PawnByNetId(p.netID)) return;
+    const std::string key = SafeString(p.source);
+    const std::string factory = key.substr(0, key.find('|'));
+    if (const std::string taken = pc.TakeHostKey(key, p.netID); !taken.empty()) {
+        Log("PortCensus: our " + taken + " is the host's enemy " + std::to_string(p.netID) + ", " + key);
+        return;
+    }
+    UObject* f = EngineBridge::Get().FindObjectByPath(factory, "SequenceOp");
+    if (!f) return;   // its level isn't here yet: asked for by ShowSourceLevel
+    const int hostRuns = p.spawnerActivations, most = std::min(hostRuns, kMaxCatchUps);
+    const uint32_t id = p.netID;
+    int& runs = m_catchUps[factory];
+    if (runs >= most) return;
+    std::string why;
+    if (!PortScenes::Get().CatchUpSpawner(f, why)) {
+        if (m_catchUpLogged.insert(id).second)
+            Log("PortCensus: the host's enemy " + std::to_string(p.netID) + " is missing here; its spawner " + factory + " isn't started now: " + why);
+        return;
+    }
+    ++runs;
+    Log("PortCensus: the host's enemy " + std::to_string(p.netID) + " (" + key + ") has been missing here for 10 s: its spawner is started here (" +
+        std::to_string(runs) + " of at most " + std::to_string(most) + "; it ran " +
+        std::to_string(hostRuns) + "x on the host)");
+}
+#endif
 
 void PortCensus::HandleInfo(const EnemyInfoPacket& in) {
     if (!NetManager::Get().IsClient()) return;
@@ -289,7 +344,11 @@ void PortCensus::HandleInfo(const EnemyInfoPacket& in) {
         }
         Log("PortCensus: host enemy " + std::to_string(p.netID) + " (" + SafeString(p.cls) + ") comes from " + source + "; " + here);
     }
+#if ME_GAME == 2
+    if (!g_joinSpawn) StartGatedSpawner(p);   // v0.21.269: else CatchUp, from ClientTick
+#else
     StartGatedSpawner(p);
+#endif
     TryStandIn(p.netID);
 }
 

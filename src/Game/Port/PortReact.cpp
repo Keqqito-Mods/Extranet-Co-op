@@ -206,6 +206,9 @@ void PortReact::OnCopyHit(APawn* pawn, const Before& before, const void* parms) 
     // v0.20.28 (000622): a kill copied from the host takes health below 0, which is a drop too (GetHealth's -1 means unread)
     const bool dropped = (before.health >= 0 && h != -1.0f && before.health - h > 0.01f) || (before.shields >= 0 && s != -1.0f && before.shields - s > 0.01f);
     if (dropped) ++m_stats.copyHitsDropped;
+#if ME_GAME == 1
+    if (dropped && pc.IsAuthorityPawn(pawn)) pc.ReconcileSoon();   // v0.21.383 (G6)
+#endif
     // v0.19.134 (ME1 session 8 Nov, item 5): a hit of ours that moved nothing here (the copy's health is the host's) is reported
     // by its own damage, shields first as the copy shows them; the host clamps it and decides a kill as for any report
     std::string reported;

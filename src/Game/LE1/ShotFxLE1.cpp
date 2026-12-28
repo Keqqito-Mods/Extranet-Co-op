@@ -10,7 +10,8 @@
 //          (BioWeaponRanged.DoBulletTraceEffect, native, "the bullet trace effect"; up to 3 a call), the muzzle flash
 //          (SetMuzzleFlashState TRUE) and the weapon's while-firing effect (GetVisualEffect(5, TRUE).SetPaused(FALSE), as FireOn).
 //   stop:  SetMuzzleFlashState FALSE and ReleaseVisualEffect(5), as FireOff.
-// No fire sound yet: PlayWeaponSound takes a sound-set label (BioWeaponSoundsSet.BioSoundSet.Label) that only the packages name.
+//   sound: v0.21.383, the muzzle flash effect's oSoundCue through Actor.PlaySound on the pawn, one per replayed message (50-100 ms), as
+//          the game's own shot takes it. PlayWeaponSound isn't it (it goes to the local player's HUD).
 
 #include <cmath>
 #include <cstdio>
@@ -176,6 +177,24 @@ bool Play(APawn* pawn, int shots, const FVector& hitIn, std::string* what) {
         if (eb.Call(w, "GetVisualEffect", "BioWeaponRanged", &ve) && ve.ReturnValue && eb.IsLiveObject(static_cast<UObject*>(ve.ReturnValue))) {
             Parms::VisualEffectSetState ss{ 0, {}, 1u, 0u, 0u, 0u };
             burst = eb.Call(static_cast<UObject*>(ve.ReturnValue), "SetState", "BioVisualEffect", &ss);
+            // v0.21.383 (L3 of the 27 Dec session)
+            UObject* cue = Field<UObject*>(static_cast<UObject*>(ve.ReturnValue), BioVisualEffect_oSoundCue);
+            std::string heard = "none on this weapon";
+            if (cue && eb.IsLiveObject(cue) && eb.IsA(cue, "SoundCue")) {
+                Parms::CueDuration cd{ -1.0f };
+                const bool known = eb.Call(cue, "GetCueDuration", "SoundCue", &cd);
+                const float len = cd.ReturnValue;
+                if (known && std::isfinite(len) && len >= 0.0f && len < 20.0f) {   // a looping cue would never end
+                    const FVector from = eb.Location(pawn);
+                    Parms::ActorPlaySound ps{ cue, 1u, 0u, 0u, { from.X, from.Y, from.Z }, 0u };
+                    heard = eb.Call(pawn, "PlaySound", "Actor", &ps) ? "played " : "FAILED ";
+                } else heard = "loops or its length is unknown, not played ";
+                char b[24];
+                std::snprintf(b, sizeof b, " (%.1f s)", len);
+                heard += eb.Name(cue) + std::string(b);
+            }
+            static std::unordered_set<std::string> s_heard;   // once per sound
+            if (s_heard.size() < 60 && s_heard.insert(heard).second) Log("ShotFx: " + eb.NameWithNumber(pawn) + "'s shot sound: " + heard);
         }
     }
     const int tracers = shots < 3 ? shots : 3;

@@ -29,6 +29,7 @@
 #include "WalkBodies.hpp"
 #include "WorldSync.hpp"
 #include "PuppetFx.hpp"
+#include "PowerCastFx.hpp"
 #include "PowerPets.hpp"
 
 namespace ME3Coop {
@@ -178,6 +179,7 @@ void SquadManager::OnSessionEnded() {
     m_hostSpecialMode = 0;
     m_squadLostNotice.clear();                   // v0.9.0
     ResetLends(false);                           // v0.13.0
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) { m_ctrlWaitMs[s] = 0; EndLentGuard(s, "the session ended"); }   // v0.21.207
     EndLendPuppet("session ended");             // v0.17.0
     m_clientLent = false;
     m_reserved.clear();                          // v0.18.4 (S2.6)
@@ -238,6 +240,8 @@ void SquadManager::OnPlayerLeft(uint8_t slot) {
     if (APawn* p = FindCompanion(m_claims[slot])) SetPuppetAI(p, false);   // hand the companion back to its AI
     m_claims[slot] = SquadmateID::None;
     m_lend[slot] = Lend{};                       // v0.13.0
+    m_ctrlWaitMs[slot] = 0;                      // v0.21.207
+    EndLentGuard(slot, "its player left");
     m_remote[slot].Reset();
     m_remoteRecvMs[slot] = 0;
     m_haveVitals[slot] = false;
@@ -353,6 +357,8 @@ void SquadManager::ResetWorldPointers() {
     m_originalShepard = nullptr;
     m_companionAI = nullptr;
     m_puppetsWithAIDisabled.clear();
+    m_lineOfFireMs.clear();                      // v0.21.211
+    m_lineOfFireOff.clear();
     m_identCache.clear();
     m_pawns.clear();
     m_spectating = false;
@@ -658,6 +664,48 @@ bool SquadManager::BlockHostOrder(APawn* ordered, const char* orderEvent) {
     return false;
 }
 
+// v0.21.211 (me3-qa 004397, 004402: the host's copy of a player's squadmate crouched for 6 to 72 s beside its standing player):
+// SFXAI_Henchman's Idle state checks every 0.5 s whether the henchman stands in the player's line of fire and then crouches it
+// (CheckPlayerLineOfFire, SFXGame.txt 97517; CheckLineOfFireClear stands it up). Timers run on with the AI off. A player's copy crouches when
+// its player does, so both are stopped on it; Idle.BeginState (97892) sets the first again, hence a look every second.
+void SquadManager::StopLineOfFireCrouch(APawn* pawn) {
+    const double now = EngineBridge::NowMs();
+    double& next = m_lineOfFireMs[pawn];
+    if (now < next) return;
+    next = now + 1000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    AController* ctrl = eb.ControllerOf(pawn);
+    if (!ctrl || !eb.IsA(ctrl, "SFXAI_Henchman")) return;
+    static FNameRaw s_check{}, s_clear{};
+    static bool s_have = false;
+    if (!s_have) s_have = eb.FindName("CheckPlayerLineOfFire", s_check) && eb.FindName("CheckLineOfFireClear", s_clear);
+    if (!s_have) return;
+    for (const FNameRaw& n : { s_check, s_clear }) {
+        Parms::IsTimerActive on{};
+        on.inTimerFunc = n;
+        if (!eb.Call(ctrl, "IsTimerActive", "Actor", &on) || !on.ReturnValue) continue;
+        Parms::ClearTimer ct{ n, nullptr };
+        const bool ok = eb.Call(ctrl, "ClearTimer", "Actor", &ct);
+        m_lineOfFireOff.insert(pawn);
+        if (m_lineOfFireLogs++ < 20) Log("SquadManager: " + eb.NameWithNumber(pawn) + " is a player's: its AI's " + (n.Index == s_check.Index ? "CheckPlayerLineOfFire" : "CheckLineOfFireClear") + " timer stopped: " + (ok ? "OK" : "FAILED"));
+    }
+}
+
+void SquadManager::ResumeLineOfFireCrouch(APawn* pawn) {   // back to its AI
+    m_lineOfFireMs.erase(pawn);
+    if (!m_lineOfFireOff.erase(pawn)) return;
+    EngineBridge& eb = EngineBridge::Get();
+    AController* ctrl = eb.ControllerOf(pawn);
+    if (!ctrl || !eb.IsA(ctrl, "SFXAI_Henchman")) return;
+    FNameRaw idle{}, n{};
+    if (!eb.FindName("Idle", idle) || !eb.FindName("CheckPlayerLineOfFire", n)) return;
+    Parms::IsInState st{ idle, 1u, 0u };
+    if (!eb.Call(ctrl, "IsInState", "Object", &st) || !st.ReturnValue) return;   // else Idle's own BeginState sets it
+    Parms::SetTimer t{ 0.5f, 1u, n, nullptr };
+    const bool ok = eb.Call(ctrl, "SetTimer", "Actor", &t);
+    if (m_lineOfFireLogs++ < 20) Log("SquadManager: " + eb.NameWithNumber(pawn) + " is its AI's again: its CheckPlayerLineOfFire timer runs again: " + (ok ? "OK" : "FAILED"));
+}
+
 void SquadManager::SetPuppetAI(APawn* pawn, bool puppet) {
     if (!pawn) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -666,8 +714,10 @@ void SquadManager::SetPuppetAI(APawn* pawn, bool puppet) {
             bool ok = eb.SetAIEnabled(pawn, false);
             LogDebug("SquadManager: AI " + std::string(ok ? "disabled" : "not disableable") + " on " + eb.NameWithNumber(pawn));
         }
+        StopLineOfFireCrouch(pawn);
     } else if (m_puppetsWithAIDisabled.erase(pawn)) {
         eb.SetAIEnabled(pawn, true);
+        ResumeLineOfFireCrouch(pawn);
     }
 }
 
@@ -1152,6 +1202,81 @@ void SquadManager::PuppetMoveRefused(uint8_t slot, APawn* pawn, const FVector& w
                  want.X, want.Y, want.Z, (before & Actor_bCollideActors) ? "on" : "off", actorsOff ? " and then actor" : "",
                  loc.ReturnValue ? "OK, falling from there" : "still REFUSED");
         Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) + buf);
+    }
+}
+
+// v0.21.206 (me3-qa 004359, the crawl tunnel under the Normandy's CIC, BioD_Cit004_220CIC): SFXSeqAct_ToggleCrouch crouches Shepard on
+// both screens, but once the client took its Liara back its copy of Shepard stood up again (StateNet: crouch host 1, client 0, for 42 s).
+// The pose stayed low (the op's own anim node), the collision didn't: 33 units higher than the host's, its spots in the tunnel were refused
+// and the copy hung 159 and 169 units behind. Crouched without InCover now means "crouches outside cover"; the copy is made to crouch the
+// game's way (BioPawn.SetCrouchStateInstantly, native 0xA93980: only if bCanCrouch; it stands up only where there is room, and the walking
+// physics tries again while bWantsToCrouch is off).
+// v0.21.209 (me3-qa 004379: in low cover the player's crouch is 1, its copy's 0 with its centre 33 to 34 units higher, also on the host, whose
+// enemies shoot at that body): EnterCoverAt sets the cover, not the crouch. The game's rule (SFXGame.txt 149600, 149618): crouched in low
+// cover unless the cover action is PopUp. The copy's own cover decides, so its body matches the pose it shows.
+void SquadManager::PuppetCrouch(uint8_t slot, APawn* pawn, uint16_t flags, double now) {
+    if (slot >= kMaxPlayers) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const bool free = !(flags & (MovementFlags::Traversing | MovementFlags::Downed | MovementFlags::Dead));
+    const bool inCover = (flags & MovementFlags::InCover) != 0;
+    const bool lowCover = free && inCover && (flags & MovementFlags::Crouched) && eb.IsA(pawn, "BioPawn") && Field<UObject*>(pawn, BioPawn_CurrentLink) &&
+                          Field<uint8_t>(pawn, BioPawn_CoverType) == CoverType_MidLevel;
+    const bool wants = (free && !inCover && (flags & MovementFlags::Crouched)) || (lowCover && Field<uint8_t>(pawn, BioPawn_CoverAction) != CoverAction_PopUp);
+    const bool crouched = (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) != 0;
+    if (!wants) {
+        m_crouchWantMs[slot] = 0;
+        // v0.21.211 (me3-qa 004397): the host's copy crouched for 72 s beside its standing player, by something other than us (no line of
+        // ours). Its player stands outside cover for 1 s: it stands up too, tried once a second. Not in a power, custom action or matinee.
+        const bool stray = crouched && free && !inCover && m_crouchedCopy[slot] != pawn && eb.IsA(pawn, "BioPawn") && !eb.IsDownOrDead(pawn) &&
+                           Field<int32_t>(pawn, BioPawn_CurrentCustomAction) == 0 && !PowerCastFx::Get().CastingOn(pawn) && !CutsceneWatch::Get().PlayingHolding(pawn);
+        if (!stray) m_strayCrouchMs[slot] = 0;
+        else if (m_strayCrouchMs[slot] <= 0) m_strayCrouchMs[slot] = now;
+        else if (now - m_strayCrouchMs[slot] >= 1000.0) {
+            m_strayCrouchMs[slot] = now;
+            const uint32_t before = Field<uint32_t>(pawn, Pawn_Flags574);
+            Parms::BoolParm stand{ 0u };
+            eb.Call(pawn, "ShouldCrouch", "Pawn", &stand);
+            eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &stand);
+            if (m_strayCrouchLogs++ < 30) {
+                const FVector at = eb.Location(pawn);
+                char line[260];
+                snprintf(line, sizeof(line), "SquadManager: Player %d's %s crouched and its player stands (not crouched by us; pawn flags 0x%X, cover type %d, physics %d); stood up: %s, at (%.0f, %.0f, %.0f)",
+                         slot + 1, eb.NameWithNumber(pawn).c_str(), before, Field<uint8_t>(pawn, BioPawn_CoverType), Field<uint8_t>(pawn, Actor_Physics),
+                         (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) ? "no room yet" : "OK", at.X, at.Y, at.Z);
+                Log(line);
+            }
+        }
+        if (!m_crouchedCopy[slot]) return;
+        const bool ours = m_crouchedCopy[slot] == pawn;
+        m_crouchedCopy[slot] = nullptr;
+        if (!ours || !crouched || !eb.IsA(pawn, "BioPawn")) return;
+        Parms::BoolParm up{ 0u };
+        eb.Call(pawn, "ShouldCrouch", "Pawn", &up);
+        eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &up);
+        if ((inCover ? m_coverCrouchLogs : m_crouchLogs)++ < 30) Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) +
+                                     (lowCover ? " stands up to shoot from low cover" : " stands up with its player") +
+                                     ((Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) ? " (no room yet, the game tries again)" : ""));
+        return;
+    }
+    m_strayCrouchMs[slot] = 0;
+    if (m_crouchWantMs[slot] <= 0) m_crouchWantMs[slot] = now;
+    // 300 ms: a player who leaves cover or ends a roll is still crouched for a moment
+    if (crouched || now - m_crouchWantMs[slot] < 300.0 || now - m_crouchTryMs[slot] < 250.0) return;
+    if (!eb.IsA(pawn, "BioPawn") || eb.IsDownOrDead(pawn) || PowerCastFx::Get().CastingOn(pawn)) return;
+    m_crouchTryMs[slot] = now;
+    Parms::BoolParm down{ 1u };
+    eb.Call(pawn, "ShouldCrouch", "Pawn", &down);
+    eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &down);
+    m_crouchedCopy[slot] = pawn;
+    if (lowCover) {
+        if (m_coverCrouchLogs++ < 30) Log("SquadManager: Player " + std::to_string(slot + 1) + "'s " + eb.NameWithNumber(pawn) + " crouches in low cover: " +
+                                          ((Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) ? "OK" : "REFUSED"));
+    } else if (m_crouchLogs++ < 30) {
+        const FVector at = eb.Location(pawn);
+        char line[200];
+        snprintf(line, sizeof(line), "SquadManager: Player %d's %s stood while its player crouches outside cover; crouched too: %s, at (%.0f, %.0f, %.0f)", slot + 1,
+                 eb.NameWithNumber(pawn).c_str(), (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) ? "OK" : "REFUSED", at.X, at.Y, at.Z);
+        Log(line);
     }
 }
 
@@ -1728,6 +1853,13 @@ bool SquadManager::DownHere() const {
     return m_myVitals.downed && m_possessed && NetManager::Get().IsClient() && NetManager::Get().IsHandshaken();
 }
 
+// v0.21.214: the mode this pawn's gun fires in (2, full auto, for most); StopFire(0) released nothing (E4416-1's dump: mode 2 still held)
+static uint8_t HeldFireMode(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* w = Field<UObject*>(pawn, Pawn_Weapon);
+    return w && eb.IsLiveObject(w) && !eb.IsPendingKill(w) && eb.IsA(w, "SFXWeapon") ? Field<uint8_t>(w, SFXWeapon_DefaultFireMode) : 0;
+}
+
 void SquadManager::FireBlockTick() {
     EngineBridge& eb = EngineBridge::Get();
     // v0.21.165 (E3955-1, me3-qa 003955: a downed client's mouse button fired 36 rounds): the input lock covers moving and looking
@@ -1736,7 +1868,7 @@ void SquadManager::FireBlockTick() {
     APawn* down = DownHere() && eb.IsLiveObject(m_possessed) && !eb.IsPendingKill(m_possessed) && eb.IsA(m_possessed, "BioPawn") ? m_possessed : nullptr;
     if (down != m_downFireBlocked) {
         if (down) {
-            Parms::PawnStopFire sf{ 0 };
+            Parms::PawnStopFire sf{ HeldFireMode(down) };
             eb.Call(down, "StopFire", "Pawn", &sf);                    // a fire held as we went down ends here
         }
         Log(down ? "SquadManager: we are down: " + eb.NameWithNumber(down) + " neither fires nor casts until revived"
@@ -1762,7 +1894,7 @@ void SquadManager::FireBlockTick() {
     }
     if (want != m_noFireShepard) {
         if (want) {
-            Parms::PawnStopFire sf{ 0 };
+            Parms::PawnStopFire sf{ HeldFireMode(want) };
             eb.Call(want, "StopFire", "Pawn", &sf);                    // a fire held as we took control ends here
             if (m_noFireLogs < 10) { ++m_noFireLogs; Log("SquadManager: " + eb.NameWithNumber(want) + " (still Controller " + eb.NameWithNumber(Field<UObject*>(want, Pawn_Controller)) + ") won't fire on our fire input (and takes no damage here) while we play " + eb.NameWithNumber(m_possessed)); }
         } else if (m_noFireShepard && m_noFireLogs < 10) {
@@ -1799,6 +1931,7 @@ void SquadManager::HostTick(double now) {
     HostSpecialTick();
     HostClaimWatch(now);                         // v0.9.0 (5.2)
     HostStoryBorrowTick(now);                    // v0.13.0 (stage 9 §1)
+    LentGuardTick(now);                          // v0.21.207
     HeavyCleanupTick(now);                       // v0.18.116 (QA 001106/001109: only clients ran it, so the host's Garrus kept the flamethrower)
     HeavyPutDownTick(now);                       // v0.21.4 (A2)
     HeavyAnimTick(now);   // v0.21.71
@@ -2967,7 +3100,12 @@ void SquadManager::SendLocalTransform(double now) {
     if (eb.IsA(pawn, "BioPawn")) {
         const uint8_t cover = Field<uint8_t>(pawn, BioPawn_CoverType);
         if (cover != 0) p.movementFlags |= MovementFlags::InCover;
+        // v0.21.210 (protocol 465, me3-qa 004392): the cover action itself, as ME1 and ME2 send it (a turn or aim back, 10 and 11, as none)
+        if (const uint8_t ca = Field<uint8_t>(pawn, BioPawn_CoverAction); cover != 0 && (ca <= CoverAction_PeekUp || ca == CoverAction_Aimback))   // v0.21.213: aiming back too
+            p.movementFlags |= static_cast<uint16_t>(ca << MovementFlags::CoverActionShift) & MovementFlags::CoverActionMask;
         if (cover == CoverType_MidLevel) p.movementFlags |= MovementFlags::Crouched;
+        else if (cover == 0 && Field<int32_t>(pawn, BioPawn_CurrentCustomAction) == 0 && (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched))
+            p.movementFlags |= MovementFlags::Crouched;   // v0.21.206: outside cover (PuppetCrouch)
         // v0.18.24 (WORKLIST_2026-10-27 S11.1, the clip: on the host's screen BananaBee's Kaidan rose above the crates and
         // dropped back several times instead of climbing): a traversal (any custom action but reload, power and melee) or a
         // flying/ladder move tells the other screens to let the copy float along the path. v0.21.133 (003550): Shepard's
@@ -2979,6 +3117,19 @@ void SquadManager::SendLocalTransform(double now) {
             p.movementFlags |= MovementFlags::Traversing;
     }
 
+    // v0.21.209 (E4380-1): a matinee here moves the squadmate we play: we have no control of it, whatever the host's scene does
+    if (!host && pawn == m_possessed) {
+        if (now - m_ownSceneCheckMs >= 100.0) {
+            m_ownSceneCheckMs = now;
+            UObject* scene = Field<uint8_t>(pawn, Actor_Physics) == PHYS_Interpolating ? CutsceneWatch::Get().PlayingHolding(pawn) : nullptr;
+            if (scene && !m_ownSceneHolds && m_ownSceneLogs++ < 40)
+                Log("SquadManager: " + eb.NameWithNumber(scene) + " here moves the " + eb.NameWithNumber(pawn) + " we play; the host is told");
+            else if (!scene && m_ownSceneHolds && m_ownSceneLogs++ < 40)
+                Log("SquadManager: the scene here let go of the " + eb.NameWithNumber(pawn) + " we play");
+            m_ownSceneHolds = scene != nullptr;
+        }
+        if (m_ownSceneHolds) p.movementFlags |= kHeldByOwnScene;
+    }
     if (host) NetManager::Get().Broadcast(CH_TRANSFORM, p, false);
     else NetManager::Get().SendToHost(CH_TRANSFORM, p, false);
 
@@ -3017,6 +3168,16 @@ void SquadManager::HandleTransform(uint8_t fromSlot, const PawnTransformPacket& 
     if (net.IsHost()) {
         if (fromSlot == 0 || fromSlot >= kMaxPlayers) return;
         if (m_lend[fromSlot].active) return;              // v0.13.0: the story has it; we send its transforms
+        if (p.movementFlags & kHeldByOwnScene) {          // v0.21.209
+            const double t = EngineBridge::NowMs();
+            if (t - m_heldLastMs[fromSlot] > 1000.0) m_heldSinceMs[fromSlot] = t;
+            m_heldLastMs[fromSlot] = t;
+        }
+        if (m_ctrlWaitMs[fromSlot] > 0) {                 // v0.21.207: a client sends its squadmate only while it plays it
+            Log("SquadManager: Player " + std::to_string(fromSlot + 1) + " plays its squadmate again " +
+                std::to_string(static_cast<int>(EngineBridge::NowMs() - m_ctrlWaitMs[fromSlot])) + " ms after we gave it back");
+            m_ctrlWaitMs[fromSlot] = 0;
+        }
         p.playerIndex = fromSlot;                         // never trust the claimed slot
         net.Broadcast(CH_TRANSFORM, p, false, fromSlot);  // single source: relay the original
     } else {
@@ -3289,6 +3450,7 @@ void SquadManager::ApplyRemoteTransforms(double now) {
             }
         }
         const bool atlasWait = slot == 0 && WaitForOurAtlas(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), now);   // v0.21.149
+        PuppetCrouch(slot, pawn, s.flags, now);   // v0.21.206: before the move, which its height decides
         const bool moved = eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2] + (atlasWait ? 600.0f : 0.0f)), FRotator(s.pitch, s.yaw, s.roll),
                                                    FVector(s.vel[0], s.vel[1], s.vel[2]));
         if (!atlasWait && !traversing) PuppetMoveRefused(slot, pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), moved, now);   // v0.21.92

@@ -17,6 +17,7 @@
 #include "PortGame.hpp"
 #include "PortSquad.hpp"
 #include "PortTalk.hpp"
+#include "PortWorld.hpp"
 
 namespace ME3Coop {
 
@@ -31,6 +32,17 @@ constexpr double kLendSceneAfterMs = 1500.0;
 constexpr double kLendHiddenAfterMs = 2500.0;   // v0.21.209: hidden and nothing else (see Tick)
 #endif
 constexpr double kReturnAfterMs = 2000.0;       // nothing needs it and normal play for this long
+// v0.21.272 (DECISIONS 27 Dec; 004200 to 004367: 2.2 s from the scene's end to the return, the client's part 0 to 26 ms): after a scene or a talk
+// this long. All 22 scenes that followed another within 3 s did so over a map change, where the host has no player or squadmate in between
+constexpr double kReturnAfterSceneMs = 500.0;
+// v0.21.277 (me2-qa F4414-1, 004414: Legion back for 0.9 s between a scene and the talk 0.85 s behind it, on a black screen): not while the
+// host's screen is black, nor for this long after (the scene behind it starts then); kReturnAfterMs at most
+constexpr double kAfterBlackMs = 300.0;
+constexpr double kLentCheckMs = 100.0;          // while one is lent
+constexpr double kAgainWithinMs = 3000.0;       // a use this soon after such a return ...
+constexpr double kLendAgainAfterMs = 250.0;     // ... lends after this
+constexpr double kGuardAfterControlMs = 500.0;  // the protection goes on this long after the player's first own position
+constexpr double kGuardMostMs = 10000.0;        // and never longer than this after the return
 constexpr double kLendCapMs = 60000.0;          // longest lend outside a cutscene or conversation (ME3 v0.15.0)
 constexpr double kQuietAfterReturnMs = 30000.0; // after the cap or a take-back, no new lend (but scenes)
 constexpr double kUseWindowMs = 4000.0;         // H1: "about to talk" counts this long after the host's Use press
@@ -117,7 +129,55 @@ void PortBorrow::Initialize() {
     net.RegisterHandler(PacketType::StoryTakeBack, [this](uint8_t slot, const uint8_t*, size_t) { HandleTakeBack(slot); });
 }
 
+void PortBorrow::GuardOff(uint8_t slot, const char* why) {
+    Guard& g = m_guard[slot];
+    if (g.on) {
+        // always called (me1-code: ME1's pawns drop out of our own list while still loaded, 001436); it checks the pawn itself
+        const bool off = PortGame::SetNoDamage(g.pawn, false);
+        char line[200];
+        snprintf(line, sizeof(line), "PortBorrow: Player %d's squadmate is no longer protected (%s%s)", slot + 1, why, off ? "" : "; the pawn is gone");
+        std::string text = line;
+        if (g.returnedMs > 0) text += ", " + std::to_string(static_cast<int>(EngineBridge::NowMs() - g.returnedMs)) + " ms after its return";
+        Log(text);
+    }
+    g = Guard{};
+}
+
+// Host, every frame. The game itself blocks damage while the host is in a cutscene; the hits came in talks and between the scene's end and the
+// player's control (the user, 27 Dec).
+bool g_lendGuard = true;   // v0.21.274: probe lendguard 0|1
+void PortBorrow::GuardTick(double now) {
+    if (!g_lendGuard) { for (uint8_t s = 1; s < kMaxPlayers; ++s) GuardOff(s, "switched off"); return; }
+    EngineBridge& eb = EngineBridge::Get();
+    PortSquad& squad = PortSquad::Get();
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        Guard& g = m_guard[s];
+        const bool lent = m_lend[s].active;
+        if (!lent && !g.on) continue;
+        const bool claimed = NetManager::Get().IsSlotReady(s) && squad.ClaimOf(s);
+        APawn* p = claimed ? squad.FindCompanion(squad.ClaimOf(s)) : nullptr;   // none for a moment: a hidden room; the protection stays
+        if (g.on && (!claimed || (p && p != g.pawn))) { GuardOff(s, "the player left or has another squadmate"); if (!lent) continue; }
+        if (g.on && p && eb.IsDownOrDead(p)) { GuardOff(s, "it is down"); continue; }
+        if (lent) {
+            g.returnedMs = g.controlMs = 0;
+            if (g.on || !p || now < g.retryMs || eb.IsDownOrDead(p)) continue;
+            g.retryMs = now + 1000.0;
+            if (!PortGame::SetNoDamage(p, true)) continue;
+            g.on = true;
+            g.pawn = p;
+            Log("PortBorrow: Player " + std::to_string(s + 1) + "'s " + eb.NameWithNumber(p) + " is protected from damage while it is lent");
+            continue;
+        }
+        if (g.returnedMs <= 0) g.returnedMs = now;
+        if (g.controlMs <= 0 && squad.LastRemoteMs(s) > 0) g.controlMs = now;
+        if (g.controlMs > 0 && now - g.controlMs >= kGuardAfterControlMs) GuardOff(s, "its player has control");
+        else if (now - g.returnedMs >= kGuardMostMs) GuardOff(s, "no position from its player for 10 s");
+    }
+}
+
 void PortBorrow::OnSessionEnded() {
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) GuardOff(s, "session ended");
+    for (double& t : m_returnedMs) t = 0;
     for (Lend& l : m_lend) l = Lend{};
     m_logged.clear();
     if (m_mineLent) PortSquad::Get().EndLentPuppet("session ended");
@@ -258,7 +318,10 @@ void PortBorrow::HostTick(double now) {
         for (uint8_t s = 1; s < kMaxPlayers; ++s) {
             if (m_lend[s].active && net.IsSlotReady(s)) SetLend(s, false, "new area");
             m_lend[s] = Lend{};
+            m_guard[s] = Guard{};   // v0.21.272: that world's pawn is gone, its protection with it
+            m_returnedMs[s] = 0;
         }
+        m_pauseLogs = 0;
         m_logged.clear();
     }
     const bool enabled = GameState::Get().Settings().storyBorrow.load();
@@ -276,8 +339,11 @@ void PortBorrow::HostTick(double now) {
         if (!enabled && l.active) SetLend(s, false, "setting turned off");
     }
     SendLentTransforms(now);
+    GuardTick(now);   // v0.21.272
     if (!enabled || now < m_nextCheckMs) return;
-    m_nextCheckMs = now + kCheckMs;
+    bool anyLent = false;
+    for (const Lend& l : m_lend) anyLent = anyLent || l.active;
+    m_nextCheckMs = now + (anyLent ? kLentCheckMs : kCheckMs);
     if (!eb.WorldSettled()) return;
     // R3 (WORKLIST_2026-10-20): in hubs (ME2's Normandy) a client plays the real squadmate, so the host talking to it
     // (loyalty talks, romance, after-mission chats) or a hub script using it borrows it too; but only scenes with that
@@ -287,7 +353,20 @@ void PortBorrow::HostTick(double now) {
         Lend& l = m_lend[s];
         if (!squad.ClaimOf(s) || !net.IsSlotReady(s) || l.forcedUntilMs > 0) continue;
         APawn* p = squad.FindCompanion(squad.ClaimOf(s));
-        if (!p || eb.IsDownOrDead(p)) continue;
+        if (!p) continue;
+        if (eb.IsDownOrDead(p)) {
+            // v0.21.274 (F4382-1): down while lent: back to its player, who sees that it is down and waits for a revive
+            // (the same scenes as inScene below; me1-code: the Mako's section, and the lending talk whoever speaks in it)
+            PortGame::ConvState dc;
+            const bool talkOn = hub && l.talkResRef && PortGame::ReadConversation(dc) && dc.active && !dc.ended && !dc.ambient && dc.resRef == l.talkResRef;
+            const bool busy = !l.active || !eb.PC() || !eb.PlayerPawn() ||
+                              (hub ? (HostSceneWith(p) || talkOn) : (HostInScene() || (squad.HostSpecialMode() != 0 && !PortGame::OnFootInSpecial(s))));
+            if (busy) l.downSinceMs = 0;
+            else if (l.downSinceMs <= 0) l.downSinceMs = now;
+            else if (now - l.downSinceMs >= kReturnAfterSceneMs) SetLend(s, false, "it is down and can be revived");
+            continue;
+        }
+        l.downSinceMs = 0;
         bool sceneOnly = false;
         std::string ignored;
         std::string use = StoryUseOf(p, !hub, &sceneOnly, false, &ignored);
@@ -338,9 +417,23 @@ void PortBorrow::HostTick(double now) {
                 continue;
             }
             const bool normalPlay = use.empty() && !inScene;
-            if (!normalPlay) { l.clearSinceMs = 0; continue; }
-            if (l.clearSinceMs == 0) l.clearSinceMs = now;
-            if (now - l.clearSinceMs >= kReturnAfterMs) {
+            if (!normalPlay) {
+                if (l.clearSinceMs > 0 && m_pauseLogs < 40 && ++m_pauseLogs)   // v0.21.272: how long uses pause, for the 2 s
+                    Log("PortBorrow: Player " + std::to_string(s + 1) + "'s squadmate is needed again after " + std::to_string(static_cast<int>(now - l.clearSinceMs)) +
+                        " ms without a use (" + (use.empty() ? std::string("a scene") : use) + "), still lent");
+                l.clearSinceMs = 0;
+                l.afterScene = hub ? talkGoesOn : inScene;
+                continue;
+            }
+            if (!eb.PC() || !host) { l.clearSinceMs = 0; continue; }   // v0.21.272: the host is leaving the map
+            if (l.clearSinceMs == 0) { l.clearSinceMs = now; l.blackMs = 0; }
+            if (l.afterScene && PortWorld::Get().BlackScreenUp()) l.blackMs = now;
+            const double clearMs = now - l.clearSinceMs;
+            const bool black = l.afterScene && l.blackMs > 0 && now - l.blackMs < kAfterBlackMs && clearMs < kReturnAfterMs;
+            if (!black && clearMs >= (l.afterScene ? kReturnAfterSceneMs : kReturnAfterMs)) {
+                if (l.blackMs > 0 && clearMs >= kReturnAfterSceneMs + 150.0)
+                    Log("PortBorrow: the return waited for the black screen, " + std::to_string(static_cast<int>(clearMs)) + " ms after the scene");
+                if (l.afterScene) m_returnedMs[s] = now;
                 const bool talk = hub && (l.reason.find("conversation") != std::string::npos || l.reason.find("about to talk") != std::string::npos);
                 SetLend(s, false, talk ? "the host's conversation with it is over" : "the scene is over");
             }
@@ -356,7 +449,11 @@ void PortBorrow::HostTick(double now) {
         // action on it and no scene at the host, is lent when that lasts
         if (!sceneOnly && use == kHiddenUse && !HostInScene() && StoryUseOf(p, false, nullptr, true, nullptr) == kHiddenUse) lendAfterMs = kLendHiddenAfterMs;
 #endif
+        // v0.21.272: the return after a scene no longer waits 2 s, so a use right behind it takes the squadmate back quickly (not one that is only hidden)
+        const bool again = m_returnedMs[s] > 0 && now - m_returnedMs[s] < kAgainWithinMs && (sceneOnly || use != kHiddenUse);
+        if (again) lendAfterMs = kLendAgainAfterMs;
         if (now - l.candidateSinceMs >= lendAfterMs) {
+            if (again) Log("PortBorrow: needed again " + std::to_string(static_cast<int>(now - m_returnedMs[s])) + " ms after the return");
             SetLend(s, true, use);
             l.candidate.clear();
             l.talkResRef = 0;
@@ -418,7 +515,14 @@ void PortBorrow::HandleStoryBorrow(const StoryBorrowPacket& p) {
     m_mineLent = on;
     m_mineReason = reason;
     if (on) {
-        Log("PortBorrow: the host's story needs our " + name + " (" + reason + "); watching the host");
+        std::string at;   // v0.21.380 (E4398-1's rows): where our copy of the host's Shepard stands as we take it, and how old his newest message is
+        if (APawn* shep = squad.LocalShepard()) {
+            const FVector l = EngineBridge::Get().Location(shep);
+            const double last = squad.LastRemoteMs(0);
+            at = "; the host's Shepard stands at (" + std::to_string(static_cast<int>(l.X)) + ", " + std::to_string(static_cast<int>(l.Y)) + ", " + std::to_string(static_cast<int>(l.Z)) + ") here, " +
+                 (last > 0 ? "his newest message " + std::to_string(static_cast<int>(EngineBridge::NowMs() - last)) + " ms old" : std::string("no message yet"));
+        }
+        Log("PortBorrow: the host's story needs our " + name + " (" + reason + "); watching the host" + at);
         GameState::Get().SetStatus(name + " is needed by the story. You get control back when the scene is over.");
     } else {
         squad.EndLentPuppet("given back");
@@ -475,6 +579,7 @@ void PortBorrow::FillSnapshot(GameSnapshot& s) const {
 }
 
 // `cooptest lend <slot> [seconds] [reason]` / `cooptest lend off` (host or sim host): lend a squadmate for a while
+// (v0.21.276: 0 seconds = not held: the ordinary rules end it, 2 s without a use, or 0.5 s after it went down)
 // without a scene, to check the host side (AI on, transforms out) and, with a real client, its side.
 void PortBorrow::ProbeLend(const std::string& args) {
     NetManager& net = NetManager::Get();
@@ -491,14 +596,15 @@ void PortBorrow::ProbeLend(const std::string& args) {
     std::string rest = end ? std::string(end) : std::string();
     while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
     if (!rest.empty() && isdigit(static_cast<unsigned char>(rest[0]))) {
-        secs = std::max(1.0, std::min(strtod(rest.c_str(), &end), 600.0));
+        secs = std::min(strtod(rest.c_str(), &end), 600.0);
+        if (secs > 0.0) secs = std::max(1.0, secs);
         rest = end ? std::string(end) : std::string();
         while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
     }
     const uint8_t s = static_cast<uint8_t>(slot);
     if (!PortSquad::Get().ClaimOf(s)) Log("PortBorrow: lend: Player " + std::to_string(s + 1) + " has no claim (lending anyway)");
     SetLend(s, true, rest.empty() ? "probe" : rest);
-    m_lend[s].forcedUntilMs = EngineBridge::NowMs() + secs * 1000.0;
+    m_lend[s].forcedUntilMs = secs > 0.0 ? EngineBridge::NowMs() + secs * 1000.0 : 0.0;
 }
 
 // `cooptest story`: what the story does with each squad member right now (works without a session).

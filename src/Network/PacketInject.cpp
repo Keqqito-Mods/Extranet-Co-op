@@ -302,6 +302,10 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         if (n < 1 || n > 32) { error = "shots=1..32"; return false; }
         p.shots = static_cast<uint8_t>(n);
         p.hitX = a.Float("x", 0.0f); p.hitY = a.Float("y", 0.0f); p.hitZ = a.Float("z", 0.0f);
+#if ME_COOP_SHOT_TARGET
+        p.targetNetID = static_cast<uint32_t>(a.Int("target", 0));   // C2: with rx= ry= rz=, the hit relative to it
+        p.relX = static_cast<int16_t>(a.Int("rx", 0)); p.relY = static_cast<int16_t>(a.Int("ry", 0)); p.relZ = static_cast<int16_t>(a.Int("rz", 0));
+#endif
         Emit(p, out);
     } else if (name == "power") {
         // v0.7.0 item 20: a client's cast for the host to repeat (client -> sim host).
@@ -546,10 +550,10 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         }
         Emit(p, out);
     } else if (name == "introready") {
-        // v0.14.0: a client's progress towards the squad screen (client -> sim host). 0 gave up, 1 loading, 2 at screen, 3 launched.
+        // v0.14.0: a client's progress towards the squad screen (client -> sim host). 0 gave up, 1 loading, 2 at screen, 3 launched, 4 in the mission.
         IntroReadyPacket p{};
         const long pr = a.Int("progress", 2);
-        if (pr < 0 || pr > 3) { error = "progress=0..3"; return false; }
+        if (pr < 0 || pr > 4) { error = "progress=0..4"; return false; }
         p.progress = static_cast<uint8_t>(pr);
         Emit(p, out);
     } else if (name == "purchase") {

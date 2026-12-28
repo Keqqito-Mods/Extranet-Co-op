@@ -12,6 +12,7 @@
 #include "Network/NetManager.hpp"
 #include "PortGame.hpp"
 #include "PortSave.hpp"
+#include "PortScenes.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
 #include "SdkLayout.hpp"
@@ -244,7 +245,8 @@ void Tick(double now) {
         net.RegisterHandler(PacketType::KismetOpSeek, [](uint8_t, const uint8_t* d, size_t) {
             if (!NetManager::Get().IsClient()) return;
             KismetOpSeekPacket p; memcpy(&p, d, sizeof(p));
-            if (p.opPathHash != MoveHash() || !std::isfinite(p.position) || p.position < 0.0f || p.position > 3600.0f) return;
+            if (p.opPathHash != MoveHash()) { PortScenes::Get().HandleScenePace(p); return; }   // v0.21.270: another cutscene's
+            if (!std::isfinite(p.position) || p.position < 0.0f || p.position > 3600.0f) return;
             if (!std::isfinite(p.playRate) || p.playRate < 0.0f || p.playRate > 10.0f) p.playRate = 1.0f;
             s_host.pos = p.position; s_host.rate = p.playRate; s_host.atMs = EngineBridge::NowMs();
         });

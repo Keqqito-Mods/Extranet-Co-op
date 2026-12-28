@@ -1005,8 +1005,8 @@ void LobbyUI::RenderSettings(const GameSnapshot& s, bool diagnostics) {
             "On by default (v0.18.2); the host's setting decides. Clients vote for a reply while the host's wheel is up: "
             "1-6 while their own game shows the conversation, Ctrl+1..6 otherwise (plain digits would fire powers there, "
             "and a digit you bound to a mod key keeps Ctrl). The vote box sits lower centre, where the wheel would be. "
-            "The host sees the votes and can pick any time; after the seconds below a strict majority is picked; a tie "
-            "leaves it to the host.", HostOnly);
+            "The host sees the votes and can pick any time; after the seconds below the reply with the most votes is "
+            "picked. If nobody has voted by then, the vote stays open; once someone has, the others get 10 s more. A tie is the host's.", HostOnly);
         if (c.dialogueVoting.load()) number("Vote seconds", &CoopSettings::voteSeconds, 1, 5, 3, 60, nullptr);
         box("Never pause during co-op", &CoopSettings::noPauseInCoop,
             "Like ME3 multiplayer: the pause menu, power/weapon wheels, journal and switching away from the game window "
@@ -1240,7 +1240,7 @@ void LobbyUI::RenderDownedScreen(const GameSnapshot& s) {
         p.title = story ? "Your squadmate is needed by the story." : "The host is in a special section (" + s.hostSpecialSection + ")";
         p.lines = { story ? "You get control back when the scene ends." : "You're watching. Your squadmate comes back when it ends." };
 #else
-        p.title = story ? s.storyBorrow : "The host is in a special section (" + s.hostSpecialSection + ")";
+        p.title = story ? s.storyBorrow : !s.hostSpecialTitle.empty() ? s.hostSpecialTitle : "The host is in a special section (" + s.hostSpecialSection + ")";
         // v0.19.8 (WORKLIST_2026-10-26c E3.1): no take-back in the ports either
         p.lines = { story ? "You're watching. You get control back when the scene ends."
                           : !s.hostSpecialLine.empty() ? s.hostSpecialLine   // ME1 v0.20.113 (D2): the Mako gunner seat

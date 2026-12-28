@@ -780,6 +780,20 @@ int RejoinSquad(APawn* pawn) {
 // with its passengers, removes the prompt; the old bits come back after.
 // v0.19.10 (Track 3 item 7): ME1's health doesn't come back on its own the way ME2/ME3's does (a gear/talent regen stat,
 // BioComplexFloatStructAttribute m_HealthRegenRate, and medi-gel), so the slow co-op regen has nothing to steer here.
+// v0.21.376 (DECISIONS 27 Dec): the game's own counted switch (BioActorBehavior.MakeInvulnerable, as for the Mako's riders): call it once with
+// on and once with off for the same pawn. True when it was called; the log line has the state after it
+bool SetNoDamage(APawn* pawn, bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || !eb.IsA(pawn, "BioPawn")) return false;
+    UObject* beh = Field<UObject*>(pawn, BioPawn_Behavior);
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioActorBehavior")) return false;
+    Parms::BoolParm b{ on ? 1u : 0u };
+    if (!eb.Call(beh, "MakeInvulnerable", "BioActorBehavior", &b)) return false;
+    Parms::BoolReturn r{ 0 };
+    eb.Call(beh, "IsInvulnerable", "BioActorBehavior", &r);
+    Log("PortGame: " + eb.NameWithNumber(pawn) + (on ? " takes no damage now" : " takes damage again") + " (IsInvulnerable " + std::to_string(r.ReturnValue ? 1 : 0) + ")");
+    return true;
+}
 bool ReadRegen(APawn*, RegenState&) { return false; }
 bool WriteRegen(UObject*, float, bool) { return false; }
 int HoldEffectRegen(APawn*, bool) { return 0; }
@@ -841,6 +855,16 @@ bool ReadLoot(UObject* module, LootInfo& out) {
 
 const char* LootTypeName(int) { return "container"; }
 
+// v0.21.374 (E4318-1, me1-qa 004318): an emptied container is no longer offered, as the game marks one itself (SFXGame.txt #9559)
+static void NoMorePrompt(UObject* module) {
+    UObject* inv = ContainerInventory(module);
+    if (!inv || ContainerAmount(inv) > 0) return;   // something was left (the party's stock is full): still offered
+    uint32_t& f = Field<uint32_t>(module, Behavior_Flags274);
+    f = (f & ~Behavior_bTargetable) | Behavior_bTargetableOverride;
+    static int s_logs = 0;
+    if (s_logs++ < 40) Log("PortGameLE1: " + EngineBridge::Get().NameWithNumber(Field<UObject*>(module, BaseComponent_Owner)) + " is empty: no longer offered here");
+}
+
 bool TakeLoot(UObject* module, APawn* user) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* inv = ContainerInventory(module);
@@ -862,6 +886,7 @@ bool TakeLoot(UObject* module, APawn* user) {
     eb.Call(party, "Sort", "BioInventory", &none);
     Log("PortGameLE1: took " + eb.NameWithNumber(Field<UObject*>(module, BaseComponent_Owner)) + " for the party (the loot screen's Take all): had " +
         before + ", left " + ContainerText(inv) + "; SubsumeResources " + std::to_string(res.ReturnValue) + ", SubsumeItems " + std::to_string(items.ReturnValue));
+    NoMorePrompt(module);
     return true;
 }
 
@@ -869,7 +894,9 @@ bool HideLoot(UObject* module) {
     UObject* inv = ContainerInventory(module);
     if (!inv) return false;
     Parms::NoParms none{};
-    return EngineBridge::Get().Call(inv, "Empty", "BioInventory", &none);
+    const bool ok = EngineBridge::Get().Call(inv, "Empty", "BioInventory", &none);
+    if (ok) NoMorePrompt(module);
+    return ok;
 }
 
 static UObject* StationBehavior(APawn* pawn) {
@@ -2510,6 +2537,51 @@ void OrphanConversationModeTick() {
             (ok ? std::string("DisableMode called, game mode now ") + ModeName(eb.CurrentGameMode()) : std::string("DisableMode NOT called (no game mode manager)")));
 }
 
+// v0.21.381 (G3, G4, the user's session of 27 Dec: after a talk the client could turn and shoot but not walk until a load). A talk's start sets
+// BioPlayerController.m_bIsStoppedForConv (native 0xc81665); its end clears it on the controller of the talk's player pawn (0xc8502b). When our
+// squadmate was lent during the talk that pawn no longer has our controller, so the flag stays, and ABioPawn::TickMoveControl skips walking.
+// With no talk running here for half a second it is cleared. Whatever else keeps us from walking is logged.
+static void StoppedForTalkTick() {
+    static double s_sinceMs = 0, s_stillMs = 0, s_loggedMs = 0;
+    static int s_fixes = 0, s_logs = 0;
+    static FVector s_at;
+    static APawn* s_pawn = nullptr;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!NetManager::Get().IsClient() || !pc || !eb.IsLiveObject(pc) || !eb.IsA(pc, "BioPlayerController")) { s_sinceMs = s_stillMs = 0; return; }
+    const double now = EngineBridge::NowMs();
+    ConvState cs;
+    const bool talk = ReadConversation(cs) && cs.active && !cs.ambient;
+    uint32_t& f = Field<uint32_t>(pc, BioPC_Flags0BB0);
+    if (!(f & BioPC_bIsStoppedForConv) || talk) s_sinceMs = 0;
+    else if (s_sinceMs <= 0) s_sinceMs = now;
+    else if (now - s_sinceMs >= 500.0) {
+        f &= ~BioPC_bIsStoppedForConv;
+        s_sinceMs = 0;
+        if (++s_fixes <= 30) Log("PortGame (ME1): no talk runs here, but our controller was still stopped for one (we play " +
+                                 eb.NameWithNumber(eb.PlayerPawn()) + "): it can walk again");
+    }
+    APawn* p = eb.PlayerPawn();
+    UObject* in = Field<UObject*>(pc, PlayerController_PlayerInput);
+    const int mode = eb.CurrentGameMode();
+    const bool pushing = p && in && eb.IsLiveObject(p) && eb.IsLiveObject(in) && !talk && mode == 0 && eb.IsA(p, "BioPawn") && !eb.IsA(p, "BioVehicleBase") &&
+                         std::fabs(Field<float>(in, PlayerInput_aBaseY)) + std::fabs(Field<float>(in, PlayerInput_aForward)) + std::fabs(Field<float>(in, PlayerInput_aStrafe)) > 0.0f;
+    if (!pushing || p != s_pawn || s_stillMs <= 0 || (eb.Location(p) - s_at).SizeSquared() > 400.0f) {
+        s_stillMs = pushing ? now : 0;
+        s_pawn = p;
+        if (pushing) s_at = eb.Location(p);
+        return;
+    }
+    if (now - s_stillMs < 2000.0 || now - s_loggedMs < 10000.0 || s_logs >= 20) return;
+    ++s_logs;
+    s_loggedMs = now;
+    char b[260];
+    snprintf(b, sizeof b, " hasn't moved in %.1f s with a move key held: controller flags %08X, move input ignored %d, physics %d, ground speed %.0f, "
+             "pawn flags %08X %08X (a wall, or something holds it)", (now - s_stillMs) / 1000.0, f, static_cast<int>(Field<uint8_t>(pc, PlayerController_IgnoreMoveInput)),
+             static_cast<int>(Field<uint8_t>(p, Actor_Physics)), Field<float>(p, Pawn_GroundSpeed), Field<uint32_t>(p, BioPawn_TalkFlags), Field<uint32_t>(p, BioPawn_CoverFlags));
+    Log("PortGame (ME1): our " + eb.NameWithNumber(p) + b);
+}
+
 // v0.21.203 (R2432-1/E2440-1, me1-qa 002440): the save the failure screen's Resume went back to. BioSFHandler_GameOver.HandleEvent case 3
 // (ME1 dump SFXGame.txt #20704) calls CurrentGame.LoadMostRecentSaveRecord, and that native (exe 0xb6e250 -> 0xadb560) loads the record whose
 // file name is the profile's m_sLastSaveGame (the career's first record only when none has that name). The game writes the field in two
@@ -2596,7 +2668,7 @@ static void PossessedGrenadeTick() {
     GrenadeLE1::RequestThrow("grenade key");
 }
 
-void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); ShepLookTick(); CopyHolsterTick(); PossessedPortArmsTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); StoppedForTalkTick(); ShepLookTick(); CopyHolsterTick(); PossessedPortArmsTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

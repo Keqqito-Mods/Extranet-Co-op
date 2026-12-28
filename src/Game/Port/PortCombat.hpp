@@ -62,6 +62,13 @@ public:
     // v0.20.103: client: the ids of the pawns we hid because the host has no such pawn
     std::vector<uint32_t> HiddenOrphanIds() const;
     void AdoptNetId(APawn* pawn, uint32_t id) { m_idCache[pawn] = id; }
+#if ME_GAME == 2
+    // v0.21.269 (F4308-1): a joiner numbers a spawner's pawns from 0 whatever the host's spawner made before. A living pawn of ours from the
+    // same spawner, unknown to the host for 2 s, takes the host's key (and so its id). Returns its name, "" when there is none
+    std::string TakeHostKey(const std::string& hostKey, uint32_t id);
+    // v0.21.269 (F4314-1): has the host a living pawn of this spawner that is missing here? 1 yes, 0 no, -1 not known (it made nothing here yet)
+    int HostMissesFrom(UObject* factory) const;
+#endif
     // ME1 v0.21.2 (DECISIONS 2683d765 item 2): client: no damage reports until then (the host's Mako shots played on our copy for the
     // gunner; their damage is the host's). ME2 never calls it.
     void HoldReportsUntil(double ms) { if (ms > m_holdReportsUntilMs) m_holdReportsUntilMs = ms; }
@@ -174,6 +181,11 @@ private:
         double downHereMs = 0; int downTries = 0;   // ME2 v0.21.210: when we laid this squadmate's copy down (DownSquadCopy)
         double sleepSinceMs = 0, sleptDeadMs = 0; int wakeTries = 0; FVector sleepAt{}; const void* sleepPawn = nullptr;   // ME2 v0.21.228 (WakeSleeper)
         float appliedHealth = 0, appliedShields = 0;
+#if ME_GAME == 1
+        // v0.21.383 (G6): damage we reported that the host's numbers don't show yet; each part ends when they fall by it, or after 700 ms
+        struct Owed { double ms; float health, shields; };
+        std::vector<Owed> owed;
+#endif
         const void* appliedPawn = nullptr;   // v0.20.71 (ME1 QA's 000892): the pawn the applied values were set on
     };
     std::unordered_map<uint32_t, RemoteEnemy> m_remote;
@@ -185,6 +197,14 @@ private:
     void HoldEarly(const std::unordered_map<uint32_t, APawn*>& local, double now);
     void EndEarlyHold(const std::unordered_map<uint32_t, APawn*>& local, const char* why);
 public:
+#if ME_GAME == 1
+    void HoldRoom(const std::string& pkg, const std::string& why, double now);   // v0.21.383: host: this level stays shown while this is called, and 20 s after
+    void ReconcileSoon() { m_reconcileSoon = true; }   // v0.21.383: client: a hit landed on a copy here: measured and reported within 30 ms
+private:
+    bool m_reconcileSoon = false;
+    double m_lastRebindMs = 0;
+public:
+#endif
     bool ReviveIfDeadOnlyHere(APawn* pawn, const char* when, bool instant);   // ME1 v0.21.341: client: true if it was dead here only and is up again
 private:
     std::unordered_map<const void*, bool> m_hostMin1;   // ME1 v0.21.330: client: our copies' behaviors, and the host's IsMin1Health for each
@@ -221,7 +241,8 @@ private:
     // v0.19.24 (me2-qa's 000475: the host's streaming unloads the rooms at once): rooms the players fight in, kept every tick
     // v0.21.59: overrode/wantLoad/wantShow: the game's own wish the first time we kept the room against it, put back at the release
     struct FightRoom { UObject* level = nullptr; double neededMs = 0; std::string why; bool floor = false, goneLogged = false;
-                       bool overrode = false, wantLoad = true, wantShow = true; };
+                       bool overrode = false, wantLoad = true, wantShow = true;
+                       bool held = false; };   // v0.21.384 (ME1): HoldRoom's: left shown at the release
     std::unordered_map<std::string, FightRoom> m_fightRooms;
     std::unordered_map<std::string, double> m_clientRooms;          // v0.20.103: rooms a client's game has our enemies in play in
     std::unordered_map<UObject*, uint32_t> m_allPawnIds;            // v0.20.103: m_allPawns' ids (rebuilt with the scan)

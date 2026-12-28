@@ -87,6 +87,10 @@ void PortWorld::Initialize() {
             m_camRot = FRotator(p.pitch, p.yaw, p.roll);
             m_camFov = (p.fov > 10.0f && p.fov < 170.0f) ? p.fov : 70.0f;
             m_camMs = now;
+#if ME_GAME == 1
+            m_camHist.push_back({ m_camLoc, m_camRot, now });
+            while (m_camHist.size() > 200 || (!m_camHist.empty() && now - m_camHist.front().ms > 4500.0)) m_camHist.pop_front();
+#endif
         }
     });
     net.RegisterHandler(PacketType::GalaxyState, [this](uint8_t slot, const uint8_t* d, size_t) {
@@ -160,6 +164,11 @@ void PortWorld::OnSessionEnded() {
     PortHooks::g_observedCamera.store(nullptr);
     m_mirror = m_sceneHere = m_hostBlack = m_liftedThisScene = false;
     m_camMs = m_cineSinceMs = m_blackSinceMs = m_sceneLogMs = 0;
+#if ME_GAME == 1
+    OwnCameraOff("the session ended");
+    m_camHist.clear();
+    m_ownScene.clear();
+#endif
     m_blackScreen = nullptr;
 }
 
@@ -686,6 +695,70 @@ void PortWorld::SceneTimeLog(double now) {
 #endif
 }
 
+#if ME_GAME == 1
+// v0.21.375 (E4352-1, me1-qa 004363: Saren missing from the client's picture as he leaps to his flyer). Our copy of a cutscene runs a little
+// behind the host's (0.24 to 0.78 s in five runs), and the host's camera has then left the spot our actors are at. Our own camera belongs to
+// them. It is used only once it has stood, for five frames, where the host's stood at some moment of the last 4.5 s: so it is the same scene
+bool g_ownSceneCam = true;   // probe ownscenecam 0|1
+void PortWorld::OwnCameraOff(const char* why) {
+    if (m_ownCam) Log("PortWorld: our own copy's camera is no longer the picture: " + std::string(why));
+    m_ownCam = false;
+    m_ownCamOp = nullptr;
+    m_ownHits = 0;
+}
+
+bool PortWorld::OwnCameraFits(const FVector& loc, const FRotator& rot, double now) {
+    if (!g_ownSceneCam || m_ownScene.empty()) { OwnCameraOff(g_ownSceneCam ? "our cutscene is over" : "switched off"); return false; }
+    // v0.21.376 (E4371-1, 004371: half a second of sky as the next scene began): it ends with its scene, not with the wait below
+    if (m_ownCam && !PortScenes::Get().StillPlays(m_ownCamOp)) { OwnCameraOff("its cutscene is over"); return false; }
+    // our own write read back would always fit (me2-code's point). A still shot both copies stand in reads the same: that waits for the next cut
+    if (!m_ownCam && m_wrote && loc.X == m_wroteLoc.X && loc.Y == m_wroteLoc.Y && loc.Z == m_wroteLoc.Z) { m_ownHits = 0; return false; }
+    const float reach = m_ownCam ? 100.0f : 15.0f;   // looser once in use: a camera shake differs on each screen
+    const int turn = m_ownCam ? 2731 : 728;          // 15 and 4 degrees
+    auto off = [](int32_t a, int32_t b) { return static_cast<int>(static_cast<int16_t>((a - b) & 0xFFFF)); };
+    double hitMs = 0;
+    float nearest = 1.0e9f;
+    for (size_t i = m_camHist.size(); i-- > 0 && hitMs <= 0;) {   // newest first
+        const CamSample& a = m_camHist[i];
+        if (now - a.ms > 4500.0) break;
+        FVector d(0.0f, 0.0f, 0.0f);
+        int dp = 0, dy = 0;
+        double dms = 0;
+        if (i + 1 < m_camHist.size() && m_camHist[i + 1].ms - a.ms <= 150.0) {   // 20 a second: on the way to the next one, unless that is a cut
+            const CamSample& b = m_camHist[i + 1];
+            const FVector step = b.loc - a.loc;
+            if (step.Size() <= 300.0f) { d = step; dp = off(b.rot.Pitch, a.rot.Pitch); dy = off(b.rot.Yaw, a.rot.Yaw); dms = b.ms - a.ms; }
+        }
+        const FVector to = loc - a.loc;
+        const float len2 = d.SizeSquared();
+        // where on the way: by the place, or by the turn when it only turns
+        float t = len2 > 1.0f ? (to.X * d.X + to.Y * d.Y + to.Z * d.Z) / len2 : dy != 0 ? static_cast<float>(off(rot.Yaw, a.rot.Yaw)) / static_cast<float>(dy) : 0.0f;
+        t = std::min(1.0f, std::max(0.0f, t));
+        const FVector gap = to - d * t;
+        nearest = std::min(nearest, gap.Size());
+        if (gap.Size() > reach) continue;
+        if (std::abs(off(rot.Pitch, a.rot.Pitch) - static_cast<int>(dp * t)) > turn || std::abs(off(rot.Yaw, a.rot.Yaw) - static_cast<int>(dy * t)) > turn) continue;
+        hitMs = a.ms + dms * t;
+    }
+    if (hitMs > 0) {
+        m_ownHitMs = now;
+        if (!m_ownCam && ++m_ownHits >= 5) {
+            m_ownCamOp = PortScenes::Get().OurCinematicOp();
+            if (!m_ownCamOp) { m_ownHits = 0; return false; }
+            m_ownCam = true;
+            char b[120];
+            snprintf(b, sizeof b, " shows the host's shots of %.2f s ago: our own camera is the picture", (now - hitMs) / 1000.0);
+            Log("PortWorld: our own " + m_ownScene + b);
+        }
+    } else if (!m_ownCam) {
+        m_ownHits = 0;
+    } else if (now - m_ownHitMs > (nearest > 1000.0f ? 150.0 : 500.0)) {   // v0.21.376: far from all of them: lost
+        OwnCameraOff("it isn't where the host's was any more");
+    }
+    return m_ownCam;
+}
+#endif
+
 void PortWorld::MirrorTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     const bool here = m_hostCinematic && eb.WorldSettled() && SameMapAsHost() && (eb.InMission() || PortScenes::Get().HubWatching());
@@ -701,14 +774,25 @@ void PortWorld::MirrorTick(double now) {
     // scene runs ahead of the host's, so its own camera is the one that fits our actors; the host's again once ours is over
     std::string ownScene;
     float ownTime = 0;
-    leads = here && PortScenes::Get().OurSceneLeads(&ownScene, &ownTime);
+    const bool apart = here && PortScenes::Get().OurSceneApart(&ownScene, &ownTime);   // v0.21.273 (F4378-1)
+    leads = apart || (here && PortScenes::Get().OurSceneLeads(&ownScene, &ownTime));
     if (leads != m_ownLeads) {
         m_ownLeads = leads;
         char t[32];
         snprintf(t, sizeof t, "%.1f s", ownTime);
-        Log(leads ? "PortWorld: our own " + ownScene + " runs ahead of the host's (at " + t + "): our own camera" : std::string("PortWorld: our own scene ahead of the host's is over"));
+        Log(leads ? "PortWorld: our own " + ownScene + (apart ? " isn't level with the host's (at " : " runs ahead of the host's (at ") + t + "): our own camera"
+                  : std::string("PortWorld: our own scene that wasn't level with the host's is over"));
     }
     if (here) SceneTimeLog(now);
+#endif
+#if ME_GAME == 1
+    if (!here) m_ownScene.clear();
+    else if (now - m_ownSceneMs >= 100.0) {
+        m_ownSceneMs = now;
+        std::string own;
+        PortScenes::Get().OurCinematicAt(&own, nullptr);
+        m_ownScene = own;
+    }
 #endif
     const bool mirror = here && fresh && !leads && GameState::Get().Settings().cinematicMirror.load();
     UObject* pc = eb.PC();
@@ -737,6 +821,9 @@ void PortWorld::MirrorTick(double now) {
         }
         m_mirror = on;
     }
+#if ME_GAME == 1
+    if (!on) OwnCameraOff("the host's camera isn't shown here now");
+#endif
     // The first 4 s of a scene: once a second, our camera against the host's and both black screens; v0.19.83 (000785: the
     // client showed its own view 9 s into the host's part4 with no line after 3.5 s): then every 5 s while it lasts
     const double inScene = now - m_cineSinceMs;
@@ -750,7 +837,14 @@ void PortWorld::MirrorTick(double now) {
             snprintf(line, sizeof(line), "PortWorld: host scene %.1f s in: our camera %.0f units from the host's (%s); our black screen %s (mode %d, alpha %.2f), the host's %s; view points read %d; our game mode %d",
                      (now - m_cineSinceMs) / 1000.0, (at - m_camLoc).Size(), m_mirror ? "mirrored" : fresh ? "not mirrored: setting off" : "no host camera yet",
                      up ? "UP" : "down", mode, alpha, m_hostBlack ? "UP" : "down", m_viewFrames, static_cast<int>(eb.CurrentGameMode()));
+#if ME_GAME == 1
+            char own[120];
+            snprintf(own, sizeof own, "; the picture is %s, our copy's camera %.0f units from the host's now", m_ownCam ? "our copy's" : m_mirror ? "the host's" : "ours",
+                     (m_ownCamLoc - m_camLoc).Size());
+            Log(std::string(line) + (m_mirror ? own : ""));
+#else
             Log(line);
+#endif
         }
     }
 }
@@ -760,6 +854,9 @@ void PortWorld::MirrorTick(double now) {
 void PortWorld::OnViewPoint(void* parms) {
     if (!m_mirror || !NetManager::Get().IsClient()) return;
     if (!EngineBridge::Get().WorldSettled()) return;
+#if ME_GAME == 1
+    if (m_ownCam) return;   // v0.21.375
+#endif
     *static_cast<FVector*>(parms) = m_camLoc;
     *reinterpret_cast<FRotator*>(static_cast<uint8_t*>(parms) + 0x0C) = m_camRot;
     if (m_viewFrames++ == 0) Log("PortWorld: the renderer's view point (GetPlayerViewPoint) now gets the host's camera");
@@ -769,7 +866,14 @@ void PortWorld::OnCameraUpdated() {
     if (!m_mirror || !NetManager::Get().IsClient()) return;
     EngineBridge& eb = EngineBridge::Get();
     if (!eb.WorldSettled()) return;
-    { FRotator r; float f = 0; eb.GetCameraPOV(m_ownCamLoc, r, f); }
+    { FRotator r; float f = 0; const bool have = eb.GetCameraPOV(m_ownCamLoc, r, f);
+#if ME_GAME == 1
+      if (have && OwnCameraFits(m_ownCamLoc, r, EngineBridge::NowMs())) return;   // v0.21.375
+      m_wroteLoc = m_camLoc; m_wrote = true;
+#else
+      (void)have;
+#endif
+    }
     eb.SetCameraPOV(m_camLoc, m_camRot, m_camFov);
     ++m_mirrorFrames;
 }

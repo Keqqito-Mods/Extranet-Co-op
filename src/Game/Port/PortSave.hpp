@@ -226,6 +226,12 @@ private:
     std::string m_missionWait;
     // v0.21.208 (me2-qa 003844): when and in which world we began to play the host's save, on its map (JoinWaitTick)
     void JoinWaitTick(double now);
+#if ME_GAME == 2
+    void JokerTick(double now);       // v0.21.281 (E-CR3-3)
+    bool StayOutOfJoker() const;
+    double m_jokerCheckMs = 0, m_jokerLeftMs = 0;
+    uint64_t m_jokerAskedEpoch = 0;
+#endif
     double m_inPlayMs = 0;
     uint64_t m_inPlayEpoch = 0;
     static constexpr double kJoinWaitEndsMs = 60000.0;

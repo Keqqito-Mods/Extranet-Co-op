@@ -25,6 +25,7 @@
 #include "LootSync.hpp"
 #include "WalkBodies.hpp"
 #include "WorldSync.hpp"
+#include "WorldOrder.hpp"
 
 namespace ME3Coop {
 
@@ -722,6 +723,7 @@ void CutsceneWatch::HandleOpStart(const KismetOpStartPacket& p) {
     if (m_late.op && ps.kind == static_cast<uint8_t>(KismetOpKind::Matinee) && ps.hash != m_late.hash && m_late.otherSinceMs <= 0)
         m_late.otherSinceMs = ps.arrivedMs;          // v0.21.160: the host is at another cutscene
     ArmPull(ps.path, ps.arrivedMs, false);           // v0.21.2: the host went through an airlock or decontamination
+    ps.order = WorldOrder::Get().Arrived(WorldOrder::Start, ps.path);   // v0.21.205 (S3, log only)
     m_starts.push_back(ps);
     if (m_starts.size() > 64) m_starts.erase(m_starts.begin());
 }
@@ -1183,6 +1185,7 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
             COOP_EXPECT_MSG(gm < 11 || gm > 13, "V2116-1", std::string("the host's ") + kind + " " + ps.path + " starts here in galaxy map game mode " + std::to_string(gm));
         }
         Parms::ForceActivateInput f{ input };
+        WorldOrder::Get().Applied(ps.order);        // v0.21.205
         const bool called = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
         m_ourStartMs[ps.op] = now;                  // v0.18.4 (S3.3)
         if (called && ps.kind == static_cast<uint8_t>(KismetOpKind::Conversation)) ws.NoteHostConversationStarted();   // v0.21.2 (S7)
@@ -1201,6 +1204,9 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
             std::to_string(static_cast<int>(now - ps.arrivedMs)) + " ms after the host's start): " + (called ? "OK" : "FAILED") + bound);
     }
     m_starts.swap(keep);
+    std::vector<uint32_t> waiting;                  // v0.21.205
+    for (const PendingStart& ps : m_starts) waiting.push_back(ps.order);
+    WorldOrder::Get().Settle(WorldOrder::Start, waiting);
 }
 
 // v0.17.0 (P2.5): a matinee or attach of our own Kismet that takes the squadmate we control. A lend (the host's story
@@ -1758,7 +1764,8 @@ void CutsceneWatch::HostSendOp(UObject* op, uint8_t kind, uint8_t input, double 
     const std::string path = eb.FullPath(op, 12);
     CopyToField(p.path, path);
     p.pathHash = Fnv1a32(p.path);
-    const bool sent = SendOpPacket(p, op);   // v0.18.107 (QA 001040): false when no client gets it (a hub op nobody watches)
+    const bool sent = SendOpPacket(p, op);
+    if (sent) WorldOrder::Get().Sent(WorldOrder::Start, path, now);   // v0.21.205; the line above: v0.18.107 (QA 001040): false when no client gets it (a hub op nobody watches)
     // v0.18.15 (L9, L11): the last state of the ops a player who loads in later must get (a turret firing, the flashlight)
     if (eb.IsA(op, "SFXSeqAct_DummyWeaponFire") || eb.IsA(op, "SFXSeqAct_AttachWeaponFlashlight"))
         m_opStates[op] = OpState{ kind, input, now };

@@ -49,6 +49,9 @@ constexpr size_t BioPawn_CoverType = 0x0E26;        // byte ECoverType, 0 = not 
 constexpr size_t BioPawn_CoverAction = 0x0E27;      // byte ECoverAction (v0.10.0): 3/4 lean, 5 pop-up
 constexpr uint8_t CoverType_Standing = 1, CoverType_MidLevel = 2;
 constexpr uint8_t CoverAction_Default = 0, CoverAction_LeanRight = 4, CoverAction_PopUp = 5;
+// v0.21.210: Engine_classes.h ECoverAction, ECoverDirection as BioPawn.SetCoverDirection gets it (SFXGame.txt 149564: 1 left, 2 right)
+constexpr uint8_t CoverAction_BlindLeft = 1, CoverAction_BlindRight = 2, CoverAction_LeanLeft = 3, CoverAction_BlindUp = 6,
+                  CoverAction_PeekLeft = 7, CoverAction_PeekRight = 8, CoverAction_PeekUp = 9, CoverAction_Aimback = 11;   // 11: v0.21.213
 // v0.10.2 (Cowork F7: CoverType/CoverAction alone don't pose a copy): what the coverinfo probe compares.
 // SFXGame_classes.h ABioPawn: CurrentLink (Net), CurrentSlotIdx (Net), CoverDirection (Net), and the
 // flags word with bWasInCover (0x200) / bIsInStationaryCover (0x400). Engine_classes.h
@@ -64,6 +67,9 @@ constexpr size_t BioPawn_CoverDirection = 0x0E25;   // byte
 constexpr size_t WorldInfo_CoverList = 0x06D0;      // ACoverLink*
 constexpr size_t CoverLink_Slots = 0x0374;          // TArray<FCoverSlot>
 constexpr size_t CoverLink_NextCoverLink = 0x03D4;  // ACoverLink*
+// v0.21.208: Engine_structs.h FCoverSlot, 0xE3 long, 0xE4 apart (pointers are aligned to 4 in this engine): CoverType (byte ECoverType) at 0xE1
+constexpr size_t CoverSlot_Stride = 0xE4, CoverSlot_CoverType = 0xE1;
+static_assert(CoverSlot_CoverType < CoverSlot_Stride, "FCoverSlot: CoverType inside the slot");
 constexpr size_t SkelComp_AnimTickArray = 0x0278;   // TArray<FAnimTickEntry>
 constexpr size_t AnimTickEntry_Stride = 0x14, AnimTickEntry_TotalWeight = 0x08;
 static_assert(BioPawn_CoverDirection + 1 == BioPawn_CoverType && BioPawn_CoverType + 1 == BioPawn_CoverAction, "cover bytes");
@@ -150,6 +156,14 @@ constexpr uint32_t SFXWeapon_bSuppressDamage = 0x00000020;
 constexpr uint32_t SFXWeapon_bSuppressCameraShake = 0x00000040;   // v0.18.48: SFXGame_classes.h 27273, read by PlayFireEffects
 static_assert(SFXWeapon_Flags10B4 > SFXWeapon_Flags3BC, "SFXWeapon's own flags follow SFXWeapon_NativeBase's");
 constexpr uint32_t SFXWeapon_bIsZoomed = 0x00000080;
+// v0.21.214 (E4416-1): the magazine and the held triggers of a copy's own weapon (SFXGame_classes.h 19604, 27311; Engine_classes.h 5450)
+constexpr size_t Weapon_CurrentFireMode = 0x03B0;      // byte (Engine_classes.h 5341)
+constexpr size_t SFXWeapon_AmmoUsedCount = 0x03B8;     // int
+constexpr uint32_t SFXWeapon_bWeaponCanBeReloaded = 0x00002000;   // v0.21.215, in Flags10B4: SFXGame_classes.h 27280, read by CanReload only
+constexpr size_t SFXWeapon_DefaultFireMode = 0x10BE;   // byte EFireMode: 1 semi-auto, 2 full auto, 3 burst (0 is none of a gun's own)
+constexpr size_t InventoryManager_PendingFire = 0x0270;   // TArray<int>, one per fire mode: data, then the count at +8
+static_assert(SFXWeapon_AmmoUsedCount + 4 == SFXWeapon_Flags3BC, "ASFXWeapon_NativeBase AmmoUsedCount sits before its flags");
+static_assert(SFXWeapon_DefaultFireMode > SFXWeapon_Flags10B4, "ASFXWeapon DefaultFireMode follows its flags");
 // v0.21.11 (people session 13 Nov A3: one client saw no flame from another client's flamethrower): SFXGame_classes.h ASFXWeapon
 // PSC_MuzFlashEmitter (0x0D78). On SFXWeapon_Heavy_Beam_Base (the flamethrower: its MuzFlashPSC0 template is
 // BioVFX_C_FlameThrower.Particles.Flame_Thrower_Player, ME3 dump SFXWeapon_Heavy_Flamethrower_Player.txt #1237) it is the
@@ -702,6 +716,8 @@ constexpr size_t Pawn_Floor = 0x02FC;                    // FVector: the floor n
 static_assert(Actor_Acceleration == Actor_Velocity + 0x0C, "AActor: Velocity, then Acceleration");
 constexpr size_t BoostNode_Flags     = 0x0390;          // ASFXNav_BoostNode.bTopNode 0x1
 constexpr size_t PC_PlayerInput      = 0x06DC;          // APlayerController.PlayerInput
+constexpr size_t BioPlayerInput_bWantsToZoom = 0x03C8;  // v0.21.211: byte (UBioPlayerInput, SFXGame_classes.h LE3), what TightAim sets
+static_assert(BioPlayerInput_bWantsToZoom == 0x03C4 + 4, "BioPlayerInput: bUseMouseDampening's flags word, then bWantsToZoom");
 // v0.18.109 (user decision D2, 10 Nov: pad power binds as in the base game): SFXGame_classes.h UBioPlayerInput
 // m_nmMappedPower 0x338, m_nmMappedPower2 0x340, m_nmMappedPower3 0x348 (FName each): the pad's quick powers, LB tap =
 // TryUsePower 0, RB tap = 1, Y release = 2 (Coalesced BioInput.xml Console_WeaponWheelAndQuickPower1 / ..2 / Console_UsePower3)
@@ -1159,6 +1175,13 @@ static_assert(offsetof(GAWUnlockByName, ReturnValue) == 0x10 && offsetof(GAWIsUn
               offsetof(GAWIsUnlockedById, ReturnValue) == 0x08, "SFXGAWAssetsHandler parms");
 static_assert(offsetof(PlanetOnSystemScan, vScanOrigin) == 0x08, "UBioPlanet_eventOnSystemScan_Parms");
 struct NameReturn { FNameRaw ReturnValue; };                 // Object.GetStateName (v0.10.2)
+// v0.21.211: Engine_f_structs.h / Core_f_structs.h (LE3): AActor_execSetTimer_Parms, _execClearTimer_, _execIsTimerActive_, UObject_execIsInState_
+struct SetTimer { float InRate; uint32_t inbLoop; FNameRaw inTimerFunc; void* inObj; };
+struct ClearTimer { FNameRaw inTimerFunc; void* inObj; };
+struct IsTimerActive { FNameRaw inTimerFunc; void* inObj; uint32_t ReturnValue; uint8_t pad[0x2C]; };
+struct IsInState { FNameRaw TestState; uint32_t bTestStateStack; uint32_t ReturnValue; };
+static_assert(offsetof(SetTimer, inTimerFunc) == 0x08 && offsetof(SetTimer, inObj) == 0x10, "SetTimer layout");
+static_assert(sizeof(ClearTimer) == 0x10 && offsetof(IsTimerActive, ReturnValue) == 0x10 && offsetof(IsInState, ReturnValue) == 0x0C, "timer and state layouts");
 struct Resurrect { float PercentOfHealthRegained; uint32_t bIsInstantaneous; uint32_t ReturnValue; };   // SFXPawn_Henchman.Resurrect
 static_assert(offsetof(Resurrect, ReturnValue) == 0x08, "Resurrect layout");
 // v0.5.0: SFXPowerManager.AddPower / RemovePower / GetPowerByClass (SFXGame_f_structs.h)

@@ -11,12 +11,14 @@
 #include "Network/NetManager.hpp"
 #include "Util/KeyNames.hpp"
 #include "Util/Validation.hpp"
+#include "Util/VoteTally.hpp"
 #include "GameState.hpp"
 #include "EngineBridge.hpp"
 #include "Gamepad.hpp"
 #include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortPad.hpp"
+#include "PortBorrow.hpp"
 #include "PortKismet.hpp"
 #include "PortScenes.hpp"
 #include "PortSquad.hpp"
@@ -1223,6 +1225,13 @@ void PortTalk::ClientTick(double now) {
             it = m_pending.erase(it);
         } else ++it;
     }
+#if ME_GAME == 1
+    if (haveConv && c.active && !c.ended && !c.replies.empty() && c.selected < 0) {
+        if (m_wheelSeenConv != c.conv || m_wheelSeenEntry != c.entry) { m_wheelSeenConv = c.conv; m_wheelSeenEntry = c.entry; m_wheelSeenMs = now; }
+    } else {
+        m_wheelSeenConv = nullptr;
+    }
+#endif
     if (m_pending.empty() || !haveConv) return;
     // ME2 interrupts: taken here as soon as our own window for that conversation opens (the timing differs by a beat).
     bool iEnabled = false, iActivated = false;
@@ -1243,7 +1252,11 @@ void PortTalk::ClientTick(double now) {
     // the conversation 16 ms later): a wheel is answered once it has been up 0.8 s
 #if ME_GAME == 1
     if (m_wheelUpConv != c.conv || m_wheelUpEntry != c.entry) { m_wheelUpConv = c.conv; m_wheelUpEntry = c.entry; m_wheelUpMs = now; }
-    if (now - m_wheelUpMs < 800.0) return;
+    // v0.21.384 (004439): m_wheelUpMs counts from the host's pick. Once the host's talk is over (that pick ended it), our squadmate comes back within a
+    // second and the pick would be dropped: a wheel that has really been up 0.8 s is answered at once then; every other answer keeps its time
+    const bool hostOver = !(m_state.active && m_state.conversationResRef == c.resRef);
+    const bool lastPick = hostOver && m_wheelSeenConv == c.conv && m_wheelSeenEntry == c.entry && now - m_wheelSeenMs >= 800.0;
+    if (now - m_wheelUpMs < 800.0 && !lastPick) return;
 #endif
     if (now < m_dropPicksUntilMs) {   // v0.20.51: the 5 Nov crash 1 s after such a pick (Gianna's talk, MassEffect1.exe+0xc856f6)
         Log("PortTalk: " + std::to_string(m_pending.size()) + " host pick(s) came after our squadmate was given back: not played on our wheel");
@@ -1318,6 +1331,11 @@ void PortTalk::HandleVote(uint8_t slot, const DialogueVotePacket& p) {
         return;
     }
     if (p.reply >= m_voteCount || !(m_voteMask & (1u << p.reply))) return;
+    // v0.21.280 (ME1): a vote cast on the other level that was on its way: its position is another reply here (Investigate = the first question)
+    if (EngineBridge::NowMs() - m_voteLevelMs < 300.0) {
+        Log("PortTalk: Player " + std::to_string(slot + 1) + "'s vote for reply " + std::to_string(p.reply + 1) + " came as our wheel changed level; ignored");
+        return;
+    }
     m_votes[slot] = p.reply;
     Log("PortTalk: Player " + std::to_string(slot + 1) + " votes for reply " + std::to_string(p.reply + 1) + " (" + SafeString(m_voteText[p.reply]) + ")");
 }
@@ -1405,6 +1423,7 @@ void PortTalk::HostVoteTick(const PortGame::ConvState* c, double now) {
             m_voteSub = sub;
             // v0.20.136 (001269: the kept time closed the submenu's vote 2 s after it opened): a new level is a new vote, its full time
             m_voteStartMs = now;
+            if (levelOnly) m_voteLevelMs = now;   // v0.21.280
             m_voteDone = false;
             for (int& v : m_votes) v = -1;
             m_voteCount = static_cast<uint8_t>(std::min<size_t>(c->replies.size(), kMaxDialogueReplies));
@@ -1484,24 +1503,46 @@ void PortTalk::HostVoteTick(const PortGame::ConvState* c, double now) {
         for (uint8_t i = 0; i < m_voteCount; ++i) memcpy(p.replies[i], m_voteText[i], sizeof(p.replies[i]));
         if (on && !m_voteUnwatched && !m_voteDone && m_voteMask) {
             const double left = set.voteSeconds.load() - (now - m_voteStartMs) / 1000.0;
-            if (left > 0.0) {
+            VoteTally tally;
+            Voter who[kMaxPlayers] = {};
+            for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+                FVector at;
+                if (!net.IsSlotReady(s)) continue;
+                // a lent player watches our scene and sends no position; otherwise its position came in the last 10 s
+                const bool here = PortBorrow::Get().IsLent(s) || PortSquad::Get().RecentPosition(s, at, 10000.0);
+                who[s] = here && PortScenes::Get().LiveTalkIsFor(s) ? Voter::Here : Voter::Away;
+            }
+            if (left <= 0.0) {
+                tally = TallyVotes(m_votes, who, kMaxPlayers, m_voteCount, false);
+                if (tally.voters == 0) m_voteGraceMs = -1;
+                else if (m_voteGraceMs < 0) m_voteGraceMs = now;
+                if (m_voteGraceMs >= 0 && now - m_voteGraceMs >= kVoteGraceMs) tally = TallyVotes(m_votes, who, kMaxPlayers, m_voteCount, true);
+            } else {
+                m_voteGraceMs = -1;
+            }
+            // v0.21.278 (user decision 27 Dec: "keep the box open at the end if the player has not yet submitted an answer"): while a player
+            // hasn't voted the vote goes on (VoteTally.hpp has the rule): without a clock (voteSecondsLeft 0) while no vote is in, then kVoteGraceMs
+            const bool late = left <= 0.0 && tally.next == VoteTally::Next::StayOpen;
+            if (left > 0.0 || late) {
                 p.voteOpen = 1;
                 p.voteMask = m_voteMask;
+                m_voteWaitMask = 0;
+                for (uint8_t s = 1; s < kMaxPlayers; ++s) if (who[s] == Voter::Here) m_voteWaitMask |= static_cast<uint8_t>(1u << s);
                 p.voteSecondsLeft = static_cast<uint8_t>(std::max(0.0, std::min(255.0, std::ceil(left))));
+                if (late && m_voteGraceMs >= 0)
+                    p.voteSecondsLeft = static_cast<uint8_t>(std::max(1.0, std::ceil((kVoteGraceMs - (now - m_voteGraceMs)) / 1000.0)));
+                if (late && m_voteLateStartMs != m_voteStartMs) {
+                    m_voteLateStartMs = m_voteStartMs;
+                    Log("PortTalk: the vote's time is up with " + std::to_string(tally.voters) + " vote(s)" + "; it stays open for " +
+                        std::to_string(tally.missing) + " player(s) who can still vote (once a vote is in, 10 s more; the host can pick any time)");
+                }
             } else {
                 m_voteDone = true;
                 m_voteNoResult = false;
-                int counts[kMaxDialogueReplies] = {};
-                int voters = 0;
-                for (uint8_t s = 1; s < kMaxPlayers; ++s)
-                    if (m_votes[s] >= 0 && m_votes[s] < m_voteCount && net.IsSlotReady(s)) { ++counts[m_votes[s]]; ++voters; }
-                int best = -1, bestCount = 0;
-                bool tie = false;
-                for (int i = 0; i < kMaxDialogueReplies; ++i) {
-                    if (counts[i] > bestCount) { best = i; bestCount = counts[i]; tie = false; }
-                    else if (counts[i] == bestCount && bestCount > 0) tie = true;
-                }
-                if (best < 0 || tie) {
+                const int best = tally.best, bestCount = tally.bestCount, voters = tally.voters;
+                if (left < -0.5)
+                    Log("PortTalk: the open vote is decided " + std::to_string(static_cast<int>(-left)) + " s after its time was up");
+                if (tally.next != VoteTally::Next::Pick) {
                     m_voteNoResult = true;
                     Log("PortTalk: vote closed: " + std::string(voters ? "tie" : "no votes") + "; the host decides");
                 } else if (best == m_voteReturnEntry) {
@@ -1542,6 +1583,7 @@ void PortTalk::ClientVoteTick() {
     if (d.conversationResRef != m_myVoteResRef || d.currentEntry != m_myVoteEntry || d.voteMask != m_myVoteMask) {
         if (m_myVote >= 0 && d.conversationResRef == m_myVoteResRef && d.currentEntry == m_myVoteEntry)
             Log("PortTalk: the host's wheel changed level; our vote for reply " + std::to_string(m_myVote + 1) + " is cleared");
+        if (d.conversationResRef == m_myVoteResRef && d.currentEntry == m_myVoteEntry) m_levelSeenMs = EngineBridge::NowMs();   // v0.21.280
         m_myVote = -1;
         m_myVoteResRef = d.conversationResRef;
         m_myVoteEntry = d.currentEntry;
@@ -1563,7 +1605,7 @@ void PortTalk::ClientVoteTick() {
         break;
     }
     // v0.20.8 (ME1 WORKLIST_2026-10-31 item 1): the probe's armed vote goes out at the first open vote it sees
-    if (m_armedVote >= 0 && m_myVote < 0) {
+    if (m_armedVote >= 0 && m_myVote < 0 && EngineBridge::NowMs() - m_levelSeenMs >= 400.0) {   // v0.21.280: the host ignores votes just after a level change
         const int i = m_armedVote;
         m_armedVote = -1;
         if (!SendMyVote(i, "armed by the probe"))
@@ -1628,15 +1670,27 @@ void PortTalk::FillSnapshot(GameSnapshot& s) const {
             const std::string padName = i < 6 && Gamepad::Get().Connected() ? std::string(" / ") + PortPad::kVoteName[i] : std::string();   // v0.20.66
             s.voteLines.push_back(std::string((plain & (1u << i)) ? "" : "Ctrl+") + std::to_string(i + 1) + padName + "   " + SafeString(d.replies[i]));
         }
-        s.voteSecondsLeft = static_cast<float>(std::max(0.0, d.voteSecondsLeft - (EngineBridge::NowMs() - m_stateMs) / 1000.0));
+        if (d.voteSecondsLeft > 0)   // v0.21.278: 0 = open without a clock: the box shows no time
+            s.voteSecondsLeft = static_cast<float>(std::max(0.0, d.voteSecondsLeft - (EngineBridge::NowMs() - m_stateMs) / 1000.0));
         return;
     }
     if (m_voteEntry < 0 || !net.IsHost()) return;
     for (uint8_t p = 1; p < kMaxPlayers; ++p)
         if (m_votes[p] >= 0 && m_votes[p] < m_voteCount)
             s.voteLines.push_back(PortSquad::Get().PlayerName(p) + ": " + SafeString(m_voteText[m_votes[p]]));
-    if (!m_voteDone && m_state.voteOpen)
-        s.voteSecondsLeft = static_cast<float>(std::max(0.0, GameState::Get().Settings().voteSeconds.load() - (EngineBridge::NowMs() - m_voteStartMs) / 1000.0));
+    if (s.voteLines.empty() && !m_voteDone && m_state.voteOpen) {   // v0.21.280 (user decision 27 Dec)
+        std::vector<std::string> names;
+        for (uint8_t p = 1; p < kMaxPlayers; ++p) if ((m_voteWaitMask & (1u << p)) && net.IsSlotReady(p)) names.push_back(PortSquad::Get().PlayerName(p));
+        const std::string line = VoteWaitingLine(names);
+        if (line.empty()) return;   // nobody in the scene can answer: no box
+        s.voteLines.push_back(line);
+    }
+    if (!m_voteDone && m_state.voteOpen && m_state.voteSecondsLeft > 0) {
+        const double t = EngineBridge::NowMs();
+        const double left = m_voteGraceMs >= 0 ? (kVoteGraceMs - (t - m_voteGraceMs)) / 1000.0
+                                               : GameState::Get().Settings().voteSeconds.load() - (t - m_voteStartMs) / 1000.0;
+        s.voteSecondsLeft = static_cast<float>(std::max(0.0, left));
+    }
 }
 
 void PortTalk::ProbeEndStale() {

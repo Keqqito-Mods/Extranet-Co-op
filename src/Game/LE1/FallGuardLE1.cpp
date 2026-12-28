@@ -30,6 +30,11 @@ constexpr float kFarBelowHost = 2500.0f;         // falling this far below the h
 constexpr double kLostForMs = 3000.0;            // "after a few seconds" (the user's 48da736d)
 
 double s_lostSinceMs = 0;
+// v0.21.381: where a scene parks the host's Shepard: the origin itself, or near it while his scene runs (our copy settles a little beside it)
+bool ParkedAt(const FVector& p) {
+    const float r = PortSquad::Get().HostInCinematic() ? 300.0f : 1.0f;
+    return std::fabs(p.X) < r && std::fabs(p.Y) < r && std::fabs(p.Z) < r;
+}
 double s_cooldownUntilMs = 0;
 int s_logs = 0;
 void FLog(const std::string& s) { if (s_logs < 80 && ++s_logs) Log("FallGuardLE1: " + s); }
@@ -95,7 +100,7 @@ bool PlaceBesideHost(APawn* pawn, const char* why) {
     if (!pawn || !host || host == pawn) { FLog(std::string("can't place our pawn (") + why + "): no host's Shepard here"); return false; }
     const FVector hp = eb.Location(host);
     // v0.21.128 (me1-qa 001788: our pawn was put at (-150, -120, 0): the host's copy stood at the origin, parked for a scene)
-    if (std::fabs(hp.X) < 1.0f && std::fabs(hp.Y) < 1.0f && std::fabs(hp.Z) < 1.0f) { FLog(std::string("can't place our pawn (") + why + "): the host's Shepard here stands at the origin (parked)"); return false; }
+    if (ParkedAt(hp)) { FLog(std::string("can't place our pawn (") + why + "): the host's Shepard here stands at the origin (parked)"); return false; }
     const double yaw = eb.Rotation(host).Yaw * (3.14159265358979 / 32768.0);
     // v0.20.136 (ME1 QA 001267: Wrex was put inside the Mako the host had just left): spots around the host's Shepard (behind
     // left first, as before), each needing a clear line from the host with actors on, so a vehicle beside the host is skipped
@@ -920,9 +925,17 @@ void ClientCatchUpToHost(double now) {
     }
     APawn* host = PortSquad::Get().LocalShepard();
     APawn* me = eb.PlayerPawn();
-    if (!host || !me || host == me) return;
+    if (!host || !me) return;
     const FVector hp = eb.Location(host);
-    if (std::fabs(hp.X) < 1.0f && std::fabs(hp.Y) < 1.0f && std::fabs(hp.Z) < 1.0f) return;   // parked for a scene
+    // v0.21.380: parked for a scene, or ours to play while our squadmate is lent: where he was before the scene is kept while it runs, and
+    // compared once he is back (until v0.21.378 our copy overshot the parking place, and that was taken for the jump)
+    if (host == me || ParkedAt(hp)) {
+        if (PortSquad::Get().HostInCinematic()) {
+            s_catchSceneMs = now;
+            if (s_catchHostMs > 0) s_catchHostMs = now;
+        }
+        return;
+    }
     const bool scene = PortSquad::Get().HostInCinematic();
     if (scene) s_catchSceneMs = now;
     const float dMe = (eb.Location(me) - hp).Size();
@@ -1043,12 +1056,29 @@ void Tick() {
     UObject* wi = eb.WorldInfo();
     APawn* host = PortSquad::Get().LocalShepard();
     const FVector at = eb.Location(me);
+    // v0.21.381 (G13): the host's lift has let its squad out, we got in with him and are on another floor (standing in a stopped car, not falling)
+    static double s_liftApartMs = 0;
+    const double out = PortScenes::Get().LiftOutMs();
+    if (out > 0 && now - out > 60000.0) PortScenes::Get().LiftDone();
+    else if (out > 0 && host && host != me && !ParkedAt(eb.Location(host)) && now - out > 4000.0) {
+        const float dz = eb.Location(host).Z - at.Z;
+        if (std::fabs(dz) < 1500.0f) s_liftApartMs = 0;
+        else if (s_liftApartMs <= 0) s_liftApartMs = now;
+        else if (now - s_liftApartMs >= kLostForMs) {
+            s_liftApartMs = 0;
+            PortScenes::Get().LiftDone();
+            FLog(eb.NameWithNumber(me) + Fmt(" was left behind by the host's lift (z %.0f, host z %.0f)", at.Z, eb.Location(host).Z, 0.0));
+            if (PlaceBesideHost(me, "left behind by the host's lift")) { s_lostSinceMs = 0; s_cooldownUntilMs = now + 5000.0; return; }
+        }
+    } else s_liftApartMs = 0;
     const float killZ = wi ? Field<float>(wi, ZoneInfo_KillZ) : -1e30f;
     const bool belowKillZ = at.Z < killZ;
     // v0.21.44 (ME1 QA 001516: on foot by choice, sliding down a slope below the host's Mako, pulled back 3 times): not while we are on
     // foot during the host's drive (the host is the Mako, wherever it goes); the level's KillZ still counts
-    const bool farBelow = host && host != me && !PortGame::OnFootInSpecial(NetManager::Get().MySlot()) &&
-                          Field<uint8_t>(me, Actor_Physics) == Physics_Falling && eb.Location(host).Z - at.Z > kFarBelowHost;
+    // v0.21.381 (G13, the user's session of 27 Dec: left 3500 units below after a lift ride; noticed three times, never moved, as one tick of not
+    // falling began the 3 s anew): once the fall was seen, it counts until we are no longer that far below
+    const bool farBelow = host && host != me && !PortGame::OnFootInSpecial(NetManager::Get().MySlot()) && !ParkedAt(eb.Location(host)) &&
+                          (Field<uint8_t>(me, Actor_Physics) == Physics_Falling || s_lostSinceMs > 0) && eb.Location(host).Z - at.Z > kFarBelowHost;
     if (!belowKillZ && !farBelow) { s_lostSinceMs = 0; return; }
     if (s_lostSinceMs <= 0) {
         s_lostSinceMs = now;

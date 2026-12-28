@@ -341,6 +341,23 @@ private:
     bool m_returnPending = false;       // client: given back, control not back yet ("yours again" only then)
     bool m_givenBackReleased = false;   // client: our copy of the scene has let go of the squadmate
     Lend m_lend[kMaxPlayers];           // host
+    // v0.21.207 (the user, 27 Dec): host: a lent squadmate takes no damage until its player has control again (its first own transform)
+    struct LentGuard { APawn* pawn = nullptr; bool wasOn = false; uint64_t epoch = 0; double sinceMs = 0; };
+    LentGuard m_lentGuard[kMaxPlayers];
+    double m_ctrlWaitMs[kMaxPlayers] = {};          // given back, its player's control not seen yet, since (0 = no)
+    SquadmateID m_ctrlWaitFor[kMaxPlayers] = {};    // the squadmate it was
+    int m_lentGuardLogs = 0, m_lendResumeLogs = 0;
+    int m_coverCrouchLogs = 0;                      // v0.21.209 (PuppetCrouch)
+    // v0.21.209 (protocol 464, E4380-1): a client's own scene still moves its squadmate while the host's has let go of it.
+    // PawnTransformPacket.movementFlags bit 14 (ME2's OwnVehicle, which ME3 never sends; 13 in v0.21.209: v0.21.210 has the cover action there)
+    static constexpr uint16_t kHeldByOwnScene = 1 << 14;
+    static_assert((kHeldByOwnScene & MovementFlags::CoverActionMask) == 0, "the cover action keeps bits 10-13");
+    double m_heldSinceMs[kMaxPlayers] = {}, m_heldLastMs[kMaxPlayers] = {};   // host: the client says so, since / last
+    double m_hostSceneMs[kMaxPlayers] = {}, m_hostSceneCheckMs = 0;            // host: a matinee of ours had it, last
+    double m_ownSceneCheckMs = 0; bool m_ownSceneHolds = false; int m_ownSceneLogs = 0;   // client
+    bool ClientSceneHolds(uint8_t slot, double now) const;
+    void LentGuardTick(double now);
+    void EndLentGuard(uint8_t slot, const char* why);
     uint64_t m_lendEpoch = 0;
     double m_lendNextCheckMs = 0, m_lendSendMs = 0;
     std::unordered_set<std::string> m_storyClassesLogged;   // host: class names seen once per world (grows the list)
@@ -467,6 +484,18 @@ private:
     double m_hpHostSinceMs = 0, m_hpLocalSinceMs = 0;
     void SetPuppetBlocks(APawn* pawn, bool blocks);
     int m_moveRefusedLogs = 0;
+    // v0.21.206 (004359): the copy we made crouch for this slot's player, since when its player crouches outside cover
+    APawn* m_crouchedCopy[kMaxPlayers] = {};
+    double m_strayCrouchMs[kMaxPlayers] = {};   // v0.21.211: since when a copy crouches that we didn't crouch, while its player stands
+    int m_strayCrouchLogs = 0;
+    std::unordered_map<APawn*, double> m_lineOfFireMs;   // v0.21.211: a copy's next look at the henchman AI's line-of-fire timers
+    std::unordered_set<APawn*> m_lineOfFireOff;          // the copies we stopped them on
+    int m_lineOfFireLogs = 0;
+    void StopLineOfFireCrouch(APawn* pawn);
+    void ResumeLineOfFireCrouch(APawn* pawn);
+    double m_crouchWantMs[kMaxPlayers] = {}, m_crouchTryMs[kMaxPlayers] = {};
+    int m_crouchLogs = 0;
+    void PuppetCrouch(uint8_t slot, APawn* pawn, uint16_t flags, double now);
     void PuppetMoveRefused(uint8_t slot, APawn* pawn, const FVector& want, bool moved, double now);
     int m_puppetFallLogs = 0;
     int m_physLogs = 0;

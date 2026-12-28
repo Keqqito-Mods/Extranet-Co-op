@@ -29,6 +29,7 @@
 #include "../src/Util/ZipWriter.hpp"
 #include "../src/Util/KeyNames.hpp"
 #include "../src/Util/Validation.hpp"
+#include "../src/Util/VoteTally.hpp"
 
 using namespace ME3Coop;
 
@@ -140,11 +141,11 @@ static void TestRules() {
     mh->count = static_cast<uint8_t>(kMaxSubLevels);
     CHECK(CheckPacket(maxLevels.data(), maxLevels.size(), true, true) == PacketVerdict::Accept);
 #if ME_GAME == 3
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 462);   // v0.21.158: CutsceneStateSync kCinematicHostNoSceneCam. (461 = v0.21.82: HostMissionFailed (0x6D) from the ME3 host. (460 = v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 466);   // v0.21.203: IntroReady progress 4. 462: v0.21.158: CutsceneStateSync kCinematicHostNoSceneCam. (461 = v0.21.82: HostMissionFailed (0x6D) from the ME3 host. (460 = v0.21.23: StateDigest (0x6C). (459 = v0.21.19: CutsceneStateSync kCinematicHostHideHelmet. (458 = Helm and GalaxyState from clients (the shared helm). (457 = v0.18.115: GalaxyStatePacket.active kGalaxy* (456 = v0.18.94: OpNetDigest (455 = v0.18.92/93: KismetOpResult (454 = v0.18.90/91: FractureHit.flags kFractureHitPlaceable (453 = v0.18.76-89: OutfitResult kMenuResultShown (452 = v0.18.74/75: KismetUseRequest kUseFlagDamage (451 = v0.18.73: FractureHit from clients too (450 = v0.18.70-72: 16 dialogue replies, 16-bit vote mask (449 = v0.18.68/69: BodyAnim (448 = v0.18.34-67: WorldStreamStates (447 = v0.18.27-33: EnemyInfoFlags::Pet; 446 = v0.18.24-26: MovementFlags::Traversing; 445 = v0.18.22/23: KismetOpBind.flags; 444 = v0.18.21, v0.18.20, v0.18.19: unchanged; v0.18.18: kCinematicHostBlackScreen (443 = v0.18.17: HostMenuWhere::CantSaveHere)
 #elif ME_GAME == 1
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 527);   // ME1 v0.21.347: EnemyFlags::Hostile. (526 = ME1 v0.21.330: EnemyFlags::Min1Health. (525 = ME1 v0.21.321: GrenadeOp::Arm. (524 = ME1 v0.21.319: Grenade (0x6F). (523 = ME1 v0.21.307: ShepardLook kShepLookCrew. (522 = ME1 v0.21.294: KismetOpBind reserved[0] = the squadmate id. (521 = ME1 v0.21.290: KismetOpSeek (0x6E). (520 = ME1 v0.21.282: SquadRosterResponse.inMission bit 0x2 (the host's squad is Shepard alone). (518/519 are ME2's. (517 = ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 528);   // C2: ShotFiredPacket names its target. (527 = ME1 v0.21.347: EnemyFlags::Hostile. (526 = ME1 v0.21.330: EnemyFlags::Min1Health. (525 = ME1 v0.21.321: GrenadeOp::Arm. (524 = ME1 v0.21.319: Grenade (0x6F). (523 = ME1 v0.21.307: ShepardLook kShepLookCrew. (522 = ME1 v0.21.294: KismetOpBind reserved[0] = the squadmate id. (521 = ME1 v0.21.290: KismetOpSeek (0x6E). (520 = ME1 v0.21.282: SquadRosterResponse.inMission bit 0x2 (the host's squad is Shepard alone). (518/519 are ME2's. (517 = ME1 v0.21.147: StateDigest (0x6C) in the ports. (516 = ME1 v0.21.144: EnemyCastFx (G3). (515 = ME1 v0.21.143: GalaxyNotice (H3). (514 = ME1 v0.21.41: MakoGunnerOp OnFoot/Board (G6). (513 = ME1 v0.21.39: the host's points-only SquadRankResult. (512 = ME1 v0.21.38: HubUseResult OpenShop (the asker's shop). (511 = ME1 v0.21.3: ShepardLook (the host's Shepard's armour and helmet). (510 = ME1 v0.21.2: MakoGunnerOp::Shot (the host's Mako shots for its gunner). (509 = ME1 v0.20.141: movementFlags bits 10-13 = the sender's cover action (the copies' cover pose). (508 = Helm and GalaxyState from clients (the shared helm). (507 = ME1 v0.20.116: GalaxyStatePacket.active kGalaxy* states and names (506 = ME1 v0.20.113 (D2): MakoGunner; 505 = the ports' line below))))
 #else
-    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 521);   // ME2 v0.21.248: EnemyFlags::PlotProtected. (520 = ME2 v0.21.247: EnemyFlags::Hostile. (519 = ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
+    CHECK(ME3LE_COOP_PROTOCOL_VERSION == 522);   // C2: ShotFiredPacket names its target. (521 = ME2 v0.21.248: EnemyFlags::PlotProtected. (520 = ME2 v0.21.247: EnemyFlags::Hostile. (519 = ME2 v0.21.101: HostMissionFailed (0x6D). (518 = ME2 v0.21.74: MovementFlags::HostVehicle. (517 = ME1 v0.21.147's StateDigest in the ports (shared wire). (516 = ME1 v0.21.144's EnemyCastFx. (515 = ME1 v0.21.143's GalaxyNotice. (514 = ME2 v0.21.15: SquadRankResult ok 2 = the host's unspent points only. (513 = ME2 v0.19.182: ShotFiredPacket.shots bit 7 kShotOwnVehicle. (512 = ME2 v0.19.180: OwnVehicleState. (511 = ME2 v0.19.177: MovementFlags::OwnVehicle. (510 = ME2 v0.19.176: GalaxyActionOp ProbeHit / Deplete. (509 = ME2 v0.19.175: movementFlags bits 10-13 = the sender's cover action. (508 = ME2 v0.19.152: Helm and GalaxyState from clients (the shared helm). (507 = ME2 v0.19.147: GalaxyStatePacket.active kGalaxy* states and names (506 is ME1's; 505 = ME2 v0.19.121 (census C): KismetOpResult in the ports (504 = ME2 v0.19.119 (census #4): OpNetDigest in the ports (503 = ME2 v0.19.118 (census N1): WorldStreamStates in the ports (502 = ME1 v0.20.56 / ME2 v0.19.81: 16 dialogue replies, 16-bit vote mask (501 = v0.19.10: CompanionWeapon also host -> clients (500 = v0.19.0: the ME1/ME2 version line))
     CHECK((MovementFlags::CoverActionMask & 0x03FF) == 0 && (MovementFlags::CoverActionMask >> MovementFlags::CoverActionShift) == 0xF && (MovementFlags::OwnVehicle & (MovementFlags::CoverActionMask | 0x03FF)) == 0);
     CHECK((MovementFlags::HostVehicle & (MovementFlags::OwnVehicle | MovementFlags::CoverActionMask | 0x03FF)) == 0 && MovementFlags::HostVehicle != 0);   // 518
 #endif
@@ -314,10 +315,21 @@ static void TestInject() {
         CHECK(CheckPacket(t.bytes.data(), t.bytes.size(), true, true) == PacketVerdict::Accept);
     }
     // Protocol 417: shots go either way; 1..32 per packet.
-    CHECK(sizeof(ShotFiredPacket) == 1 + 1 + 1 + 12);
+    CHECK(sizeof(ShotFiredPacket) == (ME_COOP_SHOT_TARGET ? 1 + 1 + 1 + 12 + 4 + 6 : 1 + 1 + 1 + 12));   // C2: target and place on it (ME1 528, ME2 522)
     CHECK((kShotOwnVehicle & kShotCountMask) == 0 && ((32 | kShotOwnVehicle) & kShotCountMask) == 32);   // ME2 513: the vehicle bit on top of a full count
     CHECK(BuildInjectPacket("shot from=2 shots=5 x=1 y=2 z=3", s, err));
     CHECK(reinterpret_cast<const ShotFiredPacket*>(s.bytes.data())->shots == 5);
+#if ME_COOP_SHOT_TARGET
+    CHECK(reinterpret_cast<const ShotFiredPacket*>(s.bytes.data())->targetNetID == 0);
+    {
+        InjectSpec st;
+        CHECK(BuildInjectPacket("shot from=2 shots=5 x=1 y=2 z=3 target=77 rx=-40 ry=5 rz=60", st, err));
+        const auto& t = *reinterpret_cast<const ShotFiredPacket*>(st.bytes.data());
+        CHECK(t.targetNetID == 77 && t.relX == -40 && t.relY == 5 && t.relZ == 60 && t.hitZ == 3);
+        CHECK(CheckPacket(st.bytes.data(), st.bytes.size(), false, true) == PacketVerdict::Accept);
+        CHECK(CheckPacket(st.bytes.data(), 15, false, true) == PacketVerdict::BadSize);   // the old packet
+    }
+#endif
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), false, true) == PacketVerdict::Accept);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), true, true) == PacketVerdict::Accept);
     CHECK(!BuildInjectPacket("shot shots=40", s, err));
@@ -462,12 +474,14 @@ static void TestInject() {
     CHECK(SafeString(reinterpret_cast<const HubScenePacket*>(s.bytes.data())->speaker) == "Traynor");
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::WrongDirection);
     CHECK(!BuildInjectPacket("hubscene mask=300", s, err));
+    CHECK(BuildInjectPacket("introready progress=4", s, err));
+    CHECK(reinterpret_cast<const IntroReadyPacket*>(s.bytes.data())->progress == IntroProgress::InMission);
     CHECK(BuildInjectPacket("introready progress=2", s, err));
     CHECK(s.bytes.size() == sizeof(IntroReadyPacket));
     CHECK(reinterpret_cast<const IntroReadyPacket*>(s.bytes.data())->progress == IntroProgress::AtSquadScreen);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/false, true) == PacketVerdict::Accept);
     CHECK(CheckPacket(s.bytes.data(), s.bytes.size(), /*fromHost=*/true, true) == PacketVerdict::WrongDirection);
-    CHECK(!BuildInjectPacket("introready progress=4", s, err));
+    CHECK(!BuildInjectPacket("introready progress=5", s, err));
     // v0.15.0 (protocol 428): the host's dialogue state says whether its vote is open and which replies its wheel has.
     CHECK(BuildInjectPacket("dialogue replies=We're_just_learning_this_now?|Finally_some_good_news.|Go_on mask=5 left=7", s, err));
     CHECK(s.bytes.size() == sizeof(DialogueStatePacket));
@@ -1644,6 +1658,40 @@ static void TestCompositeP2P() {
     p2pD.Stop(); p2pC.Stop(); enetC.Stop(); host.Stop();
     CHECK(host.GetRole() == NetRole::None);
 }
+// The dialogue vote's rule once its time is up (user decision 27 Dec 2026)
+static void TestVoteTally() {
+    using N = VoteTally::Next;
+    const Voter X = Voter::None, A = Voter::Away, H = Voter::Here;
+    struct Case { const char* what; int votes[4]; Voter who[4]; bool graceOver; N next; int best, voters, missing; };
+    const Case cases[] = {
+        { "one player, no answer yet",            { -1, -1, -1, -1 }, { X, H, X, X }, false, N::StayOpen,    -1, 0, 1 },
+        { "one player answers",                   { -1,  2, -1, -1 }, { X, H, X, X }, false, N::Pick,         2, 1, 0 },
+        { "two in the scene, one answered",       { -1,  0, -1, -1 }, { X, H, H, X }, false, N::StayOpen,     0, 1, 1 },
+        { "the other one is loading",             { -1,  0, -1, -1 }, { X, H, A, X }, false, N::Pick,         0, 1, 1 },
+        { "no votes, the only player is loading", { -1, -1, -1, -1 }, { X, A, X, X }, false, N::StayOpen,    -1, 0, 1 },
+        { "a tie, all votes in",                  { -1,  0,  1, -1 }, { X, H, H, X }, false, N::HostDecides, -1, 2, 0 },
+        { "a tie a loading player can break",     { -1,  0,  1, -1 }, { X, H, H, A }, false, N::StayOpen,    -1, 2, 1 },
+        { "three votes, two alike",               { -1,  0,  1,  1 }, { X, H, H, H }, false, N::Pick,         1, 3, 0 },
+        { "the voter left",                       { -1,  1, -1, -1 }, { X, X, X, X }, false, N::HostDecides, -1, 0, 0 },
+        { "a vote not on this wheel",             { -1,  7, -1, -1 }, { X, H, X, X }, false, N::StayOpen,    -1, 0, 1 },
+        { "the host's slot never votes",          {  2, -1, -1, -1 }, { H, H, X, X }, false, N::StayOpen,    -1, 0, 1 },
+        { "two in the scene, one answered, 10 s on", { -1,  0, -1, -1 }, { X, H, H, X }, true, N::Pick,         0, 1, 1 },
+        { "a tie, the third silent, 10 s on",     { -1,  0,  1, -1 }, { X, H, H, H }, true, N::HostDecides, -1, 2, 1 },
+        { "a tie, the third loading, 10 s on",    { -1,  0,  1, -1 }, { X, H, H, A }, true, N::HostDecides, -1, 2, 1 },
+        { "no votes never run out",               { -1, -1, -1, -1 }, { X, H, H, X }, true, N::StayOpen,    -1, 0, 2 },
+    };
+    for (const Case& c : cases) {
+        const VoteTally t = TallyVotes(c.votes, c.who, 4, 3, c.graceOver);
+        const bool ok = t.next == c.next && t.best == c.best && t.voters == c.voters && t.missing == c.missing;
+        if (!ok) std::printf("  vote tally: %s: next %d best %d voters %d missing %d\n", c.what, static_cast<int>(t.next), t.best, t.voters, t.missing);
+        CHECK(ok);
+    }
+    CHECK(VoteWaitingLine({}).empty());
+    CHECK(VoteWaitingLine({ "A" }) == "Waiting for A to vote (you can pick any time)");
+    CHECK(VoteWaitingLine({ "A", "B" }) == "Waiting for A and B to vote (you can pick any time)");
+    CHECK(VoteWaitingLine({ "A", "B", "C" }) == "Waiting for A, B and C to vote (you can pick any time)");
+}
+
 int main() {
     TestPacketLayout();
     TestSanitizer();
@@ -1654,6 +1702,7 @@ int main() {
     TestKeyNames();
     TestInterpolation();
     TestInterpMeter();
+    TestVoteTally();
     TestLoopback();
     TestRejoinSlot();
     TestCompositeP2P();   // v0.12.0

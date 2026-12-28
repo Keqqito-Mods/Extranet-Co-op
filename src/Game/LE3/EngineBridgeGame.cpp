@@ -120,7 +120,21 @@ static bool RefuseShepardFallDeath(UObject* pawn, bool fell) {
 static bool KeepLevelsInScene(UObject* trigger, UObject* other, bool leaves) {
     EngineBridge& eb = EngineBridge::Get();
     if (!other || !eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.InMission()) return false;
-    if (!eb.IsA(trigger, "BioTriggerStream") || !eb.IsA(other, "SFXPawn_Player")) return false;
+    if (!eb.IsA(trigger, "BioTriggerStream")) return false;
+    // v0.21.206 (E4353-1: a level of Grunt's mission left the client's game with nobody named): our own squadmate's touches, log only
+    if (other == static_cast<UObject*>(SquadManager::Get().PossessedPawn())) {
+        static uint64_t s_ownEpoch = 0;
+        static int s_ownLogs = 0;
+        if (s_ownEpoch != eb.WorldEpoch()) { s_ownEpoch = eb.WorldEpoch(); s_ownLogs = 0; }
+        if (s_ownLogs++ < 60) {
+            const FVector at = Field<FVector>(other, Actor_Location);
+            char where[64];
+            snprintf(where, sizeof(where), "(%.0f, %.0f, %.0f)", at.X, at.Y, at.Z);
+            Log("EngineBridge: our " + eb.NameWithNumber(other) + (leaves ? " left " : " entered ") + eb.FullPath(trigger, 12) + " at " + where);
+        }
+        return false;
+    }
+    if (!eb.IsA(other, "SFXPawn_Player")) return false;
     // this game's own state: WorldSync::LocalCinematic is set on the host only. Modes: 7 conversation, 8 cutscene, 10 movie
     const int mode = eb.CurrentGameMode();
     UObject* pc = eb.PC();

@@ -618,6 +618,7 @@ constexpr size_t WeaponRanged_Flags548  = 0x0548;          // bTriggerPulled 0x1
 constexpr uint32_t WeaponRanged_bIsFiring = 0x00000008;
 constexpr uint32_t WeaponRanged_bIsMuzzleFlashVFXEnabled = 0x00000040;
 constexpr uint8_t WeaponVfx_MuzzleFlash = 1;               // v0.21.70: BIO_WEAPON_VISUAL_EFFECT_MUZZLE_FLASH (the per-shot flash)
+constexpr size_t BioVisualEffect_oSoundCue = 0x0434;       // v0.21.383: USoundCue* (SDK LE1 ABioVisualEffect); for the muzzle flash: the shot's sound
 constexpr uint8_t WeaponVfx_WhileFiring = 5;               // EBioWeaponVisualEffect BIO_WEAPON_VISUAL_EFFECT_WHILE_FIRING (SFXGame.txt #10987)
 static_assert(WeaponRanged_ShotCount == 0x04DC && WeaponRanged_Flags548 == 0x0548, "SDK LE1 ABioWeaponRanged");
 constexpr size_t EpicBehavior_Squad = 0x02F8;              // ABioBaseSquad* (UBioEpicPawnBehavior)
@@ -872,6 +873,10 @@ static_assert(BioPawn_StormSpeed == BioPawn_CombatGroundSpeed + 0x10 && BioPawn_
 constexpr size_t BioPC_WantsToStorm = 0x0BB7;               // v0.21.32: byte bWantsToStorm (ABioPlayerController; SFXGameModeDefault.StormOn sets it)
 constexpr size_t BioPC_FireCannon = 0x0BB4;                 // byte bFireCannon (ABioPlayerController)
 constexpr size_t BioPC_Flags0BB0 = 0x0BB0;                  // ABioPlayerController bitfield word (bToggledWalk 0x1 ...)
+constexpr size_t SeqVarName_NameValue = 0x0090;             // v0.21.381: USeqVar_Name.NameValue (FName; SDK LE1 Engine_classes.h)
+constexpr uint32_t BioPC_bIsStoppedForConv = 0x00000400;    // v0.21.381: m_bIsStoppedForConv in that word (SDK LE1 SFXGame_classes.h; ABioPawn::TickMoveControl 0xaa14d8 skips walking on it)
+constexpr size_t BioPawn_TalkFlags = 0x0A3C;                // v0.21.381: ABioPawn word with m_bInConversation 0x04000000 (logged only)
+constexpr size_t PlayerController_IgnoreMoveInput = 0x07B5; // v0.21.381: byte bIgnoreMoveInput (APlayerController, a count; logged only)
 constexpr uint32_t BioPC_bCameraRelativeVehicleSteering = 0x00002000;   // bUseCameraRelativeVehicleSteering in that word
 static_assert(BioPC_FireCannon == BioPC_Flags0BB0 + 4, "SDK LE1 ABioPlayerController 0x0BB0/0x0BB4");
 static_assert(VehBehavior_CurrentZoomTurret == VehBehavior_WeaponInfo + 0x84 && VehWeaponInfo_PitchHalfDeg + 8 == VehWeaponInfo_Stride,
@@ -1311,6 +1316,9 @@ struct WeaponRanges { float MinRange, BestRange, MaxRange; };              // v0
 struct MuzzleLoc { FVectorRaw ReturnValue; };                            // GetMuzzleLoc()
 struct WeaponVisualEffect { uint8_t Effect; uint8_t pad[3]; uint32_t bCacheEffect; void* ReturnValue; };   // GetVisualEffect(EBioWeaponVisualEffect, bool)
 static_assert(offsetof(WeaponVisualEffect, bCacheEffect) == 0x04 && offsetof(WeaponVisualEffect, ReturnValue) == 0x08, "BioWeaponRanged.GetVisualEffect layout (LE1)");
+struct CueDuration { float ReturnValue; };   // v0.21.383: SoundCue.GetCueDuration
+struct ActorPlaySound { void* InSoundCue; uint32_t bNotReplicated, bNoRepToOwner, bStopWhenOwnerDestroyed; float SoundLocation[3]; uint32_t bNoRepToRelevant; };   // v0.21.383: Actor.PlaySound
+static_assert(offsetof(ActorPlaySound, SoundLocation) == 0x14 && offsetof(ActorPlaySound, bNoRepToRelevant) == 0x20, "Actor.PlaySound layout (LE1)");
 struct ReleaseWeaponVisualEffect { uint8_t Effect; };                    // ReleaseVisualEffect(EBioWeaponVisualEffect)
 struct VisualEffectSetState { uint8_t eState; uint8_t pad[3]; uint32_t bForceSetState; uint32_t bPlayAudio; uint32_t bForceKill; uint32_t ReturnValue; };   // ABioVisualEffect_execSetState_Parms (v0.21.70)
 static_assert(offsetof(VisualEffectSetState, ReturnValue) == 0x10, "BioVisualEffect.SetState layout (LE1)");

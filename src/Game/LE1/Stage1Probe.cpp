@@ -43,6 +43,7 @@ void SetCopyAwayGuardLE1(bool on);       // v0.21.185
 void SetCopySquadTickLE1(bool run);      // v0.21.196
 void SetOwnCastAimLE1(bool on);          // v0.21.190 (PortGameLE1.cpp)
 }
+extern bool g_ownSceneCam;   // PortWorld.cpp (v0.21.375)
 void SetStanceTraceLE1(bool on);   // v0.21.195 (StanceTraceLE1.cpp)
 extern std::string g_mirrorTouchLet;   // v0.21.215 (EngineBridgeGame.cpp, E2450-1)
 void DoorInfoLE1(const std::string& name);                            // v0.21.199 (DoorProbeLE1.cpp)
@@ -605,6 +606,17 @@ void Stage1Probe::ConvInfo() {
         std::to_string(Field<int32_t>(conv, Conversation_DialogMode)) + ", ended " +
         std::to_string((Field<uint32_t>(conv, Conversation_Flags2C0) & Conversation_bConversationEnded) ? 1 : 0) +
         "; reply indices [" + replies + "]; game mode " + std::to_string(eb.CurrentGameMode()));
+    const struct { const char* n; size_t off; } who[] = { { "owner", Conversation_Owner }, { "player", Conversation_Player },
+                                                         { "speaker", Conversation_Speaker }, { "listener", Conversation_Listener } };
+    std::string sp;
+    for (const auto& w : who) {   // v0.21.384
+        UObject* o = Field<UObject*>(conv, w.off);
+        sp += std::string(sp.empty() ? "" : "; ") + w.n + " ";
+        if (!o) sp += "none";
+        else if (!eb.IsLiveObject(o) || !eb.IsA(o, "Actor")) sp += "(not a live actor)";
+        else sp += eb.NameWithNumber(o) + " '" + eb.FNameToString(Field<FNameRaw>(o, Actor_Tag)) + "'" + (o == eb.PlayerPawn() ? " = our player pawn" : "");
+    }
+    Log("Probe: convinfo speakers: " + sp);
 }
 
 // v0.19.11 (overnight Track 4.2, as ME2's v0.19.8 E3.5): reply <n> [queue|select] calls BioConversation.QueueReply /
@@ -1923,8 +1935,8 @@ void Stage1Probe::ShepCopy(const std::string& args) {
             Log("Probe: shepcopy stasis: " + eb.NameWithNumber(him) + " " + state() + "; touches [" + names + "]");
             if (how2.empty()) return;
             int ok = 0;
-            if (how2 == "wake") {
-                Parms::BoolParm p{ 0u };
+            if (how2 == "wake" || how2 == "sleep") {   // sleep: v0.21.373
+                Parms::BoolParm p{ how2 == "sleep" ? 1u : 0u };
                 if (eb.Call(him, "SetTickIsDisabled", "Actor", &p)) ++ok;
             } else if (how2 == "update") {
                 Parms::ForceUpdateComponents fc{ 1u, 0u };
@@ -1934,7 +1946,7 @@ void Stage1Probe::ShepCopy(const std::string& args) {
                     Parms::DoStasis ds{ him, 1u };
                     if (eb.IsLiveObject(t) && eb.Call(t, "DoStasis", "BioTriggerStream", &ds)) ++ok;
                 }
-            } else { Log("Probe: shepcopy stasis [wake|update|touch] of <who>"); return; }
+            } else { Log("Probe: shepcopy stasis [wake|sleep|update|touch] of <who>"); return; }
             Log("Probe: shepcopy stasis " + how2 + ": " + std::to_string(ok) + " call(s); now " + state() + "; take stills at 2 s and 10 s");
         } else if (what == "hold") {
             double sec = 10;
@@ -3865,6 +3877,10 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "touchrun") {   // v0.21.369 (E4266-1): 0 = a replayed touch only tests, as before
         if (!arg.empty()) PortGame::g_le1TouchRun = std::atoi(arg.c_str()) != 0;
         Log(std::string("Probe: touchrun ") + (PortGame::g_le1TouchRun ? "1 (the host's touch events run here)" : "0 (they only test, as up to v0.21.368)"));
+    }
+    else if (cmd == "ownscenecam") {   // v0.21.375 (E4352-1)
+        if (!arg.empty()) g_ownSceneCam = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: ownscenecam ") + (g_ownSceneCam ? "1 (our own copy of a cutscene is seen through its own camera)" : "0 (through the host's, as up to v0.21.374)"));
     }
     else if (cmd == "talentpoints") TalentPoints(arg);   // v0.20.0 (Track 3 item 10)
     else if (cmd == "grantxp") GrantXP(arg);   // v0.21.268

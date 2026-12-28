@@ -210,7 +210,42 @@ void PuppetFx::StopShots(APawn* pawn) {
     eb.Call(pawn, "FlashLocationUpdated", "BioPawn", &p);
 }
 
+// v0.21.206 (C2): the same measure as ME1's and ME2's (PortFx NoteLand): the nearest living, shown pawn the shot can be meant for (the party
+// for an enemy's shot, everyone else for a player's), flat distance, within 130 units of height: 60 = at it, 250 = beside it.
+void PuppetFx::NoteShotEnd(ShotEnd kind, const APawn* shooter, const FVector& hit) {
+    if (hit.SizeSquared() < 1.0f) return;   // no hit point sent
+    EngineBridge& eb = EngineBridge::Get();
+    const bool party = kind == EnemySent || kind == EnemyShown;
+    float best = 1.0e9f;
+    bool any = false;
+    for (APawn* t : eb.CollectPawns()) {
+        if (t == shooter || (Field<uint32_t>(t, Actor_Flags25C) & Actor_bHidden) || SquadManager::Get().IsPartyPawn(t) != party || eb.IsDownOrDead(t)) continue;
+        any = true;
+        const FVector d = eb.Location(t) - hit;
+        if (std::fabs(d.Z) <= 130.0f) best = std::min(best, std::sqrt(d.X * d.X + d.Y * d.Y));
+    }
+    if (!any) return;                       // nobody to hit
+    EndCounts& c = m_shotEnds[kind];
+    c.lastMs = EngineBridge::NowMs();
+    if (c.firstMs <= 0) c.firstMs = c.lastMs;
+    if (best < 60.0f) ++c.at;
+    else if (best < 250.0f) ++c.beside;
+    else ++c.elsewhere;
+}
+
+void PuppetFx::ShotEndTick(double now) {
+    static const char* const kNames[ShotEndKinds] = { "enemies' shots as sent", "enemies' shots as shown here", "our shots as sent", "other players' shots as shown here" };
+    for (int k = 0; k < ShotEndKinds; ++k) {
+        EndCounts& c = m_shotEnds[k];
+        if (c.firstMs <= 0 || (now - c.lastMs < 10000.0 && now - c.firstMs < 60000.0)) continue;
+        Log(std::string("PuppetFx: shot ends, ") + kNames[k] + ": " + std::to_string(c.at) + " at a target (within 60), " + std::to_string(c.beside) +
+            " beside one (60 to 250), " + std::to_string(c.elsewhere) + " elsewhere");
+        c = EndCounts{};
+    }
+}
+
 void PuppetFx::QueueEnemyShots(APawn* pawn, int shots, const FVector& hit, bool squadmate) {
+    if (!squadmate) NoteShotEnd(EnemyShown, pawn, hit);   // v0.21.206
     Queue& q = m_enemyQueue[pawn];
     q.shots = std::min(q.shots + std::min(shots, 32), 64);
     q.hit = hit;
@@ -244,6 +279,7 @@ void PuppetFx::HandleShot(uint8_t fromSlot, const ShotFiredPacket& in) {
     Queue& q = m_queue[p.playerIndex];
     q.shots = std::min(q.shots + static_cast<int>(std::min<uint8_t>(p.shots, 32)), 64);
     q.hit = FVector(p.hitX, p.hitY, p.hitZ);
+    if (EngineBridge::Get().InMission()) NoteShotEnd(PlayerShown, SquadManager::Get().PawnForSlot(p.playerIndex), q.hit);   // v0.21.206
 }
 
 void PuppetFx::Tick() {
@@ -262,6 +298,10 @@ void PuppetFx::Tick() {
         m_shakeCount = 0;
         m_reloadEnds.clear();
         SuppressTick(0, true);
+        m_quietGuns.clear();                    // v0.21.215: the old world's weapons are gone
+        m_quietLogs = 0;
+        m_reloadLogs = 0;
+        m_jamPawn = nullptr;
         m_replayMs.clear();
         m_shepWatch = nullptr;
         m_shepHave = false;
@@ -270,6 +310,9 @@ void PuppetFx::Tick() {
     }
     const double now = EngineBridge::NowMs();
     SuppressTick(now, false);
+    QuietGunsTick(now);
+    JamTick(now);
+    ShotEndTick(now);   // v0.21.206
     if (net.IsClient()) ShepardShotTick(now);
     ReloadEndTick();
 
@@ -300,6 +343,7 @@ void PuppetFx::Tick() {
             p.hitX = m_lastHit.X; p.hitY = m_lastHit.Y; p.hitZ = m_lastHit.Z;
             if (net.IsHost()) net.Broadcast(CH_COMBAT, p, false);
             else net.SendToHost(CH_COMBAT, p, false);
+            if (net.ConnectedClientCount() > 0 || net.IsClient()) NoteShotEnd(PlayerSent, me, m_lastHit);   // v0.21.206
         }
         m_pendingShots = 0;
         m_lastSendMs = now;
@@ -524,22 +568,59 @@ void PuppetFx::AimTick(APawn* me) {
             const uint8_t wantType = !inCover ? 0 : (s.flags & MovementFlags::Crouched) ? CoverType_MidLevel : CoverType_Standing;
             const bool linked = Field<UObject*>(pawn, BioPawn_CurrentLink) != nullptr;
             const double now = EngineBridge::NowMs();
-            if (wantType && !linked && now >= m_coverRetryMs[slot]) {
+            // v0.21.208 (me3-qa 004370: the host in standing cover, its copy low at CoverLink_97 slot 0 for 25 s): a linked copy has its
+            // slot's type. After 500 ms of another type it moves to a slot of its player's type, if one is in reach.
+            const bool typeOff = wantType && linked && Field<uint8_t>(pawn, BioPawn_CoverType) != wantType;
+            if (!typeOff) m_coverOffMs[slot] = 0;
+            else if (m_coverOffMs[slot] <= 0) m_coverOffMs[slot] = now;
+            if (typeOff && now - m_coverOffMs[slot] >= 500.0 && now >= m_coverRetryMs[slot]) {
+                m_coverRetryMs[slot] = now + 1000.0;
+                const uint8_t had = Field<uint8_t>(pawn, BioPawn_CoverType);
+                BuildCoverSlots();
+                float d = 0.0f;
+                const CoverSlotRef* to = NearestCoverSlot(pawn, wantType, d);
+                const bool found = to && !(to->link == Field<UObject*>(pawn, BioPawn_CurrentLink) && to->slot == Field<int32_t>(pawn, BioPawn_CurrentSlotIdx));
+                if (found) {
+                    LeaveCoverOn(pawn);
+                    EnterCoverAt(pawn, wantType, CoverAction_Default, "its player's cover type");
+                }
+                if (m_coverTypeLogs++ < 30)
+                    Log("PuppetFx: " + eb.NameWithNumber(pawn) + " was in cover of type " + std::to_string(had) + ", its player in " + std::to_string(wantType) +
+                        " (1 standing, 2 low): " + (found ? "moved to a slot " + std::to_string(static_cast<int>(d)) + " units away, now type " +
+                        std::to_string(Field<uint8_t>(pawn, BioPawn_CoverType)) : std::string("no such slot in reach; left there")));
+            } else if (wantType && !linked && now >= m_coverRetryMs[slot]) {
                 m_coverRetryMs[slot] = now + 1000.0;
                 EnterCoverAt(pawn, wantType, CoverAction_Default, "remote player");
+                // v0.21.211 (me3-qa 004402: low for 1.0 s at the corner of CoverLink_96 and 97, the copy still on its way there): looked at again after 250 ms
+                if (Field<UObject*>(pawn, BioPawn_CurrentLink) && Field<uint8_t>(pawn, BioPawn_CoverType) != wantType) {
+                    m_coverRetryMs[slot] = now + 250.0;
+                    m_coverOffMs[slot] = now - 250.0;
+                }
             } else if (!wantType && (linked || Field<uint8_t>(pawn, BioPawn_CoverType) != 0)) {
                 LeaveCoverOn(pawn);
                 m_coverRetryMs[slot] = 0;
                 if (m_aimLogs < 8) { ++m_aimLogs; Log("PuppetFx: " + eb.NameWithNumber(pawn) + " leaves cover"); }
             }
             const uint8_t type = Field<uint8_t>(pawn, BioPawn_CoverType);   // the slot's own type when linked
-            const bool firing = EngineBridge::NowMs() - m_lastRemoteShotMs[slot] < 1000.0;   // v0.11.0 (two-PC: stood instead of popping up when firing)
-            const uint8_t wantAction = (!type || !(zoom || firing)) ? CoverAction_Default : type == CoverType_MidLevel ? CoverAction_PopUp : CoverAction_LeanRight;
+            // v0.21.210 (me3-qa 004392): the player's own cover action. Until then aiming or firing popped the copy up (low) or leaned it right
+            // (standing), so a player who fired blind from behind its cover, crouched, stood up on the other screens, the host's too.
+            const uint8_t sent = static_cast<uint8_t>((s.flags & MovementFlags::CoverActionMask) >> MovementFlags::CoverActionShift);
+            const uint8_t wantAction = (!type || !wantType || (sent > CoverAction_PeekUp && sent != CoverAction_Aimback)) ? CoverAction_Default : sent;
             if (type && Field<uint8_t>(pawn, BioPawn_CoverAction) != wantAction) {
+                const uint8_t dir = wantAction == CoverAction_BlindLeft || wantAction == CoverAction_LeanLeft || wantAction == CoverAction_PeekLeft ? 1
+                                  : wantAction == CoverAction_BlindRight || wantAction == CoverAction_LeanRight || wantAction == CoverAction_PeekRight ? 2 : 0;
+                if (dir && Field<uint8_t>(pawn, BioPawn_CoverDirection) != dir) {
+                    Parms::SetCoverByte d{ dir, {} };
+                    eb.Call(pawn, "SetCoverDirection", "BioPawn", &d);
+                }
                 Parms::SetCoverByte c{ wantAction, {} };
                 eb.Call(pawn, "SetCoverAction", "BioPawn", &c);
+                if (wantAction >= CoverAction_BlindLeft && wantAction <= CoverAction_BlindUp && m_coverActionLogs++ < 30)
+                    Log("PuppetFx: " + eb.NameWithNumber(pawn) + " cover action " + std::to_string(wantAction) +
+                        " as its player's (1 2 6 blind left right up, 3 4 lean left right, 5 pop up)");
             }
         }
+        QuietWeapon(pawn);   // v0.21.214: before any reload of it
         const bool reload = (s.flags & MovementFlags::Reloading) != 0;
         if (reload && !m_reloadState[slot]) ReloadOn(pawn, "remote player");
         if (!reload && m_reloadState[slot]) EndReloadSoon(pawn, 0.0);   // v0.7.1: the sender finished
@@ -551,14 +632,153 @@ void PuppetFx::AimTick(APawn* me) {
     }
 }
 
+// v0.21.214 (E4416-1): a copy's shots and reloads are its player's, replayed; its own weapon must never want a reload. With a trigger held
+// (InventoryManager.PendingFire) and an empty magazine it does, and together with our replayed reload (custom action 9) the game's script
+// goes Reloading -> Active -> Reloading without end. Either half alone breaks that circle; both are kept off every tick.
+void PuppetFx::QuietWeapon(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_guardOff) return;                      // probe copyguard off
+    if (m_jamRaw && pawn == m_jamPawn) return;   // probe copyjam raw: the state as it was before v0.21.214
+    UObject* w = Field<UObject*>(pawn, Pawn_Weapon);
+    if (!w || !eb.IsLiveObject(w) || eb.IsPendingKill(w) || !eb.IsA(w, "SFXWeapon")) return;
+    // v0.21.215: SFXWeapon.CanReload is false without this flag, so Active.BeginState never goes on to Reloading, also for a gun with one shot
+    uint32_t& flags = Field<uint32_t>(w, SFXWeapon_Flags10B4);
+    if (flags & SFXWeapon_bWeaponCanBeReloaded) {
+        flags &= ~SFXWeapon_bWeaponCanBeReloaded;
+        m_quietGuns[w] = { pawn, EngineBridge::NowMs() };
+    } else {
+        auto it = m_quietGuns.find(w);   // not there: the game's own setting (a gun that never reloads), left alone
+        if (it != m_quietGuns.end()) it->second = { pawn, EngineBridge::NowMs() };
+    }
+    int32_t& used = Field<int32_t>(w, SFXWeapon_AmmoUsedCount);
+    const int32_t wasUsed = used;
+    if (used > 0) used = 0;
+    int held = -1;
+    UObject* im = Field<UObject*>(pawn, Pawn_InvManager);
+    if (im && eb.IsLiveObject(im) && !eb.IsPendingKill(im) && eb.IsA(im, "InventoryManager")) {
+        int32_t* data = Field<int32_t*>(im, InventoryManager_PendingFire);
+        const int32_t n = Field<int32_t>(im, InventoryManager_PendingFire + 8);
+        if (data && n > 0 && n <= 16)
+            for (int32_t i = 0; i < n; ++i) if (data[i]) { held = i; data[i] = 0; }
+    }
+    if ((held >= 0 || wasUsed > 0) && m_quietLogs < 40) {
+        ++m_quietLogs;
+        Log("PuppetFx: " + eb.NameWithNumber(pawn) + "'s own " + eb.NameWithNumber(w) + " had " +
+            (held >= 0 ? "fire mode " + std::to_string(held) + " held" : std::string("no trigger held")) + " and " + std::to_string(wasUsed) +
+            " shot(s) used (cover action " + std::to_string(Field<uint8_t>(pawn, BioPawn_CoverAction)) + "); released and full again");
+    }
+}
+
+void PuppetFx::QuietGunsTick(double now) {
+    if (m_quietGuns.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* mine = LocalShooter();   // v0.21.217 (E4426-1): not PlayerPawn(): with no squadmate that is the host's copy, still a copy
+    for (auto it = m_quietGuns.begin(); it != m_quietGuns.end();) {
+        UObject* w = it->first;
+        if (!eb.IsLiveObject(w) || eb.IsPendingKill(w) || !eb.IsA(w, "SFXWeapon")) { it = m_quietGuns.erase(it); continue; }
+        if (!m_guardOff && it->second.pawn != mine && now - it->second.lastMs < 500.0) { ++it; continue; }
+        Field<uint32_t>(w, SFXWeapon_Flags10B4) |= SFXWeapon_bWeaponCanBeReloaded;
+        if (m_reloadLogs < 200) {   // v0.21.216
+            ++m_reloadLogs;
+            Log("PuppetFx: " + eb.NameWithNumber(w) + " can be reloaded by the game again (" + (it->second.pawn == mine ? "we play its owner" : "its owner is no copy now") + ")");
+        }
+        it = m_quietGuns.erase(it);
+    }
+}
+
+// v0.21.215 (me3-qa 004419: the hang doesn't come every time): the state of 004416's dump made on purpose on a copy: magazine used up, custom
+// action 9 running, trigger held. `copyjam <tag>` as the mod runs now (the game must go on); `copyjam <tag> raw` with the guard off for 4 s:
+// expected to hang this game for good, tests only.
+// v0.21.216: the gun's mode and the held trigger (-1: none), for copyjam's lines: without a held trigger a run says nothing about the hang
+static std::string TriggerText(APawn* pawn, UObject* w) {
+    EngineBridge& eb = EngineBridge::Get();
+    int held = -1;
+    UObject* im = Field<UObject*>(pawn, Pawn_InvManager);
+    if (im && eb.IsLiveObject(im) && !eb.IsPendingKill(im) && eb.IsA(im, "InventoryManager")) {
+        const int32_t* data = Field<int32_t*>(im, InventoryManager_PendingFire);
+        const int32_t n = Field<int32_t>(im, InventoryManager_PendingFire + 8);
+        if (data && n > 0 && n <= 16) for (int32_t i = 0; i < n; ++i) if (data[i]) held = i;
+    }
+    return "trigger held " + std::to_string(held) + ", fire mode " + std::to_string(Field<uint8_t>(w, Weapon_CurrentFireMode));
+}
+
+void PuppetFx::ProbeCopyJam(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    char tag[64] = {0}, mode[16] = {0};
+    if (sscanf(args.c_str(), "%63s %15s", tag, mode) < 1) { Log("PuppetFx: copyjam <tag> [raw]"); return; }
+    APawn* p = FindTagged(tag);
+    UObject* w = p ? Field<UObject*>(p, Pawn_Weapon) : nullptr;
+    if (!p || p == eb.PlayerPawn() || !w || !eb.IsLiveObject(w) || eb.IsPendingKill(w) || !eb.IsA(w, "SFXWeapon")) {
+        Log(std::string("PuppetFx: copyjam: '") + tag + "' is no copy with a weapon in hand");
+        return;
+    }
+    m_jamPawn = p;
+    m_jamRaw = std::string(mode) == "raw";
+    m_jamUntilMs = EngineBridge::NowMs() + 4000.0;
+    m_jamTicks = 0;
+    if (m_jamRaw) {
+        auto it = m_quietGuns.find(w);
+        if (it != m_quietGuns.end()) { Field<uint32_t>(w, SFXWeapon_Flags10B4) |= SFXWeapon_bWeaponCanBeReloaded; m_quietGuns.erase(it); }
+    }
+    Parms::BoolReturn mag{};   // an int here: SFXWeapon.GetMagazineSize
+    eb.Call(w, "GetMagazineSize", "SFXWeapon", &mag);
+    const int32_t size = static_cast<int32_t>(mag.ReturnValue);
+    Field<int32_t>(w, SFXWeapon_AmmoUsedCount) = size > 0 ? size : 1;
+    Log("PuppetFx: copyjam: " + eb.NameWithNumber(p) + "'s " + eb.NameWithNumber(w) + " (magazine " + std::to_string(size) + ") emptied, reload and trigger next, guard " +
+        (m_jamRaw ? "OFF: this game is expected to hang now" : "on"));
+    ReloadOn(p, "copyjam");
+    Field<uint8_t>(w, Weapon_CurrentFireMode) = 0;   // v0.21.216: as in 004416's dump
+    Parms::PCFire f{ Field<uint8_t>(w, SFXWeapon_DefaultFireMode) };
+    eb.Call(p, "StartFire", "Pawn", &f);
+    Log("PuppetFx: copyjam: after StartFire(" + std::to_string(f.FireModeNum) + "): " + TriggerText(p, w) + ", " +
+        std::to_string(Field<int32_t>(w, SFXWeapon_AmmoUsedCount)) + " shot(s) used, custom action " + std::to_string(Field<int>(p, BioPawn_CurrentCustomAction)));
+}
+
+// v0.21.217 (me3-qa): the whole guard of the copies' guns (QuietWeapon) off and on, to show the hang and the fix in one build. Off can hang
+// this game for good at the host's first blind fire from low cover; tests only.
+void PuppetFx::ProbeCopyGuard(const std::string& args) {
+    char mode[16] = {0};
+    sscanf(args.c_str(), "%15s", mode);
+    const std::string m = mode;
+    if (m == "on" || m == "off") m_guardOff = m == "off";
+    else if (!m.empty()) { Log("copyguard: on|off expected, not '" + m + "'"); return; }
+    if (!m.empty()) m_quietLogs = 0;
+    Log(std::string("copyguard: ") + (m_guardOff ? "OFF: copies' guns may hold a trigger, run empty and reload (this game can hang)" : "on") +
+        "; guns held back now: " + std::to_string(m_quietGuns.size()));
+}
+
+void PuppetFx::JamTick(double now) {
+    if (!m_jamPawn) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const bool live = eb.IsLiveObject(m_jamPawn) && !eb.IsPendingKill(m_jamPawn);
+    UObject* w = live ? Field<UObject*>(m_jamPawn, Pawn_Weapon) : nullptr;
+    const bool gun = w && eb.IsLiveObject(w) && !eb.IsPendingKill(w) && eb.IsA(w, "SFXWeapon");
+    ++m_jamTicks;
+    if (gun && (m_jamTicks <= 20 || now >= m_jamUntilMs)) {
+        Parms::NameReturn st{};
+        eb.Call(w, "GetStateName", "Object", &st);
+        Log("PuppetFx: copyjam: tick " + std::to_string(m_jamTicks) + ": the gun in state " + eb.FNameToString(st.ReturnValue) + ", custom action " +
+            std::to_string(Field<int>(m_jamPawn, BioPawn_CurrentCustomAction)) + ", " + std::to_string(Field<int32_t>(w, SFXWeapon_AmmoUsedCount)) + " shot(s) used, " + TriggerText(m_jamPawn, w));
+    }
+    if (live && now < m_jamUntilMs) return;
+    Log(std::string("PuppetFx: copyjam: DONE, the game goes on (guard ") + (m_jamRaw ? "off)" : "on)"));
+    if (live) {
+        Parms::PawnStopFire sf{ gun ? Field<uint8_t>(w, SFXWeapon_DefaultFireMode) : uint8_t{0} };
+        eb.Call(m_jamPawn, "StopFire", "Pawn", &sf);
+    }
+    m_jamPawn = nullptr;
+    m_jamRaw = false;
+}
+
 bool PuppetFx::ReloadOn(APawn* pawn, const char* why) {
     EngineBridge& eb = EngineBridge::Get();
     if (!pawn || eb.IsPendingKill(pawn) || !eb.IsA(pawn, "BioPawn")) return false;
+    if (pawn != LocalShooter()) QuietWeapon(pawn);
     Parms::NoParms p{};
     const bool ok = eb.Call(pawn, "ReloadWeapon", "BioPawn", &p);
     if (ok) EndReloadSoon(pawn, std::string(why) == "probe" ? 2500.0 : 4000.0);   // safety net
-    if (m_aimLogs < 8) {
-        ++m_aimLogs;
+    if (m_reloadLogs < 200) {   // v0.21.215: its own count (the 8 shared with the aim lines hid 004419's last rounds)
+        ++m_reloadLogs;
         Log("PuppetFx: " + eb.NameWithNumber(pawn) + " reloads (" + why + ", ReloadWeapon " + (ok ? "ok" : "FAILED") +
             ", custom action now " + std::to_string(Field<int>(pawn, BioPawn_CurrentCustomAction)) + ")");
     }
@@ -583,8 +803,8 @@ void PuppetFx::ReloadEndTick() {
         if (live && Field<int>(p, BioPawn_CurrentCustomAction) == BioPawn_CustomActionReload) {
             Parms::NoParms np{};
             eb.Call(p, "EndCustomAction", "BioPawn", &np);
-            if (m_aimLogs < 8) {
-                ++m_aimLogs;
+            if (m_reloadLogs < 200) {
+                ++m_reloadLogs;
                 Log("PuppetFx: " + eb.NameWithNumber(p) + " reload ended (EndCustomAction; custom action now " +
                     std::to_string(Field<int>(p, BioPawn_CurrentCustomAction)) + ")");
             }
@@ -764,6 +984,7 @@ void PuppetFx::BuildCoverSlots() {
             r.link = link;
             r.slot = i;
             r.at = FVector(g.ReturnValue.X, g.ReturnValue.Y, g.ReturnValue.Z);
+            if (slots.Data) r.type = reinterpret_cast<const uint8_t*>(slots.Data)[static_cast<size_t>(i) * CoverSlot_Stride + CoverSlot_CoverType];   // v0.21.208
             m_coverSlots.push_back(r);
         }
     }
@@ -773,18 +994,46 @@ void PuppetFx::BuildCoverSlots() {
     }
 }
 
-bool PuppetFx::EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const char* why) {
-    EngineBridge& eb = EngineBridge::Get();
-    BuildCoverSlots();
-    const FVector at = eb.Location(pawn);
+// v0.21.210 (me3-qa 004386): a pawn's cover type isn't its slot's: BioPawn.SetCoverInfoFromLocation takes the span from the slot to the next
+// one (the last slot: from the one before), and FindCoverType the type of the end the pawn stands at (within 10 %), between them the lower
+// cover (the higher ECoverType). A link's slots stand in m_coverSlots one after the other (BuildCoverSlots).
+uint8_t PuppetFx::CoverTypeAt(size_t i, const FVector& at) const {
+    const CoverSlotRef& r = m_coverSlots[i];
+    const bool next = i + 1 < m_coverSlots.size() && m_coverSlots[i + 1].link == r.link;
+    const bool prev = i > 0 && m_coverSlots[i - 1].link == r.link;
+    if (!next && !prev) return r.type;
+    const CoverSlotRef& left = next ? r : m_coverSlots[i - 1];
+    const CoverSlotRef& right = next ? m_coverSlots[i + 1] : r;
+    const FVector span = right.at - left.at, to = at - left.at;
+    const float len = span.Size(), flat = span.Size2D();
+    if (len < 1.0f || flat < 1.0f) return r.type;
+    const float pct = (to.X * span.X + to.Y * span.Y + to.Z * span.Z) / len / flat;
+    if (pct <= 0.1f) return left.type;
+    if (pct >= 0.9f) return right.type;
+    return std::max(left.type, right.type);
+}
+
+const PuppetFx::CoverSlotRef* PuppetFx::NearestCoverSlot(APawn* pawn, uint8_t type, float& dist) {
+    const FVector at = EngineBridge::Get().Location(pawn);
     const CoverSlotRef* best = nullptr;
-    float bestD = kCoverSlotReach;
-    for (const CoverSlotRef& r : m_coverSlots) {
+    dist = kCoverSlotReach;
+    for (size_t i = 0; i < m_coverSlots.size(); ++i) {
+        const CoverSlotRef& r = m_coverSlots[i];
         const FVector d = r.at - at;
         if (std::fabs(d.Z) > 120.0f) continue;
         const float d2 = d.Size2D();
-        if (d2 < bestD) { bestD = d2; best = &r; }
+        if (d2 >= dist || (type && CoverTypeAt(i, at) != type)) continue;
+        dist = d2; best = &r;
     }
+    return best;
+}
+
+bool PuppetFx::EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    BuildCoverSlots();
+    float bestD = 0.0f;
+    const CoverSlotRef* best = NearestCoverSlot(pawn, type, bestD);   // v0.21.208: its own cover type first
+    if (!best) best = NearestCoverSlot(pawn, 0, bestD);
     if (!best || eb.IsPendingKill(best->link)) {
         SetCover(pawn, type, action);   // the v0.10.0 fallback: the bytes only (the pose may not change)
         if (m_coverLogs < 12) {
@@ -805,7 +1054,8 @@ bool PuppetFx::EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const cha
     if (m_coverLogs < 12) {
         ++m_coverLogs;
         Log("PuppetFx: " + eb.NameWithNumber(pawn) + " (" + why + ") enters cover at " + eb.NameWithNumber(best->link) + " slot " +
-            std::to_string(best->slot) + " (" + std::to_string(static_cast<int>(bestD)) + " units away): CoverType " +
+            std::to_string(best->slot) + " (" + std::to_string(static_cast<int>(bestD)) + " units away, the slot's type " + std::to_string(best->type) +
+            ", asked " + std::to_string(type) + "): CoverType " +
             std::to_string(Field<uint8_t>(pawn, BioPawn_CoverType)) + ", Claim " + (c.ReturnValue ? "ok" : "refused") +
             ", IsInCover() " + (in.ReturnValue ? "1" : "0"));
     }

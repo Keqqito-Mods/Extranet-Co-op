@@ -202,6 +202,7 @@ private:
                           int32_t countAtArrival = -1; bool ranJustBefore = false;
                           int32_t hostCount = 0;          // v0.18.101: the host's ActivateCount with this start
                           bool ranAsOften = false;        // v0.18.101: our own runs already reach the host's count
+                          uint32_t order = 0;             // v0.21.205: its number in WorldOrder
                           double streamAskedMs = 0;      // v0.18.15 (L6): we asked for its level (0 = not yet)
                           bool byPathTried = false;      // v0.18.15 (L9): looked up by its path once
                           double chainWaitUntilMs = 0;   // v0.21.90: an op we just started here leads to it; its chain gets this long

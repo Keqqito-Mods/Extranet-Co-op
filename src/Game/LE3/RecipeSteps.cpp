@@ -760,7 +760,24 @@ void RecipeSteps::Cover(const std::string& args) {
     double secs = 60;
     in >> how >> secs;
     how = Lower(how);
-    if (how != "here" && how != "nearest" && how != "exit") { Log("RecipeSteps: cover: usage `cover here|nearest|exit [seconds 60]`; not run: " + args); return; }
+    if (how == "aim") {   // v0.21.211 (me3-qa): hold the aim key's own input
+        UObject* in2 = eb.PC() ? Field<UObject*>(eb.PC(), PC_PlayerInput) : nullptr;
+        if (!in2 || !eb.IsA(in2, "BioPlayerInput")) { Log("RecipeSteps: cover aim: FAILED, no BioPlayerInput"); return; }
+        double hold = 2.0;
+        std::istringstream again(args);
+        std::string word;
+        again >> word >> hold;
+        if (!(hold > 0.0 && hold <= 60.0)) hold = 2.0;
+        m_aimUntilMs = EngineBridge::NowMs() + hold * 1000.0;
+        m_aimZoomed = false;
+        m_aimAction = 0;
+        Log("RecipeSteps: cover aim: held for " + std::to_string(static_cast<int>(hold * 1000.0)) + " ms");
+        return;
+    }
+    // v0.21.208 (me3-qa 004370, 004376: 'cover nearest' gave a standing slot both times): 'cover low' / 'cover standing' = the nearest of that type
+    const uint8_t slotType = how == "low" ? CoverType_MidLevel : how == "standing" ? CoverType_Standing : 0;
+    if (slotType) how = "nearest";
+    if (how != "here" && how != "nearest" && how != "exit") { Log("RecipeSteps: cover: usage `cover here|nearest|low|standing|exit [seconds 60]`; not run: " + args); return; }
     if (m_coverStep) Log("RecipeSteps: cover: replaces the cover step " + m_coverHow);
     m_coverStep = 0;
     m_coverHow = how;
@@ -793,6 +810,22 @@ void RecipeSteps::Cover(const std::string& args) {
     bool found = false;
     std::string bestName;
     int links = 0, slotsSeen = 0, callsFailed = 0, emptyLinks = 0, slotsTaken = 0;
+    // v0.21.212 (me3-qa 004408: 'cover low' walked to CoverLink_97 slot 0, and the game gave the standing CoverLink_96 slot 0, 9 units
+    // away): with a type asked, a slot that has one of another type within 60 units is left out
+    std::vector<FVector> otherType;
+    for (int32_t i = 0; slotType && linkCls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, linkCls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if ((eb.Location(static_cast<AActor*>(o)) - at).Size() > kCoverSearch + 1000.0f) continue;
+        auto& slots = Field<TArray<uint8_t>>(o, CoverLink_Slots);
+        for (int s = 0; slots.Data && s < std::min(slots.Count, 32); ++s) {
+            if (slots.Data[static_cast<size_t>(s) * CoverSlot_Stride + CoverSlot_CoverType] == slotType) continue;
+            Parms::CoverLinkGetSlotLocation g{};
+            g.SlotIdx = s;
+            if (!eb.Call(o, "GetSlotLocation", "CoverLink", &g)) break;
+            otherType.emplace_back(g.ReturnValue.X, g.ReturnValue.Y, g.ReturnValue.Z);
+        }
+    }
     // v0.21.40 (me3-qa 002011: the client picked the slot the host's Shepard stood in, and TryAcquireCover took it without
     // putting the pawn in cover): skip a slot another live pawn stands at. Puppets don't claim slots on the other screen, so
     // this goes by position, not by the slot's owner.
@@ -815,7 +848,9 @@ void RecipeSteps::Cover(const std::string& args) {
             g.SlotIdx = s;
             if (!eb.Call(o, "GetSlotLocation", "CoverLink", &g)) { ++callsFailed; break; }
             ++slotsSeen;
+            if (slotType && slots.Data && slots.Data[static_cast<size_t>(s) * CoverSlot_Stride + CoverSlot_CoverType] != slotType) continue;
             const FVector v(g.ReturnValue.X, g.ReturnValue.Y, g.ReturnValue.Z);
+            if (std::any_of(otherType.begin(), otherType.end(), [&](const FVector& q) { return (q - v).Size() < 60.0f; })) continue;
             const float d = (v - at).Size();
             if (d < anyBest) { anyBest = d; anyDz = v.Z - at.Z; anyName = eb.NameWithNumber(o) + " slot " + std::to_string(s) + " at " + Vec(v); }
             bool held = false;
@@ -838,6 +873,7 @@ void RecipeSteps::Cover(const std::string& args) {
     snprintf(line, sizeof(line), "RecipeSteps: cover nearest: %s at %s, %.0f units away (%d slot(s) skipped: another pawn there); walking there",
              bestName.c_str(), Vec(m_coverPoint).c_str(), best, slotsTaken);
     Log(line);
+    if (slotType) Log(std::string("RecipeSteps: cover nearest: only ") + (slotType == CoverType_MidLevel ? "low" : "standing") + " slots were looked at");
     if (best <= kCoverArrive) { m_coverStep = 2; return; }
     GoLeg leg;
     leg.point = m_coverPoint;
@@ -847,7 +883,26 @@ void RecipeSteps::Cover(const std::string& args) {
     if (!m_going) Log("COVER FAILED nearest: the walk didn't start");
 }
 
+void RecipeSteps::TickAim(double now) {   // v0.21.211
+    if (m_aimUntilMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    UObject* in = eb.PC() ? Field<UObject*>(eb.PC(), PC_PlayerInput) : nullptr;
+    const bool ok = me && in && eb.IsLiveObject(in) && eb.IsA(in, "BioPlayerInput");
+    const bool end = !ok || now >= m_aimUntilMs;
+    if (ok) {
+        Field<uint8_t>(in, BioPlayerInput_bWantsToZoom) = end ? 0 : 1;
+        UObject* w = Field<UObject*>(me, Pawn_Weapon);
+        if (w && eb.IsA(w, "SFXWeapon_NativeBase") && (Field<uint32_t>(w, SFXWeapon_Flags3BC) & SFXWeapon_bIsZoomed)) m_aimZoomed = true;
+        if (eb.IsA(me, "BioPawn")) if (const int a = Field<uint8_t>(me, BioPawn_CoverAction)) m_aimAction = a;
+    }
+    if (!end) return;
+    m_aimUntilMs = 0;
+    Log("COVER AIM DONE" + std::string(ok ? "" : " (no pawn or input)") + ": aimed " + (m_aimZoomed ? "1" : "0") + ", last cover action " + std::to_string(m_aimAction));
+}
+
 void RecipeSteps::TickCover(double now) {
+    TickAim(now);
     if (!m_coverStep) return;
     EngineBridge& eb = EngineBridge::Get();
     APawn* me = eb.PlayerPawn();
@@ -901,7 +956,7 @@ void RecipeSteps::TickCover(double now) {
 }
 
 void RecipeSteps::Tick() {
-    if (!m_waiting && !m_going && !m_shooting && !m_wheelStep && !m_coverStep) return;
+    if (!m_waiting && !m_going && !m_shooting && !m_wheelStep && !m_coverStep && m_aimUntilMs <= 0) return;   // v0.21.212: aim (004408)
     const double now = EngineBridge::NowMs();
     TickWait(now);
     TickGoto(now);

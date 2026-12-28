@@ -1808,6 +1808,8 @@ void BodyProbe::RunCommand(const std::string& line) {
     else if (cmd == "lookat") PuppetFx::Get().ProbeLookAt(arg);       // v0.10.0 item 6.6: "<tag> [still|restore]"
     else if (cmd == "coverinfo") PuppetFx::Get().ProbeCoverInfo(arg); // v0.10.2: "<tag> [seconds]" cover state + cover anim nodes
     else if (cmd == "reloadfx") PuppetFx::Get().ProbeReload(arg);     // v0.7.0: "<tag>"
+    else if (cmd == "copyguard") PuppetFx::Get().ProbeCopyGuard(arg); // v0.21.217: "on|off"
+    else if (cmd == "copyjam") PuppetFx::Get().ProbeCopyJam(arg);     // v0.21.215: "<tag> [raw]" (raw hangs the game on purpose)
     else if (cmd == "caminfo") ClientCamera::Get().ProbeInfo();       // v0.7.0: camera mode, hook/arm values, distance
     else if (cmd == "camset") ClientCamera::Get().ProbeSet(arg);      // v0.7.0: "<hookScale> <armScale> [hx hy hz [ax ay az]]", copy, restore
     else if (cmd == "camtrace") ClientCamera::Get().ProbeTrace(arg);  // v0.7.0: "[seconds]" per-frame yaw/dt
@@ -3060,6 +3062,8 @@ void BodyProbe::RunCommand(const std::string& line) {
         if (NetManager::Get().IsClient() || arg.empty()) { Log("BodyProbe: convreply refused (" + std::string(arg.empty() ? "no index" : "on a client: the host picks") + ")"); return; }
         WorldSync::Get().ProbeReply(std::atoi(arg.c_str()));
     }
+    else if (cmd == "convclick") WorldSync::Get().ProbeConvClick(Lower(arg));   // v0.21.220 (me3-qa): "investigate|return|<n>", host
+    else if (cmd == "voteraw") WorldSync::Get().ProbeVoteRaw(arg);              // v0.21.220: "<reply> [<conversation> <entry>]", client
     else if (cmd == "vote") WorldSync::Get().ProbeVote(std::atoi(arg.c_str()));   // v0.21.51 (me3-qa: V2150-1): Ctrl+n
     else if (cmd == "kfire") {
         if (NetManager::Get().IsActive() || arg.empty()) { Log("BodyProbe: kfire refused (session active or no filter)"); return; }

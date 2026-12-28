@@ -54,6 +54,11 @@ public:
     void OnSessionEnded();
     void OnOpActivated(UObject* op);          // from the detour (PortHooks), before the op runs
     void ProbeInfo();
+#if ME_GAME == 2
+    // v0.21.269 (F4308-1): starts a spawner here as if the host's start of it had come now; false (why) while that can't be or one is under way
+    bool CatchUpSpawner(UObject* op, std::string& why);
+    void HandleScenePace(const KismetOpSeekPacket& p);   // v0.21.270 (S1): where a cutscene of the host's is
+#endif
     std::vector<UObject*> FactoryOps() const;   // live SeqAct_ActorFactory ops of this world (R1.4 spawner ids)
     void SetForced(bool on) { m_forced = on; }
     // v0.19.11: a client watching the host's hub scene; v0.20.5: or about to (we let our squadmate go first)
@@ -67,11 +72,24 @@ public:
     // v0.19.83 (000785): a director cutscene of our own Kismet playing here (our copy of the host's scene runs on our chain)
     bool OurCinematicPlaying(std::string* name);
 #if ME_GAME == 1
+    // v0.21.381 (G13): the host's lift ride whose use was fired here; when the host's ride let its squad out, for a client that stood by him then
+    void NoteLiftRide(UObject* evt, const std::string& path);
+    double LiftOutMs() const { return m_lift.withHost ? m_lift.outMs : 0; }
+    void LiftDone() { m_lift.outMs = 0; }
     bool OurSceneNearEnd(const std::string& pkg, float withinS, std::string* name);   // v0.21.352 (E4053-1)
+    // v0.21.376 (me1-qa 004371): a cutscene of ours was seen playing in the last 0.6 s (its end's events may still be to come); which one plays
+    // now; whether that one still does
+    bool OurCinematicJustNow() const;
+    UObject* OurCinematicOp() { for (auto& o : m_ops) if (PlaysCinematic(o)) return o.op; return nullptr; }
+    bool StillPlays(UObject* op) { Op* o = op ? FindOp(op) : nullptr; return o && PlaysCinematic(*o); }
 #endif
     // v0.21.214 (ME2 client, me2-qa 003896): a cutscene of ours plays in the sequence whose scene or film ran here by itself before the
     // host's: the host's camera belongs to another moment of it. position: the matinee's own time
     bool OurSceneLeads(std::string* name, float* position);
+#if ME_GAME == 2
+    // v0.21.273 (F4378-1, client): a cutscene of ours that plays now was at some moment not level with the host's copy of it
+    bool OurSceneApart(std::string* name = nullptr, float* position = nullptr);
+#endif
     bool OurCinematicAt(std::string* name, float* position);   // any director cutscene playing here, with its time (log)
     // v0.19.137 (ME2): a matinee of ours still playing here whose output leads to `op`'s input (the host's op waits for it)
     bool OurPlayingMatineeFeeds(UObject* op, uint8_t input, std::string& name);
@@ -120,7 +138,21 @@ private:
     Op* FindOp(UObject* op);
     static UObject* InterpDataOf(UObject* interp);
     bool IsCinematic(Op& o);
+#if ME_GAME == 2
+    // v0.21.270 (S1): the cutscenes playing here now, and (client) where the host's are
+    struct Pace { UObject* op = nullptr; uint32_t hash = 0; std::string path; float rateWas = 1.0f, rateSet = 0; bool left = false, seen = false; double atMs = 0; bool apart = false; };
+    struct HostPace { float pos = 0, rate = 1; double atMs = 0; };
+    std::vector<Pace> m_paces;
+    std::unordered_map<uint32_t, HostPace> m_hostPace;
+    uint64_t m_paceEpoch = 0;
+    double m_paceSendMs = 0;
+    void ScenePaceTick(double now);
+    void ScenePaceStop();
+#endif
     void ScenePosTick(double now);   // S1, log only
+    bool PlaysCinematic(Op& o);      // v0.21.376
+    void PlayedTick(double now);
+    std::vector<std::pair<UObject*, double>> m_played;   // v0.21.376: our cutscenes and when each was last seen playing
     struct ScenePos { UObject* op = nullptr; std::string path; float pos = 0; };
     std::vector<ScenePos> m_scenePos;
     uint64_t m_scenePosEpoch = 0;
@@ -155,6 +187,10 @@ private:
                       // it, it asked, or it is near); checked once a second per player not yet in forMask
                       bool hub = false; uint8_t askedBy = 0; double evalMs[kMaxPlayers] = {}; };
     LiveTalk m_liveTalk;
+public:
+    // v0.21.278, for the vote: is the talk running here now for this player? ME1's hub talks go to some players only; true when not known
+    bool LiveTalkIsFor(uint8_t slot) const { return ME_GAME != 1 || !m_liveTalk.op || !m_liveTalk.hub || (m_liveTalk.forMask & (1u << slot)) != 0; }
+private:
     void NoteLiveTalk(UObject* op, uint8_t input, uint8_t forMask, uint8_t gotMask, double now);
     void HostLiveTalkTick(double now);
 #if ME_GAME == 1
@@ -163,6 +199,15 @@ private:
     // positions by matinee, and our late starts' ForceStartPosition, put back once the matinee plays
     struct LiveScene { UObject* op = nullptr; double atMs = 0; uint8_t gotMask = 0; double absentMs[kMaxPlayers] = {}, presentMs[kMaxPlayers] = {}; };
     LiveScene m_liveScene;
+    struct LiftRide { UObject* seq = nullptr; std::string prefix; uint64_t epoch = 0; double atMs = 0, outMs = 0; bool withHost = false;
+                      std::vector<std::pair<UObject*, int32_t>> runs; };   // its matinees and their run counts as the ride began
+    LiftRide m_lift;
+    double m_chunkSinceMs = 0, m_chunkScanMs = 0;   // v0.21.381 (G10)
+    std::unordered_map<UObject*, int32_t> m_chunkCounts;
+    void ChunkWaitTick(double now);
+    bool LiftKeeps(PendingStart& ps, double now, bool& drop);
+    double m_inWorldMs[kMaxPlayers] = {};       // v0.21.381: host: since when a player is in our world without a break, talk or not
+    void LiveTalkPresence(double now);
     double m_clientWorldMs[kMaxPlayers] = {};   // v0.21.293
     bool InOurWorld(uint8_t slot, double now, double& sinceMs);   // v0.21.293: transforms, or a new-world note not yet answered
     struct Seek { float pos = 0, rate = 1; double atMs = 0; };

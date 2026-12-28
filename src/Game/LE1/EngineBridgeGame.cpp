@@ -24,6 +24,7 @@
 #include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortHud.hpp"
+#include "PortBorrow.hpp"
 #include "PortCombat.hpp"
 #include "PortSquad.hpp"
 #include "StoreLE1.hpp"
@@ -338,6 +339,34 @@ void KeepStreamTriggers(UObject* trigger, APawn* pawn, bool touch) {
             " " + eb.FNameToString(eb.TagOf(pawn)) + " (its light follows it; no streaming, no stasis; " + std::to_string(s_logs + 1) + " so far)" + (ok ? "" : " (DoStasis FAILED)"));
     ++s_logs;
 }
+// v0.21.387 (E4460-1, me1-qa 004460): our squadmate is lent to a scene, so our copy of the host's Shepard is our PlayerController's pawn and streams for us.
+// A scene parks him at the world's origin and puts him back at its end; on the way our copy touched an elevator's streaming trigger far off: 4 s of
+// loading, the scene's own levels gone, its end never run here. In Cinematic such a touch counts only where the host's Shepard really is
+bool MisplacedSceneCopy(UObject* trigger, APawn* mirror, bool touch) {
+    EngineBridge& eb = EngineBridge::Get();
+    static std::vector<UObject*> s_skipped;
+    static uint64_t s_epoch = 0;
+    if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_skipped.clear(); }
+    const auto it = std::find(s_skipped.begin(), s_skipped.end(), trigger);
+    const bool paired = !touch && it != s_skipped.end();
+    if (it != s_skipped.end()) s_skipped.erase(it);
+    bool wrong = false;
+    const FVector at = eb.Location(mirror);
+    FVector host = at;
+    if (PortBorrow::Get().MineLent() && PortGame::IsCinematicMode(eb.CurrentGameMode()))
+        wrong = at.Size() < 500.0f || (PortSquad::Get().RecentPosition(0, host, 3000.0) && (at - host).Size() > 2000.0f);
+    if (!wrong && !paired) return false;
+    if (touch) s_skipped.push_back(trigger);
+    static int s_logs = 0;
+    if (s_logs < 40 || s_logs % 200 == 0) {
+        char b[200];
+        snprintf(b, sizeof b, " skipped: our copy of the host's Shepard is at (%.0f, %.0f, %.0f) in a scene, he at (%.0f, %.0f, %.0f)%s (%d so far)", at.X, at.Y, at.Z, host.X, host.Y, host.Z,
+                 paired ? "; its touch was skipped too" : "", s_logs + 1);
+        Log("EngineBridge: " + eb.NameWithNumber(trigger) + (touch ? "'s streaming touch" : "'s streaming untouch") + b);
+    }
+    ++s_logs;
+    return true;
+}
 bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void* parms) {
     if (!parms) return true;
     EngineBridge& eb = EngineBridge::Get();
@@ -366,6 +395,7 @@ bool StreamTouchAllowed(UObject* trigger, const Sdk::FNameRaw& fname, const void
         // streaming touches run (BioTriggerStream.Touch/UnTouch -> DoTouch/DoUntouch, SFXGame.txt #24337/#24341). While we play a
         // squadmate it still names our PC (CLAUDE.md), and the skip below stays: our streaming follows the squadmate then
         if (streamCls && eb.IsA(trigger, static_cast<const UClass*>(streamCls)) && eb.PlayerPawn() == mirror) {
+            if (MisplacedSceneCopy(trigger, mirror, fname.Index == s_touchName.load(std::memory_order_relaxed))) return false;   // v0.21.387
             static int s_ownViewLogs = 0;
             if (s_ownViewLogs < 40 || s_ownViewLogs % 200 == 0)
                 Log("EngineBridge: " + eb.NameWithNumber(trigger) + (fname.Index == s_touchName.load(std::memory_order_relaxed) ? "'s touch" : "'s untouch") +

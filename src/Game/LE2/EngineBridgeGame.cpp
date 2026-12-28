@@ -245,6 +245,49 @@ static bool SwapCopies(APawn* copy, const FVector& spot, const FVector& at) {
     return false;
 }
 
+// v0.21.275 (F4395-1, me2-qa 004395: our Garrus was sent the very spot our Shepard stood on; refused there and 50 and 120 units higher, he
+// stayed 1423 units away for good): when a party member stands on a squadmate's spot, the copy goes 80 units beside it, where the way
+// from the spot is free and there is a floor. Every later move tries the spot itself first. Two tries a second and copy
+static bool PlaceBeside(APawn* copy, const FVector& spot, const FVector& at) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsA(copy, "SFXPawn_Henchman")) return false;
+    static std::unordered_map<APawn*, double> s_tried;
+    const double now = EngineBridge::NowMs();
+    if (s_tried.size() > 64) s_tried.clear();
+    double& tried = s_tried[copy];
+    if (tried > 0 && now - tried < 500.0) return false;
+    tried = now;
+    APawn* on = nullptr;
+    for (APawn* p : eb.CollectPawns()) {
+        if (p == copy || !PortGame::IsPartyPawn(p) || (Field<uint32_t>(p, Actor_HiddenFlags) & Actor_bHidden)) continue;
+        const FVector d = eb.Location(p) - spot;
+        if (d.Size2D() < 75.0f && std::fabs(d.Z) < 120.0f) { on = p; break; }
+    }
+    UObject* pc = eb.PC();
+    if (!on || !pc) return false;
+    auto hits = [&](const FVector& a, const FVector& b) {
+        Parms::ActorTrace t{};
+        t.TraceStart = { a.X, a.Y, a.Z };
+        t.TraceEnd = { b.X, b.Y, b.Z };
+        t.bTraceActors = 0;
+        return !eb.Call(pc, "Trace", "Actor", &t) || t.ReturnValue != nullptr;
+    };
+    const double from = std::atan2(at.Y - spot.Y, at.X - spot.X);   // the side it comes from first, then alternating round
+    for (int i = 0; i < 8; ++i) {
+        const double a = from + ((i + 1) / 2) * ((i & 1) ? 1 : -1) * 0.7853981633974483;
+        const FVector side(spot.X + static_cast<float>(std::cos(a)) * 80.0f, spot.Y + static_cast<float>(std::sin(a)) * 80.0f, spot.Z);
+        if (hits(spot, side) || !hits(side, FVector(side.X, side.Y, side.Z - 250.0f))) continue;
+        for (float dz : { 0.0f, 50.0f }) {
+            Parms::SetLocation l{ { side.X, side.Y, side.Z + dz }, 0 };
+            if (!eb.Call(copy, "SetLocation", "Actor", &l) || !l.ReturnValue) continue;
+            static int s_logs = 0;
+            if (s_logs < 20 && ++s_logs) Log("Puppet: " + eb.NameWithNumber(copy) + ": " + eb.NameWithNumber(on) + " stands on its spot: placed 80 units beside it");
+            return true;
+        }
+    }
+    return false;
+}
+
 bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const FRotator& rot, const FVector& velIn) {
     if (!pawn) return false;
     FVector vel = velIn;
@@ -389,9 +432,10 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
                 if (Call(pawn, "SetLocation", "Actor", &l2) && l2.ReturnValue) { placed = true; up = dz; break; }
             }
         }
+        const bool beside = off > 100.0f && !swapped && !placed && PlaceBeside(pawn, pos, at);   // v0.21.275
         static std::unordered_map<APawn*, int> s_refusals;
         if (s_refusals.size() > 64) s_refusals.clear();
-        if (off > 100.0f && !swapped && s_refusals[pawn] < 5) {
+        if (off > 100.0f && !swapped && !beside && s_refusals[pawn] < 5) {
             ++s_refusals[pawn];
             char line[200];
             snprintf(line, sizeof line, ": SetLocation refused at (%.0f %.0f %.0f), %.0f units from where it stands: %s", pos.X, pos.Y, pos.Z, off,

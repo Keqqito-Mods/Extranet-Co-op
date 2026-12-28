@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "Core/Log.hpp"
 #include "Network/NetManager.hpp"
@@ -61,6 +62,88 @@ void RegisterShotSupport(const ShotSupport* support) { ShotSlot() = support; }
 
 using namespace Sdk;
 
+// v0.21.374 (C2, LESSONS_other_mod_2026-12-26): where shots land against the pawns on this screen, so a moving target's miss on
+// the other screen can be measured before the wire carries a target. Kinds: enemies' shots (against the party) and players' shots
+// (against everyone else), each as sent and as shown here. Diagnostic only.
+namespace {
+constexpr float kLandAtUnits = 60.0f, kLandBesideUnits = 250.0f, kLandHeight = 130.0f;
+enum LandKind { kLandEnemySent, kLandEnemyShown, kLandPlayerSent, kLandPlayerShown, kLandKinds };
+struct LandCounts { int at = 0, beside = 0, elsewhere = 0; double firstMs = 0, lastMs = 0; };
+LandCounts s_land[kLandKinds];
+
+// The living, shown pawns a shot of that kind can be meant for
+std::vector<APawn*> LandTargets(bool party) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<APawn*> out;
+    for (APawn* t : eb.CollectPawns()) {
+        if ((Field<uint32_t>(t, Actor_HiddenFlags) & Actor_bHidden) || PortGame::IsPartyPawn(t) != party || eb.IsDead(t)) continue;
+        out.push_back(t);
+    }
+    return out;
+}
+
+void NoteLand(LandKind kind, const std::vector<APawn*>& targets, const APawn* shooter, const FVector& hit) {
+    if (hit.SizeSquared() < 1.0f || targets.empty()) return;   // no hit point sent, or nobody to hit
+    EngineBridge& eb = EngineBridge::Get();
+    float best = 1.0e9f;
+    for (APawn* t : targets) {
+        if (t == shooter) continue;
+        const FVector d = eb.Location(t) - hit;
+        if (std::fabs(d.Z) > kLandHeight) continue;
+        best = std::min(best, std::sqrt(d.X * d.X + d.Y * d.Y));
+    }
+    LandCounts& c = s_land[kind];
+    c.lastMs = EngineBridge::NowMs();
+    if (c.firstMs <= 0) c.firstMs = c.lastMs;
+    if (best < kLandAtUnits) ++c.at;
+    else if (best < kLandBesideUnits) ++c.beside;
+    else ++c.elsewhere;
+}
+
+// C2 (ME1 528, ME2 522): the one of `targets` a shot of ours landed at or right beside, nullptr if none
+constexpr float kShotTargetUnits = 100.0f, kShotTargetMoved = 600.0f;
+APawn* ShotTarget(const std::vector<APawn*>& targets, const APawn* shooter, const FVector& hit) {
+    if (hit.SizeSquared() < 1.0f) return nullptr;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* best = nullptr;
+    float bestD = kShotTargetUnits;
+    for (APawn* t : targets) {
+        if (t == shooter) continue;
+        const FVector d = hit - eb.Location(t);
+        const float flat = std::sqrt(d.X * d.X + d.Y * d.Y);
+        if (std::fabs(d.Z) <= kLandHeight && flat < bestD) { bestD = flat; best = t; }
+    }
+    return best;
+}
+
+int s_movedShots = 0, s_noTargetHere = 0, s_tooFar = 0;
+// Where a received shot is shown: on our own copy of its target, or at the world point
+FVector ShownHit(const ShotFiredPacket& p) {
+    const FVector world(p.hitX, p.hitY, p.hitZ);
+    if (!p.targetNetID || std::abs(p.relX) > kShotRelMax || std::abs(p.relY) > kShotRelMax || std::abs(p.relZ) > kShotRelMax) return world;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* t = PortCombat::Get().PawnByNetId(p.targetNetID);
+    if (!t || !PortSquad::Get().IsLivePawn(t) || eb.IsPendingKill(t)) { ++s_noTargetHere; return world; }
+    const FVector on = eb.Location(t) + FVector(p.relX, p.relY, p.relZ);
+    if ((on - world).SizeSquared() > kShotTargetMoved * kShotTargetMoved) { ++s_tooFar; return world; }
+    ++s_movedShots;
+    return on;
+}
+
+void LandTick(double now) {
+    static const char* const kNames[kLandKinds] = { "enemies' shots as sent", "enemies' shots as shown here", "our shots as sent", "other players' shots as shown here" };
+    for (int k = 0; k < kLandKinds; ++k) {
+        LandCounts& c = s_land[k];
+        if (c.firstMs <= 0 || (now - c.lastMs < 10000.0 && now - c.firstMs < 60000.0)) continue;
+        Log(std::string("PortFx: shot ends, ") + kNames[k] + ": " + std::to_string(c.at) + " at a target (within 60), " + std::to_string(c.beside) +
+            " beside one (60 to 250), " + std::to_string(c.elsewhere) + " elsewhere" +
+            (k == kLandPlayerShown ? "; " + std::to_string(s_movedShots) + " put on our copy of their target, " + std::to_string(s_noTargetHere) + " whose target isn't here, " + std::to_string(s_tooFar) + " whose target is over 600 units off" : std::string()));
+        if (k == kLandPlayerShown) s_movedShots = s_noTargetHere = s_tooFar = 0;
+        c = LandCounts{};
+    }
+}
+}
+
 static constexpr double kHitFeelGapMs = 350.0;     // v0.19.115: at most one hit feedback per this (ME3's HitFlash gap)
 static constexpr double kShooterKeepMs = 1500.0;   // a shot that landed near us names its enemy for this long
 static constexpr float kNearUsUnits = 250.0f;      // a replayed hit point this close to our squadmate counts as at us
@@ -97,8 +180,11 @@ void PortFx::Initialize() {
             return;
         }
         APawn* pawn = PortSquad::Get().PawnForSlot(p.playerIndex);
-        if (pawn && pawn != PortSquad::Get().PossessedPawn() && pawn != EngineBridge::Get().PlayerPawn())
-            Replay(pawn, std::min<int>(p.shots, 8), FVector(p.hitX, p.hitY, p.hitZ));
+        if (pawn && pawn != PortSquad::Get().PossessedPawn() && pawn != EngineBridge::Get().PlayerPawn()) {
+            const FVector hit = ShownHit(p);   // C2
+            NoteLand(kLandPlayerShown, LandTargets(false), pawn, hit);   // v0.21.374
+            Replay(pawn, std::min<int>(p.shots, 8), hit);
+        }
     });
     net.RegisterHandler(PacketType::EnemyFire, [this](uint8_t, const uint8_t* d, size_t) {
         if (!NetManager::Get().IsClient() || !GameState::Get().Settings().showRemoteFiring.load()) return;
@@ -106,12 +192,13 @@ void PortFx::Initialize() {
         ++s_efc.packets;
         s_efc.lastPacketMs = EngineBridge::NowMs();
         EnemyFireCountTick(false);
+        const std::vector<APawn*> landTargets = LandTargets(true);   // v0.21.374
         for (uint8_t i = 0; i < p.count && i < kMaxEnemyFire; ++i) {
             const EnemyFireEntry& e = p.entries[i];
             if (!std::isfinite(e.hitX) || !std::isfinite(e.hitY) || !std::isfinite(e.hitZ)) continue;
             APawn* pawn = PortCombat::Get().PawnByNetId(e.netID);
             ++s_efc.entries;
-            if (pawn && PortSquad::Get().IsLivePawn(pawn)) { Replay(pawn, std::min<int>(e.shots, 8), FVector(e.hitX, e.hitY, e.hitZ)); ++s_efc.replayed; s_efc.shots += e.shots; }
+            if (pawn && PortSquad::Get().IsLivePawn(pawn)) { NoteLand(kLandEnemyShown, landTargets, pawn, FVector(e.hitX, e.hitY, e.hitZ)); Replay(pawn, std::min<int>(e.shots, 8), FVector(e.hitX, e.hitY, e.hitZ)); ++s_efc.replayed; s_efc.shots += e.shots; }
             else ++s_efc.noPawn;
             // v0.19.115 (O6): a shot that lands by our squadmate names who is shooting at us, for the hit feedback
             APawn* own = PortSquad::Get().PossessedPawn();
@@ -216,9 +303,17 @@ void PortFx::Tick() {
     if (!net.IsActive() || !eb.InGame()) return;
     const double now = EngineBridge::NowMs();
     StopIdle(now);
+    LandTick(now);   // v0.21.374
     SendOwnShots(now);
     if (net.IsHost()) HostEnemyFire(now);
     else EnemyFireCountTick(false, true);   // v0.21.298
+}
+
+// C2: who our latest shot landed at, and where on it, at the moment it fell
+void PortFx::NoteOwnTarget(APawn* shooter) {
+    APawn* t = ShotTarget(LandTargets(false), shooter, m_ownHit);
+    m_ownTargetId = t ? PortCombat::Get().NetIdOf(t) : 0;
+    m_ownRel = t ? m_ownHit - EngineBridge::Get().Location(t) : FVector();
 }
 
 // Our own pawn's shots (host: Shepard; client: the squadmate we control).
@@ -246,6 +341,7 @@ void PortFx::SendOwnShots(double now) {
             m_ownPending += added;
             FVector hit;
             m_ownHit = ss->aim && ss->aim(pawn, true, hit) ? hit : FVector();
+            NoteOwnTarget(pawn);   // C2
         }
         m_ownLastCount = count;
     } else {
@@ -255,6 +351,7 @@ void PortFx::SendOwnShots(double now) {
         if (count > m_ownLastCount && count - m_ownLastCount < 1000) {
             m_ownPending += count - m_ownLastCount;
             m_ownHit = Field<FVector>(pawn, Pawn_FlashLocation);
+            if (!ownVehicle) NoteOwnTarget(pawn);   // C2
         }
         m_ownLastCount = count;                     // WeaponStoppedFiring resets it to 0: that drop is the new baseline
     }
@@ -266,6 +363,14 @@ void PortFx::SendOwnShots(double now) {
     if (ownVehicle) p.shots |= kShotOwnVehicle;
     p.hitX = m_ownHit.X; p.hitY = m_ownHit.Y; p.hitZ = m_ownHit.Z;
     m_ownPending = 0;
+    if (!ownVehicle) {
+        APawn* t = m_ownTargetId ? PortCombat::Get().PawnByNetId(m_ownTargetId) : nullptr;
+        if (t && PortSquad::Get().IsLivePawn(t) && !eb.IsPendingKill(t)) {   // C2
+            p.targetNetID = m_ownTargetId;
+            p.relX = static_cast<int16_t>(m_ownRel.X); p.relY = static_cast<int16_t>(m_ownRel.Y); p.relZ = static_cast<int16_t>(m_ownRel.Z);
+        } else t = nullptr;
+        NoteLand(kLandPlayerSent, LandTargets(false), pawn, t ? eb.Location(t) + m_ownRel : m_ownHit);   // v0.21.374; C2: as it was when the shot fell
+    }
     if (net.IsHost()) net.Broadcast(CH_COMBAT, p, false);
     else net.SendToHost(CH_COMBAT, p, false);
     if (m_sendLogs < 4) {
@@ -372,6 +477,9 @@ void PortFx::HostEnemyFire(double now) {
     m_enemyCounts.swap(counts);
     m_enemyWeapons.swap(weapons);
     if (p.count) {
+        const std::vector<APawn*> landTargets = LandTargets(true);   // v0.21.374
+        for (uint8_t i = 0; i < p.count; ++i)
+            NoteLand(kLandEnemySent, landTargets, PortCombat::Get().PawnByNetId(p.entries[i].netID), FVector(p.entries[i].hitX, p.entries[i].hitY, p.entries[i].hitZ));
         NetManager::Get().Broadcast(CH_COMBAT, p, false);
         ++s_efc.packets;
         s_efc.entries += p.count;

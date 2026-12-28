@@ -16,6 +16,7 @@
 //     ran, or one it hasn't reached) had other names, so its triggers streamed other levels (ME3's Eva chase crash).
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -126,6 +127,19 @@ private:
     bool m_mirror = false;              // client: the host's camera is written over ours this frame
     bool m_ownLeads = false;            // v0.21.214 (ME2 client): our own copy of the scene runs ahead: our own camera
     FVector m_ownCamLoc;                // our own camera before the host's is written over it (log)
+#if ME_GAME == 1
+    // v0.21.375 (E4352-1): client: the host's camera of the last 4.5 s, and whether our own cutscene's camera is the picture
+    struct CamSample { FVector loc; FRotator rot; double ms = 0; };
+    std::deque<CamSample> m_camHist;
+    std::string m_ownScene;             // our own cutscene playing here (looked up 10 times a second)
+    double m_ownSceneMs = 0, m_ownHitMs = 0;
+    UObject* m_ownCamOp = nullptr;      // v0.21.376: the cutscene our camera belongs to while it is the picture (compared and looked up only)
+    int m_ownHits = 0;
+    bool m_ownCam = false;
+    FVector m_wroteLoc; bool m_wrote = false;   // the host's place we last wrote into our camera
+    bool OwnCameraFits(const FVector& loc, const FRotator& rot, double now);
+    void OwnCameraOff(const char* why);
+#endif
     void SceneTimeLog(double now);      // v0.21.214 (ME2): the playing cutscene's time, camera and actors on this screen
     double m_timeLogMs = 0;
     bool m_sceneHere = false;           // client: the host's scene counts here (its map, mission or hub watch)

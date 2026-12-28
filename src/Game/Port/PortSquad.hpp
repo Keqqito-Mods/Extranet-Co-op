@@ -80,10 +80,12 @@ public:
     void ProbeStatus();
     // PortBorrow: a slot's transforms change sender (its player <-> the host's story); client: our squadmate is ours again
     void ResetRemote(uint8_t slot);
+    double LastRemoteMs(uint8_t slot) const { return slot < kMaxPlayers ? m_remoteRecvMs[slot] : 0.0; }   // v0.21.272: when that slot's last position came; 0 = none since ResetRemote
     void EndLentPuppet(const char* why);
     // v0.20.5 (ME1 WORKLIST_2026-10-29 item 1): host: where that player's latest transform (its body's Shepard in ME1's
     // hubs, its squadmate elsewhere) puts it, if one came within `maxAgeMs`
     bool RecentPosition(uint8_t slot, FVector& out, double maxAgeMs) const;
+    bool RecentRotation(uint8_t slot, FRotator& out, double maxAgeMs) const;   // v0.21.374: the same sample's direction
 
     // Asks a streaming level loaded and shown (gives up on one our game hides again 6 times in 30 s); v0.20.9: public for PortCensus
     bool ShowLevel(const std::string& pkg, const std::string& why, double now);
@@ -106,6 +108,7 @@ private:
 #if ME_GAME == 1
     bool LevelLeaves(APawn* pawn) const;   // v0.21.360: its streaming level is to be unloaded or hidden
 public:
+    void ReleaseForSquadSwap();    // v0.21.381
     void ReleaseIfLevelLeaves();   // v0.21.360: client, after everything that streams levels
 private:
 #endif
@@ -154,6 +157,9 @@ private:
     bool m_haveVitals[kMaxPlayers] = {};
     bool m_loggedDown[kMaxPlayers] = {};
     PlayerVitalsEntry m_myVitals{};
+    void HoldShieldLead(double now);                    // v0.21.273 (F4377-1)
+    double m_myVitalsMs = 0, m_hostShieldRiseMs = 0;    // when the host's last numbers for us came, and when its shields last rose
+    int m_shieldLeadLogs = 0;
     uint32_t m_seq = 0;
     double m_lastSendMs = 0, m_lastRosterMs = 0, m_lastVitalsMs = 0, m_lastAvailMs = 0;
     bool m_rosterDirty = false;
@@ -243,6 +249,11 @@ private:
     int32_t m_preLendYaw = 0;
     bool m_preLendHostValid = false;      // ME2 v0.21.187: where the host's Shepard stood when we kept the spot
     FVector m_preLendHostPos;
+#if ME_GAME == 1   // v0.21.382: where our squadmate and the host's Shepard stood as a lend began in a mission
+    APawn* m_stoodPawn = nullptr;
+    uint64_t m_stoodEpoch = 0;
+    FVector m_stoodPos{}, m_stoodHostPos{};
+#endif
     bool m_lendGiveBack = false;          // ME2 v0.21.188: a hub lend/watch took our squadmate; the next possession is its give-back
     uint64_t m_lendGiveBackEpoch = 0;     // ... in this world only
     double m_giveBackWaitMs = 0.0;        // ME2 v0.21.189: since when a give-back waits for a floor beside the host (0 = not waiting)
@@ -251,6 +262,8 @@ private:
     APawn* m_preLendCheckPawn = nullptr;
     // v0.19.0: the host's special section (Hammerhead, Mako): its EGameModes number, 0 = none.
     uint8_t m_hostSpecialMode = 0;
+    bool m_ownJoker = false;     // v0.21.281 (ME2), client: our own game is in the attack (PortSave::JokerTick)
+    bool m_hostJoker = false;    // v0.21.280 (ME2): the host plays the Collectors' attack on the Normandy (Joker); the roster's hostSpecialMode 200
     double m_specialEndMs = 0;   // v0.21.278 (ME1, me1-qa 003369): when the host's special section ended here (client)
     // v0.21.282 (ME1, me1-qa 003419 vs 003390): the host's own squad is Shepard alone here (a hub zone; its squadmates stand as
     // hub bodies). Host: computed with the roster; client: from the roster's inMission bit 0x2, and since when.
@@ -276,6 +289,11 @@ private:
     int m_weaponLogs = 0;
 public:
     uint8_t HostSpecialMode() const { return m_hostSpecialMode; }
+    void SetOwnJoker(bool on) { m_ownJoker = on; }
+    bool HostPlaysJoker() const { return m_hostJoker; }   // v0.21.281 (ME2)
+#if ME_GAME == 2
+    static bool JokerLevelShown();                        // our own game shows the attack on the Normandy
+#endif
 };
 
 } // namespace ME3Coop

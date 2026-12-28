@@ -183,8 +183,14 @@ private:
     int m_cmpLogs = 0;
     int32_t m_voteResRef = 0, m_voteEntry = -1;
     double m_voteStartMs = 0;
+    uint8_t m_voteWaitMask = 0;      // host, v0.21.280: the vote is open and has no votes: the players in the scene (bit = slot)
+    double m_voteLevelMs = -1e9;     // host, v0.21.280: when the wheel last changed only its level (ME1's Investigate submenu)
+    double m_levelSeenMs = -1e9;     // client: when we saw it
+    double m_voteLateStartMs = -1;   // v0.21.278: the m_voteStartMs of the vote whose "stays open" line is written
+    double m_voteGraceMs = -1;       // v0.21.278: the time was up and a vote was in, since then (-1: not yet)
     bool m_voteDone = false;
     bool m_voteNoResult = false; int32_t m_voteReopenRes = 0, m_voteReopenEntry = -1;   // v0.21.292
+    UObject* m_wheelSeenConv = nullptr; int32_t m_wheelSeenEntry = -1; double m_wheelSeenMs = 0;   // v0.21.384: the same without waiting for a pick
     UObject* m_wheelUpConv = nullptr; int32_t m_wheelUpEntry = -1; double m_wheelUpMs = 0;   // v0.21.293: when our wheel came up
     bool m_voteUnwatched = false;   // v0.20.31 (ME1): this wheel's hub talk went to no player: no vote
     bool m_voteDeciding = false;    // v0.20.32 (ME1): a hub wheel waits for PortScenes to decide who watches

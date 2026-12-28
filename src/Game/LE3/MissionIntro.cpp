@@ -90,6 +90,7 @@ void MissionIntro::Tick() {
     const double now = EngineBridge::NowMs();
     HoldTick(now);
     HostIntroTick(now);                        // v0.14.0 (stage 9 F3)
+    ArrivalHoldTick(now);                      // v0.21.203 (S4): after HostIntroTick (it clears the line) and WorldSync's pause release
     ClientIntroTick(now);
     LoadoutTick(now);                          // v0.18.3 (P9): after ClientIntroTick (it resets the cover each tick)
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_seenGui = nullptr; }
@@ -342,6 +343,7 @@ const char* ProgressName(uint8_t p) {
     case IntroProgress::Loading: return "loading";
     case IntroProgress::AtSquadScreen: return "at squad selection";
     case IntroProgress::Launched: return "launched";
+    case IntroProgress::InMission: return "in the mission";
     default: return "joins after the intro";
     }
 }
@@ -652,7 +654,53 @@ void MissionIntro::HostIntroTick(double now) {
         }
         return;
     }
-    if (m_host == HostState::Launched && (worldChanged || now - m_hostSinceMs > 120000.0)) m_host = HostState::Idle;
+    if (m_host == HostState::Launched && (worldChanged || now - m_hostSinceMs > 120000.0)) {
+        m_host = HostState::Idle;
+        if (worldChanged) BeginArrivalHold(now);   // v0.21.203
+    }
+}
+
+std::string MissionIntro::ArrivalWaitsFor() const {
+    std::string who;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s)
+        if (NetManager::Get().IsSlotReady(s) && m_reported[s] && m_progress[s] == IntroProgress::Launched)
+            who += (who.empty() ? "" : ", ") + SquadManager::Get().PlayerName(s);
+    return who;
+}
+
+void MissionIntro::BeginArrivalHold(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string who = ArrivalWaitsFor();
+    if (!eb.InMission() || who.empty()) {
+        Log("MissionIntro: no wait at the start of " + eb.MapName() + " (" + (who.empty() ? "nobody who launched with us is still loading" : "not a mission") + ")");
+        return;
+    }
+    m_arrivalSinceMs = now;
+    m_arrivalEpoch = eb.WorldEpoch();
+    Log("MissionIntro: " + eb.MapName() + " waits at its first frame for " + who + " (" + std::to_string(static_cast<int>(kArrivalHoldMs / 1000)) +
+        " s at most); black screen " + (WorldSync::Get().BlackScreenShown() ? "up" : "down"));
+}
+
+void MissionIntro::ArrivalHoldTick(double now) {
+    if (m_arrivalSinceMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    UObject* wi = eb.WorldInfo();
+    if (eb.WorldEpoch() != m_arrivalEpoch || !wi) { m_arrivalSinceMs = 0; return; }   // that world is gone, its flag with it
+    uint32_t& flags = Field<uint32_t>(wi, WorldInfo_Flags7C0);
+    const std::string who = net.IsHost() ? ArrivalWaitsFor() : std::string();
+    const double held = now - m_arrivalSinceMs;
+    if (who.empty() || held >= kArrivalHoldMs) {
+        flags &= ~WorldInfo_bPlayersOnly;
+        m_arrivalSinceMs = 0;
+        m_line.clear();
+        Log("MissionIntro: the mission starts after " + std::to_string(static_cast<int>(held)) + " ms (" +
+            (who.empty() ? "nobody is still loading" : "the limit; still loading: " + who) + "); black screen " +
+            (WorldSync::Get().BlackScreenShown() ? "up" : "down"));
+        return;
+    }
+    flags |= WorldInfo_bPlayersOnly;           // every tick: a new GRI makes KeepWorldRunning release it
+    m_line = "Waiting for " + who + " to finish loading...";
 }
 
 void MissionIntro::SendProgress(uint8_t progress) {
@@ -778,6 +826,7 @@ void MissionIntro::ClientIntroTick(double now) {
     if (eb.WorldEpoch() != m_clientEpoch && eb.InMission()) {
         ArmLoadoutWatch(now, 180000.0, "in the mission through the intro");   // v0.18.3 (P9): the mission's start opens it
         Log("MissionIntro: in " + eb.MapName() + " through the intro");
+        SendProgress(IntroProgress::InMission);   // v0.21.203 (S4): the host's mission may wait for this
         m_client = ClientState::Idle;
         m_haveParty = false;
         m_line.clear();

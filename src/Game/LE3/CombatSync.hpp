@@ -212,13 +212,25 @@ private:
         double unmatchedSince = 0;                       // v0.7.0: no local pawn with this id
         bool ragdoll = false;                            // v0.7.0 item 20: host enemy is in PHYS_RigidBody
         bool hidden = false;                             // v0.21.139: hidden on the host (EnemyFlags::Hidden)
+        bool crouched = false;                           // v0.21.212: crouched on the host (kEnemyCrouched)
+        double crouchOffMs = 0, crouchTryMs = 0;         // since when our copy's crouch differs; the next try
         double hiddenHereMs = 0;                         // v0.21.139: since when ours is hidden while the host's is shown
         bool ragdolledByUs = false;                      // we called InitRagdoll on our copy to match
+        double refusedSinceMs = 0;                       // v0.21.204: since when our copy is refused the host's spot
         float fxHealth = -1, fxShields = -1;             // v0.18.8b (22c C1): the host's numbers when we last played a hit
         double hitFxMs = 0;
     };
     void PlayHostHit(APawn* pawn, RemoteEnemy& r, double now);   // v0.18.8b (22c C1)
     int m_hitFxLogs = 0;
+    // v0.21.212 (protocol 466): EnemySnapshotEntry.flags bit 6, which only ME3 sends
+    static constexpr uint8_t kEnemyCrouched = 1 << 6;
+    static_assert((kEnemyCrouched & (EnemyFlags::Dead | EnemyFlags::Hidden | EnemyFlags::Ragdoll | EnemyFlags::Min1Health | EnemyFlags::Hostile |
+                                     EnemyFlags::PlotProtected)) == 0, "a bit of its own");
+    void CopyCrouch(uint32_t id, APawn* pawn, RemoteEnemy& r, double now);
+    int m_copyCrouchLogs = 0;
+    // v0.21.204: a copy refused the host's spot for 1 s, more than 100 units off, is put there
+    void CopyMoveRefused(uint32_t id, APawn* pawn, RemoteEnemy& r, const FVector& want, bool moved, double now);
+    int m_refusedLogs = 0;
     std::unordered_map<uint32_t, RemoteEnemy> m_remote;
     std::unordered_map<uint32_t, int32_t> m_enemyShotCount;   // v0.17.0 (P3.3, host): last ShotCount per enemy id
     uint32_t m_latestSnapshotSeq = 0;

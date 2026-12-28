@@ -48,9 +48,12 @@ private:
     PortBorrow() = default;
     struct Lend {
         bool active = false;
+        double blackMs = 0;         // v0.21.277: when the host's screen was last black since clearSinceMs (0 = not)
         double sinceMs = 0, clearSinceMs = 0, freshUseMs = 0, quietUntilMs = 0, forcedUntilMs = 0, candidateSinceMs = 0;
         std::string reason, candidate, lastUse;
         bool candidateScene = false;
+        double downSinceMs = 0;   // v0.21.274 (F4382-1): down while lent, with the host in no scene, since then
+        bool afterScene = false;  // v0.21.272: the last use was a scene or the talk itself, so the return needs no long wait
         int32_t talkResRef = 0;   // v0.21.287: the host's hub talk this lend came from (0 none); kept until that talk ends
     };
     std::string StoryUseOf(APawn* pawn, bool withScene, bool* sceneOnly, bool detailed, std::string* ignored) const;
@@ -62,7 +65,15 @@ private:
     void HandleStoryBorrow(const StoryBorrowPacket& p);
     void HandleTakeBack(uint8_t slot);
 
+    // v0.21.272 (DECISIONS 27 Dec): host: a lent squadmate takes no damage, until its player's own position comes again after the return
+    struct Guard { APawn* pawn = nullptr; bool on = false; double returnedMs = 0, controlMs = 0, retryMs = 0; };
+    void GuardTick(double now);
+    void GuardOff(uint8_t slot, const char* why);
+
     Lend m_lend[kMaxPlayers];
+    Guard m_guard[kMaxPlayers];
+    double m_returnedMs[kMaxPlayers] = {};           // v0.21.272: the last return after a scene (a new use soon after lends at once)
+    int m_pauseLogs = 0;
     uint64_t m_epoch = 0;
     double m_nextCheckMs = 0, m_lentSendMs = 0;
     double m_hostUseMs = -1e9;                       // the host's last Use press (H1: "about to talk" needs one)

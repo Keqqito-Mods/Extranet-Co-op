@@ -3507,7 +3507,37 @@ void FireBlockLE2::Tick() {
 }
 
 namespace PortGame {
-void ProbeTick() { Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+// v0.21.272 (DECISIONS 27 Dec): SFXGame's ReduceDamage makes a hit 0 while AActor.bCanBeDamaged is off (SFXGame.txt 129338), shields included. A custom
+// action's end, a damage immunity's end and SFXSeqAct_PreventDamage write the flag too, so it is kept off every tick and put back as they last left it
+namespace {
+struct NoDamage { APawn* pawn; uint64_t epoch; bool had; };
+std::vector<NoDamage> s_noDamage;
+void NoDamageTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    for (size_t i = 0; i < s_noDamage.size();) {
+        NoDamage& n = s_noDamage[i];
+        if (n.epoch != eb.WorldEpoch() || !eb.IsLiveObject(n.pawn) || eb.IsPendingKill(n.pawn)) { s_noDamage.erase(s_noDamage.begin() + static_cast<std::ptrdiff_t>(i)); continue; }
+        uint32_t& f = Field<uint32_t>(n.pawn, Actor_Flags27C);
+        if (f & Actor_bCanBeDamaged) { n.had = true; f &= ~Actor_bCanBeDamaged; }
+        ++i;
+    }
+}
+}
+bool SetNoDamage(APawn* pawn, bool on) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn) || !eb.IsA(pawn, "Pawn")) return false;
+    NoDamageTick();   // forgets another world's
+    const auto it = std::find_if(s_noDamage.begin(), s_noDamage.end(), [&](const NoDamage& n) { return n.pawn == pawn; });
+    if (on == (it != s_noDamage.end())) return false;
+    if (on) { s_noDamage.push_back({ pawn, eb.WorldEpoch(), false }); NoDamageTick(); }
+    else {
+        const bool had = it->had;
+        s_noDamage.erase(it);
+        if (had) Field<uint32_t>(pawn, Actor_Flags27C) |= Actor_bCanBeDamaged;
+    }
+    return true;
+}
+void ProbeTick() { NoDamageTick(); Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

@@ -121,6 +121,9 @@ void PortKismet::Initialize() {
 void PortKismet::OnSessionEnded() {
     if (m_epoch == EngineBridge::Get().WorldEpoch()) {
         TouchBlock(false); HubRestore("the session ended"); LockerBlockTick(false); HostOnlyBlockTick(false);
+#if ME_GAME == 1
+        AwayUseTick(false);   // v0.21.385
+#endif
         int restored = 0;   // v0.20.87: the touches we slowed
         for (auto& e : m_events)
             if (e.savedRetrigger >= 0.0f && e.evt && Alive(e)) { Field<float>(e.evt, SeqEvent_ReTriggerDelay) = e.savedRetrigger; e.savedRetrigger = -1.0f; ++restored; }
@@ -131,6 +134,9 @@ void PortKismet::OnSessionEnded() {
     m_noSquadSinceMs = 0; m_noSquadStage = 0;
 #endif
     m_hostAsks.clear();
+#if ME_GAME == 1
+    m_heldUses.clear();
+#endif
     m_hostBusy.clear();
     m_hubPrompt = HubPromptState{};
     m_hubWaiting = false;
@@ -150,12 +156,16 @@ void PortKismet::ResetWorld() {
     m_shutGates.clear();
 #endif
     m_hostAsks.clear();
+#if ME_GAME == 1
+    m_heldUses.clear();
+#endif
     m_hostBusy.clear();
     m_cursor = 0;
     m_fullPass = false;
     m_logged = m_problemLogs = m_dupLogs = 0;
     m_dupSaid.clear();
     m_dupRan.clear();
+    m_answers.clear();
     m_touchBlocked = 0;
     m_hubBlockedCount = m_hubLogs = m_hubPressLogs = 0;   // v0.19.12: the old world's events are gone with it
     m_lockerBlocked = 0;
@@ -449,6 +459,33 @@ static bool QuasarOrigin(UObject* evt) {
     return tag.find("quasar") != std::string::npos;
 }
 
+// v0.21.381 (ME1, G8 of the user's session of 27 Dec: the host read a sign on the Citadel and its text came up on the client): a placeable's use
+// that leads to nothing but messages (BIOA_STA60_00_DSG SignPosts: ArtPlaceableUsed_12 -> ShowMessage_0, no more) is its reader's own.
+static bool SignUse(UObject* evt) {
+#if ME_GAME == 1
+    EngineBridge& eb = EngineBridge::Get();
+    if (!evt || !eb.IsLiveObject(evt) || !eb.IsA(evt, "BioSeqEvt_ArtPlaceableUsed")) return false;
+    auto linked = [&](UObject* op, std::vector<UObject*>& to) {
+        auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+        for (int i = 0; outs.Data && i < outs.Count && i < 16; ++i) {
+            auto& t = Field<TArray<uint8_t>>(outs.Data + static_cast<size_t>(i) * SeqOutputLink_Stride, SeqOutputLink_Links);
+            for (int k = 0; t.Data && k < t.Count && k < 16; ++k)
+                if (UObject* n = Field<UObject*>(t.Data + static_cast<size_t>(k) * SeqOutputInputLink_Stride, SeqOutputInputLink_LinkedOp)) to.push_back(n);
+        }
+    };
+    std::vector<UObject*> first, more;
+    linked(evt, first);
+    for (UObject* op : first) {
+        if (!eb.IsLiveObject(op) || !eb.IsA(op, "BioSeqAct_ShowMessage")) return false;
+        linked(op, more);
+    }
+    return !first.empty() && more.empty();
+#else
+    (void)evt;
+    return false;
+#endif
+}
+
 // v0.21.24 (ME2, E1 of the 26 Nov people session; see PersonalOf): walks the use's chain six steps (into sub-sequences and remote
 // events, HubChainNext). A message shown (BioSeqAct_ShowMessage: a datapad, a note, a clue) keeps it the reader's; else the first
 // story op found (dump scan: the Collector ship's console reaches its talk only through SeqAct_ActivateRemoteEvent) makes it the host's.
@@ -505,6 +542,7 @@ const std::string& PortKismet::PersonalOf(Entry& e) {
                                     "choicegui", "choice_gui" };
     static const char* kNameWords[] = { "choicegui", "choice_gui" };
     EngineBridge& eb = EngineBridge::Get();
+    if (SignUse(e.evt)) { e.personal = "a sign or note"; return e.personal; }   // v0.21.381
     // v0.19.36 (me2-qa 000531): a point of interest (ME2's datapads and clues, SFXPointOfInterest) is the reader's own (user
     // decision 1 Nov, docs/COORDINATOR/DECISIONS.md). v0.19.30 sorted it so only on the hub path, but an ME2 hub with the squad
     // out counts as a mission (InMission), so the client's use went to the host, which played the note too. ME1 has no such class.
@@ -672,7 +710,7 @@ void PortKismet::HostPoll(double now, bool hubJustBegan) {
         e.lastCount = std::max(c, e.pendingCount);
         e.pendingSinceMs = 0;
         Snapshot(e);
-        std::string personal = (e.isUsed || QuasarOrigin(e.evt)) ? PersonalOf(e) : std::string();   // v0.21.52: Quasar
+        std::string personal = (e.isUsed || QuasarOrigin(e.evt) || SignUse(e.evt)) ? PersonalOf(e) : std::string();   // v0.21.52: Quasar
         // v0.21.24 (ME2): the host's own use of a story point of interest stays unsent, as before: its clients follow its scene's ops
         // (PortScenes) and talk (PortTalk); only a client's use of one now goes to the host
         if (personal.empty() && !e.poiStory.empty()) personal = "point of interest (the host's story)";
@@ -854,6 +892,10 @@ void PortKismet::ClientReportUses(double now) {
     const bool send = net.IsHandshaken() && eb.InMission() && PortWorld::Get().SameMapAsHost();
     {   // v0.19.107: once a second
         static double s_lockerMs = 0;
+#if ME_GAME == 1
+        static double s_awayMs = 0;
+        if (now - s_awayMs > 250.0) { s_awayMs = now; AwayUseTick(send); }   // v0.21.385
+#endif
         if (now - s_lockerMs > 1000.0) { s_lockerMs = now; LockerBlockTick(net.IsHandshaken()); HostOnlyBlockTick(net.IsHandshaken()); LeaveWorldCheck(); }
     }
     for (auto& e : m_events) {
@@ -968,11 +1010,15 @@ void PortKismet::ClientNoSquadTick(double now) {
 bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now, const std::vector<std::string>& waiting) {
     EngineBridge& eb = EngineBridge::Get();
     if (now - pd.firstMs > 8000.0) return false;
+    // v0.21.377 (004383): a waiting event that ran here a moment ago: its level's answer runs a frame or more later
+    auto answers = [&](const std::string& pkg) {
+        return std::any_of(m_answers.begin(), m_answers.end(), [&](const std::pair<std::string, double>& a) { return now - a.second <= 500.0 && (pkg.empty() || a.first == pkg); });
+    };
     if (pd.raisers < 0) {
         pd.raisers = 0;
         UClass* act = eb.FindClass("SeqAct_ActivateRemoteEvent");
         TArray<UObject*>* objs = eb.GObjects();
-        if (act && eb.IsA(e.evt, "SeqEvent_RemoteEvent") && PortScenes::Get().OurCinematicPlaying(nullptr)) {
+        if (act && eb.IsA(e.evt, "SeqEvent_RemoteEvent") && (!waiting.empty() || answers("") || PortScenes::Get().OurCinematicPlaying(nullptr) || PortScenes::Get().OurCinematicJustNow())) {   // v0.21.373: or one waits (004316); .376: or one just ended
             const uint64_t name = Field<uint64_t>(e.evt, SeqEvtRemote_EventName);
             ClassScan raisers(act);   // v0.21.364
             for (int i = 0; objs && objs->Data && i < objs->Count && !pd.raisers; ++i) {
@@ -981,7 +1027,7 @@ bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now, const std::
                 const std::string path = eb.FullPath(o, 12);
                 const std::string pkg = path.substr(0, path.find('.'));
                 if (PortScenes::Get().OurSceneNearEnd(pkg, 5.0f, nullptr)) pd.raisers = 1;
-                else if (std::find(waiting.begin(), waiting.end(), pkg) != waiting.end()) pd.raisers = 2;
+                else if (std::find(waiting.begin(), waiting.end(), pkg) != waiting.end() || answers(pkg)) pd.raisers = 2;
                 else continue;
                 pd.raiserPkg = pkg;
             }
@@ -989,8 +1035,14 @@ bool PortKismet::SceneRaisesIt(Entry& e, PendingEvt& pd, double now, const std::
     }
     if (!pd.raisers) return false;
     if (pd.raisers == 2) {
-        if (std::find(waiting.begin(), waiting.end(), pd.raiserPkg) != waiting.end()) {
-            if (pd.sceneMs <= 0 && m_problemLogs < kMaxProblemLogs) {
+        if (std::find(waiting.begin(), waiting.end(), pd.raiserPkg) != waiting.end() || (pd.sceneMs <= 0 && answers(pd.raiserPkg))) {
+            if (std::find(waiting.begin(), waiting.end(), pd.raiserPkg) == waiting.end()) {
+                double ranMs = 0;
+                for (const auto& a : m_answers) if (a.first == pd.raiserPkg) ranMs = std::max(ranMs, a.second);
+                static int s_answerLogs = 0;
+                if (s_answerLogs < 20 && ++s_answerLogs)
+                    Log("PortKismet: host event " + e.path + " waits for our own: the event of " + pd.raiserPkg + " that raises it ran here " + std::to_string(static_cast<int>(now - ranMs)) + " ms ago (until v0.21.376 it was fired here, and ran twice)");
+            } else if (pd.sceneMs <= 0 && m_problemLogs < kMaxProblemLogs) {
                 ++m_problemLogs;
                 Log("PortKismet: host event " + e.path + " waits: " + pd.raiserPkg + " raises it once its own waiting event has run here");
             }
@@ -1074,9 +1126,15 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
                 Log("PortKismet: host event " + path + " (count " + std::to_string(pd.pkt.triggerCount) + "): ours is at " +
                     std::to_string(Field<int32_t>(e->evt, SeqEvent_TriggerCount)) + " already, not fired again");
             }
+#if ME_GAME == 1
+            if (pd.sceneMs > 0) {   // v0.21.377: it waited for our own scene
+                m_answers.erase(std::remove_if(m_answers.begin(), m_answers.end(), [&](const std::pair<std::string, double>& a) { return now - a.second > 500.0; }), m_answers.end());
+                m_answers.push_back({ path.substr(0, path.find('.')), now });
+            }
+#endif
             continue;
         }
-        if ((e->isUsed || QuasarOrigin(e->evt)) && !PersonalOf(*e).empty()) {                // never the host's screens
+        if ((e->isUsed || QuasarOrigin(e->evt) || SignUse(e->evt)) && !PersonalOf(*e).empty()) {                // never the host's screens
             if (!e->isUsed && m_logged < kMaxLogged) { ++m_logged; Log("PortKismet: host event " + path + ": a personal screen (" + e->personal + "), not fired here"); }
             continue;
         }
@@ -1097,6 +1155,9 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
             if (m_logged < kMaxLogged) { ++m_logged; Log("PortKismet: host event " + path + ": which output ran isn't known, not run here"); }
             continue;
         }
+#if ME_GAME == 1
+        if (IsElevatorUse(*e)) PortScenes::Get().NoteLiftRide(e->evt, e->path);   // v0.21.381, before our own ride begins
+#endif
         if (Activate(*e, pd.pkt.outputMask, std::string(pd.pkt.originator), nullptr, "host")) continue;
         if (++pd.tries < 3) { pd.nextTryMs = now + kRetryMs; keep.push_back(pd); }
         else if (!e->isTouch) ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);   // the host's game ran it: so do its outputs
@@ -1214,6 +1275,9 @@ bool PortKismet::Activate(Entry& e, uint32_t mask, const std::string& originator
     if (e.savedWho >= 0) Field<uint8_t>(e.evt, SeqEvent_WhoTriggers) = static_cast<uint8_t>(e.savedWho);   // a blocked touch fires for the host
     uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
     const bool wasEnabled = (flags & SeqEvent_bEnabled) != 0;
+#if ME_GAME == 1
+    if (e.awayHeld) { e.awayHeld = false; flags |= SeqEvent_bEnabled; }   // v0.21.385: the host used it; the next tick decides again
+#endif
     if (e.hostOnlyBlocked) flags |= SeqEvent_bEnabled;   // v0.20.75: we switched it off; the host's fire runs it
     // v0.21.367 (me3-qa 004252, E4252-1: a door's 'locked' message on a client, though the host's event ran 'unlocked' only): ME1's
     // CheckActivate never gets our ActivateIndices (its wrapper reads the list with a null result, and execNativeParm then returns before it
@@ -1610,17 +1674,44 @@ void PortKismet::HostRetryAsks(double now) {
         HandleUseRequest(a.slot, a.pkt);
         m_busyFirstMs = 0;
     }
+#if ME_GAME == 1
+    // v0.21.383 (004436): the level of a use we showed for a player stays shown while a talk runs here (10 min at most) and 3 s after
+    for (auto it = m_heldUses.begin(); it != m_heldUses.end();) {
+        if (it->untilMs > now && it->untilMs < now + 3000.0 && now - it->startMs < 600000.0 && EngineBridge::Get().CurrentGameMode() == 5) it->untilMs = now + 3000.0;
+        if (now >= it->untilMs) {
+            Log("PortKismet: " + it->pkg + " needn't stay shown any more (" + it->why + ", " + std::to_string(static_cast<int>((now - it->startMs) / 1000.0)) + " s)");
+            it = m_heldUses.erase(it);
+            continue;
+        }
+        PortCombat::Get().HoldRoom(it->pkg, it->why, now);
+        if (const size_t n = it->pkg.size(); n > 4 && _stricmp(it->pkg.c_str() + n - 4, "_DSG") == 0)
+            PortCombat::Get().HoldRoom(it->pkg.substr(0, n - 4) + "_LAY", it->why, now);
+        ++it;
+    }
+#endif
     if (m_hostAsks.empty() || now < m_hostAskNextMs) return;
     m_hostAskNextMs = now + kRetryMs;
     std::vector<PendingAsk> due, keep;
     for (PendingAsk& a : m_hostAsks) {
-        if (StreamingLevelHidden(a.pkt.path)) { a.visibleMs = 0; keep.push_back(a); continue; }
+        if (StreamingLevelHidden(a.pkt.path)) {
+            a.visibleMs = 0;
+            if (a.showUntilMs > 0) {   // v0.21.382
+                const std::string path = a.pkt.path;
+                if (now >= a.showUntilMs) { Log("PortKismet: Player " + std::to_string(a.slot + 1) + "'s own fire of " + path + ": its level didn't come here in time; dropped"); continue; }
+                PortSquad::Get().ShowLevel(path.substr(0, path.find('.')), "Player " + std::to_string(a.slot + 1) + " used something in it", now);
+            }
+            keep.push_back(a);
+            continue;
+        }
         if (a.visibleMs <= 0) a.visibleMs = now;
         (now - a.visibleMs >= kAskSettleMs ? due : keep).push_back(a);
     }
     m_hostAsks.swap(keep);
     for (const PendingAsk& a : due) {
         Log("PortKismet: Player " + std::to_string(a.slot + 1) + "'s own fire of " + std::string(a.pkt.path) + ": its level is shown here now");
+#if ME_GAME == 1
+        for (HeldUse& h : m_heldUses) if (std::string(a.pkt.path).rfind(h.pkg + ".", 0) == 0) h.untilMs = now + 8000.0;   // time for its talk to begin
+#endif
         HostOwnFire(a.slot, a.pkt);
     }
 }
@@ -1636,6 +1727,19 @@ void PortKismet::HostOwnFire(uint8_t slot, const KismetUseRequestPacket& p) {
         Log("PortKismet: " + who + "'s own fire of " + path + ": its level isn't shown here yet; it waits until it is");
         return;
     }
+#if ME_GAME == 1
+    if (AwayPathDue(path) && StreamingLevelHidden(path)) {
+        Log("PortKismet: " + who + "'s own fire of " + path + ": it waits for us and its level isn't shown here, we are too far away; not fired here");
+        return;
+    }
+    if (e && e->evt && AwayRow(*e) >= 0) {   // v0.21.385 (E4441-1): the client holds it already; this is for a press on its way as we walked off
+        APawn* shep = PortSquad::Get().LocalShepard();
+        if (AwayUseWaits(*e, shep != nullptr, shep ? eb.Location(shep) : FVector())) {
+            Log("PortKismet: " + who + "'s own fire of " + path + ": it waits for us; not fired here");
+            return;
+        }
+    }
+#endif
     if (!e || !e->ownAsk) {
         Log("PortKismet: " + who + "'s own fire of " + path + ": " + (e ? "not an event a client's action fires here" : "no such event here"));
         COOP_EXPECT_MSG(e || hiddenHere || path.find("_AttachDup_") == std::string::npos, "D2.attachdup", who + "'s own fire of " + path + " (originator " + std::string(p.originator) + ")");   // v0.21.45
@@ -1748,6 +1852,95 @@ bool PortKismet::IsElevatorUse(Entry& e) {
     if (e.isElevator) Log("PortKismet: " + e.path + " runs an elevator: on a client it is the host's to use (the host's ride runs it here)");
     return e.isElevator;
 }
+
+#if ME_GAME == 1
+// v0.21.385 (E4441-1): uses that start a scene the host's game can't play from afar; they wait until the host's Shepard is within reach
+namespace {
+struct AwayUse { const char* path; const char* part; int plotOn, plotOff1, plotOff2; bool hostOnly; const char* title; const char* text; };
+constexpr AwayUse kAwayUses[] = {
+    { "BIOA_STA60_00_PLC.TheWorld.PersistentLevel.Main_Sequence.SequenceReference_1.Sequence_5812.BioSeqEvt_ArtPlaceableUsed", "", 4415, 4413, 4414, true,   // v0.21.386 (E4452-1): the scene moves the user away before the host hears of the use
+      "CLINIC DOOR", "The host has to open this door. You will see the scene behind it too." },
+    { "BIOA_STA", ".Main_Sequence.CallCab.", -1, -1, -1, false,   // every rapid transit console of the Citadel
+      "RAPID TRANSIT", "The host has to be here for this: you can call the cab once the host stands near it." },
+};
+constexpr float kAwayUseReach = 1500.0f;
+
+int AwayRowOf(const std::string& path) {
+    if (path.find(".BioSeqEvt_ArtPlaceableUsed") == std::string::npos) return -1;
+    for (int i = 0; i < static_cast<int>(std::size(kAwayUses)); ++i)
+        if (path.rfind(kAwayUses[i].path, 0) == 0 && path.find(kAwayUses[i].part) != std::string::npos) return i;
+    return -1;
+}
+
+bool AwaySceneDue(const AwayUse& a) {
+    EngineBridge& eb = EngineBridge::Get();
+    return a.plotOn < 0 || (eb.GetPlotBool(a.plotOn) == 1 && eb.GetPlotBool(a.plotOff1) != 1 && eb.GetPlotBool(a.plotOff2) != 1);
+}
+}
+
+bool PortKismet::AwayPathDue(const std::string& path) {
+    const int row = AwayRowOf(path);
+    return row >= 0 && AwaySceneDue(kAwayUses[row]);
+}
+
+int PortKismet::AwayRow(Entry& e) {
+    if (e.awayRow == -2) e.awayRow = static_cast<int8_t>(AwayRowOf(e.path));
+    return e.awayRow;
+}
+
+bool PortKismet::AwayUseWaits(Entry& e, bool havePos, const FVector& hostAt) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int row = AwayRow(e);
+    if (row < 0 || !AwaySceneDue(kAwayUses[row])) return false;
+    if (kAwayUses[row].hostOnly) return true;
+    UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+    if (!orig || !eb.IsLiveObject(orig) || !eb.IsA(orig, "Actor")) return false;
+    return !havePos || (eb.Location(static_cast<AActor*>(orig)) - hostAt).Size() > kAwayUseReach;
+}
+
+void PortKismet::AwayUseTick(bool on) {
+    FVector at;
+    const bool have = on && PortSquad::Get().RecentPosition(0, at, 3000.0);
+    for (auto& e : m_events) {
+        if (!e.evt || !Alive(e) || AwayRow(e) < 0) continue;
+        const bool hold = on && AwayUseWaits(e, have, at);
+        uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+        if (hold != e.awayHeld) {
+            if (hold && !(flags & SeqEvent_bEnabled)) continue;   // off by the game itself: not ours to hold or put back
+            e.awayHeld = hold;
+            if (!hold) flags |= SeqEvent_bEnabled;
+            Log("PortKismet: " + e.path + (hold ? kAwayUses[AwayRow(e)].hostOnly ? " is off for us: the host has to use it" : " is off for us: the host is too far away" : " is back on for us"));
+        }
+        if (hold) flags &= ~SeqEvent_bEnabled;
+    }
+}
+
+// A press on (or, with nothing selected, in front of) a use that waits for the host
+bool PortKismet::AwayUsePress(UObject* target) {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (!me) return false;
+    const FVector at = eb.Location(me);
+    const float yaw = static_cast<float>(eb.Rotation(me).Yaw) * (3.14159265f / 32768.0f);
+    for (auto& e : m_events) {
+        if (!e.awayHeld || !e.evt || !Alive(e)) continue;
+        UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator);
+        if (!orig || !eb.IsLiveObject(orig) || !eb.IsA(orig, "Actor")) continue;
+        if (target != orig) {
+            if (target) continue;
+            const FVector d = eb.Location(static_cast<AActor*>(orig)) - at;
+            const float dist = d.Size2D();
+            if (dist > 300.0f || dist < 1.0f || (d.X * std::cos(yaw) + d.Y * std::sin(yaw)) / dist < 0.766f) continue;
+        }
+        const AwayUse& a = kAwayUses[AwayRow(e)];
+        GameState::Get().SetStatus(a.text);
+        PortGame::ShowNotice(a.title, a.text, 6000.0);
+        Log("PortKismet: Use pressed on " + eb.NameWithNumber(orig) + ": it waits for the host; told our player (" + e.path + ")");
+        return true;
+    }
+    return false;
+}
+#endif
 
 void PortKismet::HostOnlyBlockTick(bool on) {
     int changed = 0;

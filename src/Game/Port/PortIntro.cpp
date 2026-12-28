@@ -54,8 +54,15 @@ std::string Pretty(std::string tag) {
     if (!tag.empty()) tag[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(tag[0])));
     return tag.empty() ? std::string("-") : tag;
 }
+// v0.21.381 (L12 of the user's session of 27 Dec: "launched the mission with Humanmale and Turian"): the squad table's names (Kaidan, Garrus)
+std::string PlayerName(const std::string& tag) {
+    const std::string t = Lower(tag);
+    for (const auto& s : PortGame::SquadTable())
+        for (const char* k : s.tags) if (k && t == k) return s.name;
+    return Pretty(tag);
+}
 std::string PrettySquad(const std::string& t1, const std::string& t2) {   // for the lines players read: a one-pick squad names only its one
-    return t2.empty() ? Pretty(t1) : Pretty(t1) + " and " + Pretty(t2);
+    return t2.empty() ? PlayerName(t1) : PlayerName(t1) + " and " + PlayerName(t2);
 }
 constexpr double kResendMs = 5000.0;
 constexpr double kStartWithoutAfterMs = 30000.0;

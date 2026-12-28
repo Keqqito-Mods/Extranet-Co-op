@@ -121,6 +121,15 @@ private:
     void OnHostSquadScreen(UObject* gui);
     void HostIntroTick(double now);
     void HandleReady(uint8_t slot, const IntroReadyPacket& p);
+    // v0.21.203 (S4; 004277, 004281, 004292, 004296: the client's world came 1.7 to 2.4 s after the host's, and every scene up to the first
+    // reply ran that far behind): the host's level script waits at its first frame until the players who launched with it are in the
+    // mission too. WorldInfo.bPlayersOnly, as BioWorldInfo.PauseGame sets it: the world tick (0x599dfd) then runs no level sequence
+    static constexpr double kArrivalHoldMs = 5000.0;   // never longer (user decision 26 Dec: short and limited)
+    double m_arrivalSinceMs = 0;                       // 0 = not holding
+    uint64_t m_arrivalEpoch = 0;
+    std::string ArrivalWaitsFor() const;               // the launched players who aren't in the mission yet
+    void BeginArrivalHold(double now);
+    void ArrivalHoldTick(double now);
 
     enum class ClientState { Idle, Loading, AtScreen, Launching };
     ClientState m_client = ClientState::Idle;

@@ -62,6 +62,11 @@ private:
     std::set<uint32_t> m_standInFailed;
     std::set<std::string> m_spawnersStarted;   // v0.20.75 (census E): host spawners we started here (once per map)
     void StartGatedSpawner(const EnemyInfoPacket& p);
+#if ME_GAME == 2
+    std::map<std::string, int> m_catchUps;       // v0.21.269 (F4308-1): spawners started here for the host's living enemies, how often
+    std::set<uint32_t> m_catchUpLogged;
+    void CatchUp(const EnemyInfoPacket& p);
+#endif
     static bool PlotBoolHere(uint32_t idx, int& bit);   // v0.20.79
     int m_standInsThisMap = 0, m_logs = 0;
     double m_nextStandInMs = 0;   // v0.21.366

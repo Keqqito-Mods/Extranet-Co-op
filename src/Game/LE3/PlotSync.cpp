@@ -1,4 +1,5 @@
 #include "PlotSync.hpp"
+#include "WorldOrder.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -94,6 +95,14 @@ bool PlotSync::Confirm(UObject* table, uint8_t kind, int32_t index, int32_t valu
     return eb.Call(table, "GetFloat", "BioGlobalVariableTable", &g) && g.ReturnValue == f;
 }
 
+// v0.21.205: "18531=1 18803=1", the first four
+static std::string BoolNames(const PlotDeltaPacket& p) {
+    std::string s;
+    const int n = std::min<int>(p.count, kMaxPlotEntries);
+    for (int i = 0; i < std::min(n, 4); ++i) s += (i ? " " : "") + std::to_string(p.entries[i].index) + "=" + std::to_string(p.entries[i].value);
+    return n > 4 ? s + " ..." : s;
+}
+
 void PlotSync::Flush(uint8_t kind, std::vector<PlotEntry>& entries, uint8_t toSlot) {
     for (size_t at = 0; at < entries.size(); at += kMaxPlotEntries) {
         PlotDeltaPacket p{};
@@ -101,6 +110,8 @@ void PlotSync::Flush(uint8_t kind, std::vector<PlotEntry>& entries, uint8_t toSl
         p.count = static_cast<uint8_t>(std::min<size_t>(kMaxPlotEntries, entries.size() - at));
         for (uint8_t i = 0; i < p.count; ++i) p.entries[i] = entries[at + i];
         if (toSlot == kSlotNone) NetManager::Get().Broadcast(CH_WORLD, p, true);
+        if (toSlot == kSlotNone && kind == PlotKind::Bool && NetManager::Get().ConnectedClientCount() > 0)   // v0.21.205 (S3, log only)
+            WorldOrder::Get().Sent(WorldOrder::Plot, BoolNames(p), EngineBridge::NowMs());
         else NetManager::Get().SendToSlot(toSlot, CH_WORLD, p, true);
         m_sent += p.count;
     }
@@ -221,7 +232,8 @@ bool PlotSync::HoldForGate(int32_t index) {
     for (const LevelData::Gate* g : LevelData::GatesOnBool(static_cast<uint32_t>(index))) {
         if (eb.StreamingLevelState(g->level) < 0) continue;   // another map's
         m_gateEpoch = eb.WorldEpoch();
-        m_gateHeld.push_back(GateHeld{ index, g->level, g->target, EngineBridge::NowMs(), 0.0 });
+        m_gateHeld.push_back(GateHeld{ index, g->level, g->target, EngineBridge::NowMs(), 0.0,
+                                       WorldOrder::Get().Arrived(WorldOrder::Plot, std::to_string(index) + "=1, held") });   // v0.21.206: its real wait
         if (m_applied <= kLogLines * 10) Log("PlotSync: host bool " + std::to_string(index) + " guards " + g->target + " (run once); it waits for our own chain");
         return true;
     }
@@ -257,6 +269,7 @@ void PlotSync::GateTick(double now) {
         if (m_applied <= kLogLines * 10) Log("PlotSync: host bool " + std::to_string(it->index) + (ours ? ": our own chain set it, " : " applied here: our own chain didn't run, ") +
                                              (it->sinceMs < 0 ? std::string("released early (its spawner is started for the host)")
                                                               : std::to_string(static_cast<int>(now - it->sinceMs)) + " ms after the host's came"));
+        WorldOrder::Get().Applied(it->order);   // v0.21.206
         it = m_gateHeld.erase(it);
     }
 }
@@ -266,6 +279,7 @@ void PlotSync::Apply(const PlotDeltaPacket& p) {
     UObject* table = Table();
     if (!table || !GameState::Get().Settings().plotSync.load()) return;
     const int count = std::min<int>(p.count, kMaxPlotEntries);
+    if (p.kind == PlotKind::Bool) WorldOrder::Get().Applied(WorldOrder::Get().Arrived(WorldOrder::Plot, BoolNames(p)));   // v0.21.205
     for (int i = 0; i < count; ++i) {
         const PlotEntry& e = p.entries[i];
         if (e.index < 0) { ++m_rejected; continue; }

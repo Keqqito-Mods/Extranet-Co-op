@@ -127,9 +127,10 @@ void StateReport::ReportOne(const Target& t) {
     // ECoverAction (Engine.txt #9620), but a copy on the other screen gets only "aiming/firing" and takes LeanRight or PopUp from
     // it (PuppetFx), so the owner's idle peeks (7-9), blind fire (1, 2, 6), lean side and turns never match. b is now 1 while
     // the pawn leans, pops up or fires blind out of cover (CA_BlindLeft..CA_BlindUp, 1..6), else 0.
+    // v0.21.210: the copy gets its player's own action now, so b is the ECoverAction again for 1..6; idle peeks and turns stay 0.
     if (eb.IsA(p, "BioPawn")) {
         const uint8_t action = Field<uint8_t>(p, BioPawn_CoverAction);
-        StateNet::Report(n, StateNet::Field::Cover, Field<uint8_t>(p, BioPawn_CoverType), (action >= 1 && action <= 6) ? 1 : 0);
+        StateNet::Report(n, StateNet::Field::Cover, Field<uint8_t>(p, BioPawn_CoverType), ((action >= 1 && action <= 6) || action == CoverAction_Aimback) ? action : 0);
     }
     // v0.21.24 (me3-qa 001881: player0 weapon host none / client rifle through the arrival scenes and the Grunt talk, converged
     // as the talk ended): scenes and conversations hold or drop weapons on each screen's own Kismet; not compared then, and

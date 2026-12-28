@@ -104,6 +104,10 @@ private:
     std::string m_wheelPower, m_wheelPicked;
     double m_wheelStartMs = 0, m_wheelStepMs = 0;
     // cover: 1 walking to the slot, 2 settling after the walk, 3 waiting to be in cover, 4 leaving
+    double m_aimUntilMs = 0;   // v0.21.211: 'cover aim'
+    bool m_aimZoomed = false;
+    int m_aimAction = 0;
+    void TickAim(double now);
     int m_coverStep = 0;
     std::string m_coverHow;
     FVector m_coverPoint;

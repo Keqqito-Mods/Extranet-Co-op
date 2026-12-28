@@ -33,6 +33,10 @@
 namespace ME3Coop {
 extern bool g_followForcedSpawners;   // PortScenes.cpp (v0.21.264)
 extern bool g_holdEnemySpawners;      // PortScenes.cpp, v0.21.267
+extern bool g_scenePace;              // PortScenes.cpp, v0.21.270
+extern bool g_sceneOwnCam;
+extern bool g_lendGuard;              // PortBorrow.cpp, v0.21.274
+extern bool g_joinSpawn;              // PortCensus.cpp, v0.21.269
 namespace PortGame { extern bool g_le2TouchRun; }   // PortGameLE2.cpp (v0.21.262)
 void PortSquadMenuProbe(const std::string& line);   // v0.21.13: src/Game/Port/PortUI.cpp
 
@@ -1957,6 +1961,7 @@ void Stage1Probe::KismetPoll() {
     }
 }
 
+static void SlowLoadArm(const std::string& arg);   // v0.21.272, below
 void Stage1Probe::Run(const std::string& line) {
     EngineBridge& eb = EngineBridge::Get();
     const size_t sp = line.find(' ');
@@ -2231,6 +2236,23 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "focusmute") {   // v0.21.268 (F4284-1): 1 = the game mutes itself without the focus, as up to v0.21.267
         if (!arg.empty()) FocusSound::SetGameMutes(std::atoi(arg.c_str()) != 0);
         Log("Probe: focusmute " + FocusSound::Describe());
+    }
+    else if (cmd == "lendguard") {   // v0.21.274 (F4382-1), host
+        if (!arg.empty()) g_lendGuard = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: lendguard ") + (g_lendGuard ? "1 (a lent squadmate takes no damage)" : "0 (a lent squadmate can be hurt, as up to v0.21.271)"));
+    }
+    else if (cmd == "ownscenecam") {   // v0.21.273 (F4378-1)
+        if (!arg.empty()) g_sceneOwnCam = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: ownscenecam ") + (g_sceneOwnCam ? "1 (a cutscene not level with the host's keeps its own camera)" : "0 (as up to v0.21.272)"));
+    }
+    else if (cmd == "slowload") SlowLoadArm(arg);   // v0.21.272: slowload <seconds 1-20> | off
+    else if (cmd == "scenepace") {   // v0.21.270 (S1)
+        if (!arg.empty()) g_scenePace = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: scenepace ") + (g_scenePace ? "1 (a cutscene behind the host's plays 1.3 times faster until it is level)" : "0 (as up to v0.21.269)"));
+    }
+    else if (cmd == "joinspawn") {   // v0.21.269 (F4308-1)
+        if (!arg.empty()) g_joinSpawn = std::atoi(arg.c_str()) != 0;
+        Log(std::string("Probe: joinspawn ") + (g_joinSpawn ? "1 (the spawners of host enemies missing here for 10 s are started here)" : "0 (as up to v0.21.268)"));
     }
     else if (cmd == "holdspawners") {   // v0.21.267 (F4284-1)
         if (!arg.empty()) g_holdEnemySpawners = std::atoi(arg.c_str()) != 0;
@@ -3843,7 +3865,28 @@ void Stage1Probe::OutfitLiveTick(double now) {
         "; the level stays loaded (hidden). Screenshot it.");
 }
 
+// v0.21.272 (S4, me2-qa's n140): a client that is slow to load, as ME3's BodyProbe v0.21.69 has it: the game thread stops once at the next new world
+static int s_slowLoadMs = 0;
+static uint64_t s_slowLoadEpoch = 0;
+static void SlowLoadTick() {
+    if (s_slowLoadMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.WorldInfo() || eb.WorldEpoch() == s_slowLoadEpoch) return;
+    const int ms = s_slowLoadMs;
+    s_slowLoadMs = 0;
+    Log("Probe: slowload: the game thread stops for " + std::to_string(ms) + " ms at the new world (map '" + eb.MapName() + "')");
+    Sleep(static_cast<DWORD>(ms));
+    Log("Probe: slowload: the game thread runs again");
+}
+static void SlowLoadArm(const std::string& arg) {
+    const int s = std::atoi(arg.c_str());
+    s_slowLoadMs = s > 0 ? std::min(s, 20) * 1000 : 0;
+    s_slowLoadEpoch = EngineBridge::Get().WorldEpoch();
+    Log(s_slowLoadMs ? "Probe: slowload armed: " + std::to_string(s_slowLoadMs) + " ms at the next new world" : std::string("Probe: slowload off"));
+}
+
 void Stage1Probe::Tick() {
+    SlowLoadTick();   // v0.21.272
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
     if (m_shootStopMs > 0 && now < m_shootStopMs && eb.WorldEpoch() == m_shootEpoch) {   // v0.21.66: the fire key held

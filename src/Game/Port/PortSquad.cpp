@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <map>
 
 #include "Core/GameInfo.hpp"
 #include "Core/Log.hpp"
@@ -138,9 +139,12 @@ void PortSquad::OnSessionEnded() {
     m_available.clear();
     m_hostInMission = m_hostCinematic = false;
     m_hostSpecialMode = 0;
+    m_hostJoker = false;
     for (auto& w : m_remoteWeapon) w.clear();
     m_sentWeapon.clear();
     m_myVitals = PlayerVitalsEntry{};
+    m_myVitalsMs = m_hostShieldRiseMs = 0;
+    m_shieldLeadLogs = 0;
     m_status.clear();
     for (auto& l : m_bodyLevel) l.clear();
     m_bodyMissingWhy.clear();
@@ -379,6 +383,15 @@ void PortSquad::RefreshAvailable() {
         for (APawn* p : PortGame::SquadMembers()) {
             if (p == LocalShepard()) continue;
             const uint8_t id = Identify(p);
+#if ME_GAME == 2
+            // v0.21.279: levels find the two squad members by unique tag (ShpCr2's kill volumes: Hench_1, Hench_2): logged when it changes
+            static std::map<uint8_t, std::string> s_tags;
+            const std::string tag = eb.FNameToString(Field<FNameRaw>(p, Actor_UniqueTag));
+            if (id && s_tags[id] != tag) {
+                s_tags[id] = tag;
+                Log("PortSquad: " + eb.NameWithNumber(p) + " (" + NameOf(id) + ") has the unique tag '" + tag + "'");
+            }
+#endif
             if (id && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
         }
     } else {
@@ -548,7 +561,36 @@ bool PortSquad::HostPlayerLive(uint8_t slot, double now, APawn* pawn) {
     return false;
 }
 
+constexpr uint8_t kHostPlaysJoker = 200;   // v0.21.280 (ME2), the roster's hostSpecialMode: no game mode has it
+#if ME_GAME == 2
+// The attack's own levels on the Normandy's map (BioD_Nor_CR3_Start is its opening scene; the debrief after it, BioD_Nor_122DebriefCR3, isn't one).
+bool PortSquad::JokerLevelShown() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || eb.InMission() || !PortGame::IsHubMap(eb.MapName())) return false;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i) {
+        UObject* ls = levels.Data[i];
+        if (!ls || !(Field<uint32_t>(ls, LevelStreaming_Flags) & LevelStreaming_bIsVisible)) continue;
+        if (_strnicmp(eb.FNameToString(Field<FNameRaw>(ls, LevelStreaming_PackageName)).c_str(), "BioD_Nor_CR3", 12) == 0) return true;
+    }
+    return false;
+}
+#endif
+
 void PortSquad::HostTick(double now) {
+#if ME_GAME == 2
+    static double s_jokerCheckMs = 0;
+    if (now - s_jokerCheckMs > 250.0) {
+        s_jokerCheckMs = now;
+        const bool joker = JokerLevelShown();
+        if (joker != m_hostJoker) {
+            m_hostJoker = joker;
+            m_rosterDirty = true;
+            Log(joker ? "PortSquad: the Collectors' attack on the Normandy is on: the clients are told that we play Joker" : "PortSquad: the attack on the Normandy is over here");
+        }
+    }
+#endif
     if (now - m_lastAvailMs > 1000.0) { m_lastAvailMs = now; RefreshAvailable(); }
     // A section only we can play (Hammerhead, Mako): clients watch, their squadmates fight under our AI meanwhile.
     const int mode = EngineBridge::Get().CurrentGameMode();
@@ -577,6 +619,27 @@ void PortSquad::HostTick(double now) {
     if (now - m_lastVitalsMs > 250.0) { m_lastVitalsMs = now; BroadcastVitals(); }
 }
 
+// v0.21.273 (F4377-1): the host's copy of our squadmate takes the hits, so only its recharge counts. Ours starts by itself, as the hits don't
+// restart our copy's delay: while the host's shields don't rise, ours stay at most at the host's number. While they rise, ours recharges
+// freely between two packets (every 250 ms), so the bar stays smooth.
+void PortSquad::HoldShieldLead(double now) {
+    if (!m_possessed || m_myVitals.healthMax <= 0 || m_myVitals.shields < 0 || m_myVitals.downed) return;
+    if (now - m_myVitalsMs > 1000.0 || now - m_hostShieldRiseMs < 400.0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!IsLivePawn(m_possessed) || eb.IsPendingKill(m_possessed)) return;
+    const float local = eb.GetShields(m_possessed);
+    if (local <= 0.0f) return;
+    const float maxS = eb.GetMaxShields(m_possessed);   // an engine call, so last (me1-code)
+    const float want = (m_myVitals.shieldsMax > 1.0f && maxS > 1.0f) ? m_myVitals.shields / m_myVitals.shieldsMax * maxS : m_myVitals.shields;
+    if (local <= want + 1.0f) return;
+    eb.SetShields(m_possessed, want);
+    if (m_shieldLeadLogs < 20 && local - want > 5.0f && ++m_shieldLeadLogs) {
+        char line[200];
+        snprintf(line, sizeof(line), "PortSquad: our shields were ahead of the host's: %.0f -> %.0f (the host's don't rise)", local, want);
+        Log(line);
+    }
+}
+
 void PortSquad::ClientTick(double now) {
     if (!NetManager::Get().IsHandshaken()) return;
     if (!EngineBridge::Get().WorldSettled()) return;   // no possession or puppets during our own load
@@ -595,6 +658,7 @@ void PortSquad::ClientTick(double now) {
         m_preLendCheckPawn = nullptr;
     }
     WeaponTick(now);
+    HoldShieldLead(now);   // v0.21.273
     SendLocalTransform(now);
     ApplyRemoteTransforms(now);
 }
@@ -809,6 +873,25 @@ void PortSquad::UpdatePossession(double now) {
     }
     bool settling = false;   // v0.21.278
     bool canAcquire = want && !otherMap && !m_hostCinematic && !PortTalk::Get().StaleHostTalkHere();   // never take control during the host's cutscene (it places the squad)
+#if ME_GAME == 2
+    // v0.21.273: nor before our own copy of that cutscene is over, when it runs behind (a client slow to load)
+    // v0.21.275 (F4395-1, me2-qa 004395): nor in the first 500 ms after it: what the level does to "the player" at the scene's end
+    // (Exp1Lvl4: SFXSeqAct_ForcePlayerIntoCover) is meant for Shepard, and our PC's pawn must still be our copy of him then
+    {
+        constexpr double kAfterOwnSceneMs = 500.0;
+        static double s_ownSceneMs = -1.0e9;
+        static bool s_waitLogged = true;
+        const double nowMs = EngineBridge::NowMs();
+        if (PortScenes::Get().OurSceneApart()) { s_ownSceneMs = nowMs; s_waitLogged = false; }
+        if (canAcquire && !m_possessed && nowMs - s_ownSceneMs < kAfterOwnSceneMs) {
+            if (!s_waitLogged && nowMs > s_ownSceneMs) {
+                s_waitLogged = true;
+                Log("PortSquad: our own late scene is over: " + std::string(NameOf(mine)) + " is taken 500 ms later (the scene's end places the player first)");
+            }
+            canAcquire = false;
+        }
+    }
+#endif
 #if ME_GAME == 1
     // v0.21.278 (me1-qa 003369, 003350: Virmire, the host got out of the Mako at the salarian camp; we possessed the beach's Kaidan,
     // BioPawn_5, 0.01 s after "the host's special section ended", and our game hung, then crashed at +0xC7592B. On the host the camp's
@@ -863,6 +946,18 @@ void PortSquad::UpdatePossession(double now) {
                 Log(line);
             }
         }
+#if ME_GAME == 1
+        if (!want) {
+            TransformSample hs;
+            m_stoodPawn = nullptr;
+            if ((lent || watching) && eb.InMission() && !m_remote[0].Empty() && m_remote[0].Sample(now, hs)) {
+                m_stoodPawn = m_possessed;
+                m_stoodEpoch = eb.WorldEpoch();
+                m_stoodPos = eb.Location(m_possessed);
+                m_stoodHostPos = FVector(hs.pos[0], hs.pos[1], hs.pos[2]);
+            }
+        }
+#endif
         if (!want) Release(lent ? "the story needs it" : watching ? "we watch the host's hub talk" : atHelm ? "we are at the galaxy map (Shepard's)" : m_hostSpecialMode ? "the host is in a special section" : "claim released or left the mission");
         else if (Identify(m_possessed) != mine) { Release("you claimed another squadmate"); m_nextPossessMs = 0; }
     }
@@ -1008,7 +1103,17 @@ void PortSquad::UpdatePossession(double now) {
             }
             if (!holdForFloor) {
             m_giveBackWaitMs = 0.0;
-            if (dist > kMaxCompanionStartDistance && eb.InMission()) moveBesideHost();   // a hub squadmate stays where it stands
+            bool stoodThere = false;
+#if ME_GAME == 1
+            // v0.21.382 (RUNT2 000023, the clinic's door): far from the host, but still where its player stood as the lend began, and the scene
+            // took the host nowhere: not parked, it stays. Moved by the scene, or the host moved: beside him as before
+            stoodThere = m_stoodPawn == comp && m_stoodEpoch == eb.WorldEpoch() && (eb.Location(comp) - m_stoodPos).Size() < 300.0f &&
+                         (hostPos - m_stoodHostPos).Size() < kMaxCompanionStartDistance && (m_stoodPos - m_stoodHostPos).Size() > kMaxCompanionStartDistance;
+            if (stoodThere && dist > kMaxCompanionStartDistance && eb.InMission())
+                Log("PortSquad: " + eb.NameWithNumber(comp) + " is " + std::to_string(static_cast<int>(dist)) + " units from the host's Shepard, where we stood before the scene: it stays there");
+            m_stoodPawn = nullptr;
+#endif
+            if (dist > kMaxCompanionStartDistance && eb.InMission() && !stoodThere) moveBesideHost();   // a hub squadmate stays where it stands
             {
                 const std::vector<APawn*> squadBefore = PortGame::SquadMembers();
                 m_compWasInSquad = std::find(squadBefore.begin(), squadBefore.end(), comp) != squadBefore.end();
@@ -1357,6 +1462,14 @@ bool PortSquad::RecentPosition(uint8_t slot, FVector& out, double maxAgeMs) cons
     const TransformSample* s = m_remote[slot].Newest();
     if (!s) return false;
     out = FVector(s->pos[0], s->pos[1], s->pos[2]);
+    return true;
+}
+
+bool PortSquad::RecentRotation(uint8_t slot, FRotator& out, double maxAgeMs) const {
+    if (slot >= kMaxPlayers || m_remoteRecvMs[slot] <= 0 || EngineBridge::NowMs() - m_remoteRecvMs[slot] > maxAgeMs) return false;
+    const TransformSample* s = m_remote[slot].Newest();
+    if (!s) return false;
+    out = FRotator(s->pitch, s->yaw, s->roll);
     return true;
 }
 
@@ -1871,6 +1984,14 @@ bool PortSquad::LevelLeaves(APawn* pawn) const {
     return false;
 }
 
+// v0.21.381 (G7, G11): the game is about to give the player a new Shepard and destroy the old squad; what we play goes back first
+void PortSquad::ReleaseForSquadSwap() {
+    if (!m_possessed) return;
+    Log("PortSquad: the game changes the squad; handing " + EngineBridge::Get().NameWithNumber(m_possessed) + " back first");
+    Release("the game changes the squad");
+    m_nextPossessMs = EngineBridge::NowMs() + 2000.0;
+}
+
 void PortSquad::ReleaseIfLevelLeaves() {
     if (!m_possessed || !NetManager::Get().IsClient() || !LevelLeaves(m_possessed)) return;
     Log("PortSquad: the level of " + EngineBridge::Get().NameWithNumber(m_possessed) + " is being unloaded; handing it back first");
@@ -2149,6 +2270,21 @@ void PortSquad::HandleTransform(uint8_t fromSlot, const PawnTransformPacket& in)
     s.flags = p.movementFlags;
     for (float f : s.pos) if (!std::isfinite(f) || std::fabs(f) > 1e7f) return;
     for (float f : s.vel) if (!std::isfinite(f) || std::fabs(f) > 1e6f) return;
+#if ME_GAME != 3
+    // v0.21.379 (E4398-1, me1-qa 004398): a scene that moves a pawn in one step gives it that step as a velocity (96331 units/s as Virmire's bomb scene
+    // parked the host's Shepard). Followed past the newest message it put our copy of him 19266 units further, into the salarian camp's streaming
+    // triggers, and our levels went. No character or vehicle is this fast: it is a jump, and he stands where it ended
+    // ME2 v0.21.276: characters only, its taxi chase runs at up to 15010 units/s
+    const bool mayBeFast = ME_GAME == 2 && (p.movementFlags & (MovementFlags::HostVehicle | MovementFlags::OwnVehicle));
+    constexpr float kJumpSpeed = 8000.0f;
+    if (const float speed = FVector(s.vel[0], s.vel[1], s.vel[2]).Size(); speed > kJumpSpeed && !mayBeFast) {
+        s.vel[0] = s.vel[1] = s.vel[2] = 0.0f;
+        static int s_jumpLogs = 0;
+        if (s_jumpLogs < 40 && ++s_jumpLogs)
+            Log("PortSquad: Player " + std::to_string(p.playerIndex + 1) + "'s character jumped (" + std::to_string(static_cast<int>(speed)) + " units/s) to (" +
+                std::to_string(static_cast<int>(s.pos[0])) + ", " + std::to_string(static_cast<int>(s.pos[1])) + ", " + std::to_string(static_cast<int>(s.pos[2])) + "): taken as standing there");
+    }
+#endif
     if (p.movementFlags & MovementFlags::OwnVehicle) {   // v0.19.177: a player's own vehicle, not its squadmate
         if (const PortGame::RemoteVehicleSupport* rv = PortGame::GetRemoteVehicleSupport(); rv && rv->sample) rv->sample(p.playerIndex, p);
         return;
@@ -2206,7 +2342,8 @@ void PortSquad::ApplyRemoteTransforms(double now) {
             SetShepardMirror(pawn);
 #if ME_GAME == 2
             // v0.21.214 (003896): our own scene runs ahead of the host's and moves our copy of the host's Shepard itself
-            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortScenes::Get().OurSceneLeads(nullptr, nullptr)) continue;
+            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating &&
+                (PortScenes::Get().OurSceneLeads(nullptr, nullptr) || PortScenes::Get().OurSceneApart())) continue;   // v0.21.273: or behind
 #endif
 #if ME_GAME == 1
             // v0.21.59 (me1-qa 001576): our scene's player group plays on our copy of the host's Shepard now (EngineBridgeGame's
@@ -2251,7 +2388,8 @@ void PortSquad::ApplyRemoteTransforms(double now) {
                 continue;
             }
 #if ME_GAME == 2
-            if (slot == me && net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating && PortScenes::Get().OurSceneLeads(nullptr, nullptr)) continue;   // v0.21.214
+            if (net.IsClient() && Field<uint8_t>(pawn, Actor_Physics) == Physics_Interpolating &&
+                ((slot == me && PortScenes::Get().OurSceneLeads(nullptr, nullptr)) || PortScenes::Get().OurSceneApart())) continue;   // v0.21.214; .273: any player's
 #endif
             if (slot == me) m_lentSceneLogged = false;
             if (net.IsHost() && PortGame::HubBodyMode() && !eb.InMission()) StationTick(pawn, now);   // v0.20.35 (F2)
@@ -2265,7 +2403,13 @@ void PortSquad::ApplyRemoteTransforms(double now) {
         // ME1 v0.21.353 (E4053-1, me1-qa 004064: the client lost Saren's talk on Virmire): as a scene ends the host's Shepard goes from the
         // scene's (0, 0, 0) back to the arena, 94000 units off; blended over 0.1 s our copy touched BioTriggerStream_149 and _141 on the way. We
         // play that copy while our squadmate is lent, so our streaming followed it: 4.4 s of loading, and the level with the talk was let go
+#if ME_GAME == 2
+        // ME2 v0.21.276 (me2-qa 004395: the host's Garrus was put at 48 and 97 % of the way from the client's scene's (0, 0, 0) to his spot)
+        const TransformSample* newest = m_remote[slot].Newest();
+        const float snap = newest && !(newest->flags & MovementFlags::HostVehicle) ? 1000.0f : 0.0f;
+#else
         const float snap = ME_GAME == 1 && slot == 0 && net.IsClient() ? 3000.0f : 0.0f;
+#endif
         if (!m_remote[slot].Sample(now, s, snap)) continue;
         if (slot != 0 && net.IsHost()) {
             APawn* shep = eb.PlayerPawn();
@@ -2361,7 +2505,7 @@ void PortSquad::BroadcastRoster() {
     }
     const int d = PortGame::Difficulty();
     p.hostDifficulty = d >= 0 ? static_cast<uint8_t>(d) : 0xFF;
-    p.hostSpecialMode = m_hostSpecialMode;
+    p.hostSpecialMode = m_hostSpecialMode ? m_hostSpecialMode : m_hostJoker ? kHostPlaysJoker : 0;
     if (m_hostInMission) CopyToField(p.currentMissionMap, EngineBridge::Get().MapName());
     net.Broadcast(CH_LOBBY, p, true);
 }
@@ -2374,6 +2518,10 @@ void PortSquad::HandleRoster(const SquadRosterResponsePacket& p) {
     if (solo && !m_hostSoloSquad) m_hostSoloSinceMs = m_rosterRecvMs;
     m_hostSoloSquad = solo;
     const uint8_t special = PortGame::SpecialSectionName(p.hostSpecialMode) ? p.hostSpecialMode : 0;
+    if ((p.hostSpecialMode == kHostPlaysJoker) != m_hostJoker) {
+        m_hostJoker = !m_hostJoker;
+        Log(m_hostJoker ? "PortSquad: the host plays Joker now (the attack on the Normandy); we stay here" : "PortSquad: the host's Joker section is over");
+    }
     if (special != m_hostSpecialMode)
         Log(special ? std::string("PortSquad: the host entered ") + PortGame::SpecialSectionName(special) + "; watching the host"
                     : std::string("PortSquad: the host's special section ended"));
@@ -2452,6 +2600,8 @@ void PortSquad::ApplyVitals(const PlayerVitalsPacket& p) {
         if (e.playerIndex != me) continue;
         const PlayerVitalsEntry prev = m_myVitals;
         m_myVitals = e;
+        m_myVitalsMs = EngineBridge::NowMs();
+        if (prev.healthMax > 0 && e.shields > prev.shields + 1.0f) m_hostShieldRiseMs = m_myVitalsMs;   // v0.21.273
         if (!m_possessed || !IsLivePawn(m_possessed) || eb.IsPendingKill(m_possessed)) continue;
         // v0.19.115 (O6): the host's numbers fell since its last packet (its regen only raises them): we were hit there
         if (prev.healthMax > 0 && !e.downed && !prev.downed) {
@@ -2542,6 +2692,14 @@ void PortSquad::FillSnapshot(GameSnapshot& s) {
     // v0.20.113 (ME1 D2): the special-section banner, only in a game with a seat in it (ME2 shows none, as before)
     s.hostSpecialSection.clear();
     s.hostSpecialLine.clear();
+    s.hostSpecialTitle.clear();
+    if (net.IsClient() && m_hostJoker && !eb.InMission()) {   // v0.21.280 (ME2)
+        const uint8_t mine = m_claims[net.MySlot()];
+        s.hostSpecialSection = "Joker";
+        s.hostSpecialTitle = "The Collectors attack the Normandy: the host is playing Joker";
+        if (m_ownJoker) s.hostSpecialLine = "This is your own copy of the attack. You rejoin the host when it's over.";   // v0.21.281
+        else s.hostSpecialLine = mine ? std::string("You wait here meanwhile. You get ") + NameOf(mine) + " back when it's over." : std::string("You wait here until it's over.");
+    }
     if (const PortGame::SpecialSupport* sp = PortGame::GetSpecialSupport(); sp && net.IsClient() && m_hostSpecialMode) {
         const char* what = PortGame::SpecialSectionName(m_hostSpecialMode);
         s.hostSpecialSection = what ? what : "a vehicle";

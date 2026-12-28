@@ -83,7 +83,9 @@ public:
     static int ResultKind(UObject* op);           // 0 not one of them, 1 a script op, 2 SeqAct_RandomSwitch (native pick)
     // v0.21.104 (me3-qa 003278): a BioSeqAct_PMCheckState one of our mirrored events fires directly (its result follows the
     // host's too, as a native pick: ResultOpKind gives 2 for it)
-    static constexpr int kFedCheckHops = 4;
+    // v0.21.204 (me3-qa 004331, 004333: Grunt's scene 1.7 and 2.0 s late here): 6, was 4. BioD_KroGru_100Landing's RemoteEvent_0 reaches
+    // PMCheckState_1 (bool 18531, only False is linked) in 5 ops; the host's 18531 was on here before our own chain came to it
+    static constexpr int kFedCheckHops = 6;
     bool EventFedCheck(UObject* op);
     int ResultOpKind(UObject* op);
     bool OnResultOpActivating(UObject* op);       // client, before SequenceOp.Activated: false = skip it (host outputs set)
@@ -125,6 +127,7 @@ private:
         int8_t savedWho = -1;           // v0.11.0: original WhoTriggers while a client blocks its player-only touches
         int8_t screenChecked = 0;       // v0.15.0 (was v0.14.0 opensStore): 1 once `screen` is known
         std::string screen;             // v0.15.0: the screen this use opens (ScreenUseOf), "" for a world use
+        bool arenaEndBlocked = false;   // v0.21.222: the arena's end event, off on a client
         bool benchBlocked = false;      // v0.15.0: a client's weapon bench use, off while in a session
         bool useGated = false;          // v0.17.0 (P2.1): off while a client controls a squadmate; a Use press goes to the host
         int8_t hubGroup = 0;            // v0.18.2 (P6): 0 not sorted yet, 1 local, 2 story, 3 mission; -1 movement / personal (on)
@@ -138,7 +141,7 @@ private:
 
     bool Alive(const Entry& e) const;
     // v0.18.92 (C2)
-    struct HostOpResult { uint32_t mask = 0; double ms = 0; };
+    struct HostOpResult { uint32_t mask = 0; double ms = 0; uint32_t order = 0; };   // order: WorldOrder (v0.21.205)
     std::unordered_map<uint32_t, std::vector<HostOpResult>> m_opResults;   // normalized path hash -> host results, oldest first
     std::unordered_map<uint32_t, std::vector<double>> m_ownRuns;            // v0.18.93: our runs that had no host result yet
     std::unordered_set<UObject*> m_fedChecks;   // v0.21.104: EventFedCheck's set, rebuilt per world, event count or 5 s
@@ -184,6 +187,8 @@ private:
     void BenchBlock(bool on, double now);
     const std::string& ScreenOf(Entry& e);   // cached ScreenUseOf
     int m_benchBlocked = 0;
+    void ArenaEndBlock(bool on);        // v0.21.222 (E41-1): our own arena end events off while we are a client in a session
+    int m_arenaEndBlocked = 0;
     double m_benchNoteMs = 0, m_benchNextMs = 0;
     int m_problemLogs = 0;              // v0.15.0: refused/dropped lines have their own cap (they hid data in the 3-player logs)
     bool m_quietLogged = false;
@@ -310,7 +315,7 @@ private:
     uint64_t m_epoch = 0;
     UClass* m_seqEventClass = nullptr;
 
-    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; double activeSinceMs = 0; };
+    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; double activeSinceMs = 0; uint32_t order = 0; };
     double m_hubFightDropped = 0;       // v0.21.178 (E4117-1): client: the hub fight whose held events were dropped
     std::vector<Pending> m_pending;     // client: events not found / world not ready yet
     std::vector<UObject*> m_waitingEvts;   // v0.21.95: found here, still waiting to run (not touches); see WaitingHostEvents

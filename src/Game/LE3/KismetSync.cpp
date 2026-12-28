@@ -26,6 +26,7 @@
 #include "SquadManager.hpp"
 #include "WalkBodies.hpp"
 #include "WorldSync.hpp"
+#include "WorldOrder.hpp"
 
 namespace ME3Coop {
 
@@ -279,6 +280,7 @@ void KismetSync::ResetWorld() {
     m_byNorm.clear();
     m_byNormFor = static_cast<size_t>(-1);
     m_benchBlocked = 0;
+    m_arenaEndBlocked = 0;
     m_problemLogs = 0;
     m_quietLogged = false;
     m_shipBlockLogged = false;
@@ -387,6 +389,7 @@ void KismetSync::ScanSlice() {
 }
 
 void KismetSync::Tick() {
+    WorldOrder::Get().Tick(EngineBridge::NowMs());   // v0.21.205
     EngineBridge& eb = EngineBridge::Get();
     RestoreSwitchOutputs();                                 // v0.18.92 (C2): RandomSwitch links we turned off for one run
     RestoreHeldEvents();                                    // v0.21.99 (003229): remote events we held back for one run
@@ -408,8 +411,9 @@ void KismetSync::Tick() {
     // 500 ms scans. Uses go back on only when the session ends; a new world clears the count (ResetWorld).
     const bool inSession = net.IsClient() && net.IsHandshaken();
     const bool benchBlock = inSession && eb.InGame() && eb.WorldSettled();
-    if (benchBlock && EngineBridge::NowMs() >= m_benchNextMs) { m_benchNextMs = EngineBridge::NowMs() + 500.0; ScanSlice(); BenchBlock(true, EngineBridge::NowMs()); }
+    if (benchBlock && EngineBridge::NowMs() >= m_benchNextMs) { m_benchNextMs = EngineBridge::NowMs() + 500.0; ScanSlice(); BenchBlock(true, EngineBridge::NowMs()); ArenaEndBlock(true); }
     else if (!inSession && m_benchBlocked) BenchBlock(false, EngineBridge::NowMs());
+    if (!inSession && m_arenaEndBlocked) ArenaEndBlock(false);   // v0.21.222
     // v0.18.2 (P6): a client's hub uses sorted by effect; story and mission ones go to the host with a prompt.
     if (hubClient && hubMode == 0 && inSession) {
         ScanSlice();
@@ -621,6 +625,31 @@ void KismetSync::BenchBlock(bool on, double now) {
     }
 }
 
+// v0.21.222 (E41-1): see IsArenaMatchEvent. Our own wave can count as done too, and then our level ends the match here by itself: the
+// 'Challenge Summary' box, and after it the black screen, the loading picture and the teleport. The host's end reaches us by its state.
+void KismetSync::ArenaEndBlock(bool on) {
+    static const char* kEnds[] = { "BioD_CitSim_Loader.TheWorld.PersistentLevel.Main_Sequence.SeqEvent_RemoteEvent_7",     // RE_Challenge_Complete
+                                   "BioD_CitSim_Loader.TheWorld.PersistentLevel.Main_Sequence.SeqEvent_RemoteEvent_3" };   // RE_END_JACK_ROMANCE
+    for (auto& e : m_events) {
+        if (on ? e.arenaEndBlocked : !e.arenaEndBlocked) continue;
+        if (on && e.path != kEnds[0] && e.path != kEnds[1]) continue;
+        if (!e.evt || !Alive(e)) continue;
+        uint32_t& flags = Field<uint32_t>(e.evt, SeqEvent_Flags);
+        if (on) {
+            if (!(flags & SeqEvent_bEnabled)) continue;
+            flags &= ~SeqEvent_bEnabled;
+            e.arenaEndBlocked = true;
+            ++m_arenaEndBlocked;
+            Log("KismetSync: our own " + e.path + " is off (the host's game ends the arena's match)");
+        } else {
+            flags |= SeqEvent_bEnabled;
+            e.arenaEndBlocked = false;
+            Log("KismetSync: our own " + e.path + " is back on");
+        }
+    }
+    if (!on) m_arenaEndBlocked = 0;
+}
+
 void KismetSync::HostPoll(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
@@ -637,6 +666,7 @@ void KismetSync::HostPoll(double now) {
         if (e.pendingSinceMs > 0 && now - e.pendingSinceMs >= kOutputSettleMs) {
             const uint32_t mask = e.impulseMask | FiredOutputs(e);
             e.lastCount = std::max(c, e.pendingCount);
+            const double since = now - e.pendingSinceMs;                  // v0.21.205
             e.pendingSinceMs = 0;
             SnapshotDownstream(e);
             bool localOnly = IsLocalOnlyEvent(eb.Name(eb.ClassOf(e.evt)));
@@ -658,6 +688,7 @@ void KismetSync::HostPoll(double now) {
                 if (UObject* orig = Field<UObject*>(e.evt, SeqEvent_Originator))
                     if (!eb.IsPendingKill(orig)) CopyToField(p.originator, eb.FullPath(orig, 12));
                 net.Broadcast(CH_WORLD, p, true);
+                WorldOrder::Get().Sent(WorldOrder::Event, e.path, now - since);   // v0.21.205
                 ++m_sent;
             }
             if (((send && !localOnly) || m_watch) && m_logged < kMaxLoggedPerWorld) {
@@ -1124,6 +1155,7 @@ void KismetSync::HandleEvent(const KismetEventPacket& p) {
     if (!GameState::Get().Settings().kismetSync.load()) return;
     const double now = EngineBridge::NowMs();
     m_pending.push_back({ p, now, now + kApplyDelayMs, 0 });
+    m_pending.back().order = WorldOrder::Get().Arrived(WorldOrder::Event, p.path);   // v0.21.205 (S3, log only)
     // v0.17.0 (P3.1, two-PC 22:15:36: the host's spawn start for 220MeleeHall never showed on the client): never grow
     // without bound, but drop the oldest touch event first (cover-monitor touches come by the hundred), and say so.
     if (m_pending.size() > 2048) {
@@ -1224,6 +1256,7 @@ void KismetSync::ClientApplyPending(double now) {
         }
         if (Activate(*e, pd.pkt.outputMask, "host", std::string(pd.pkt.originator))) {
             e->firedForHost = true;
+            WorldOrder::Get().Applied(pd.order);                         // v0.21.205
             CutsceneWatch::Get().NoteStartedHere(e->evt, now);           // v0.21.96 (003200)
             NoteHostFired(*e, pd.pkt.outputMask, pd.pkt.triggerCount, now);   // v0.21.97 (003205)
             continue;
@@ -1233,6 +1266,7 @@ void KismetSync::ClientApplyPending(double now) {
             if (!e->isTouch && m_waitingEvts.size() < 32) m_waitingEvts.push_back(e->evt);   // v0.21.95
             keep.push_back(pd);
         } else if (!e->isTouch) {   // touches (cover tutorial monitors) are positional: refusing them is normal
+            WorldOrder::Get().Applied(pd.order);                          // v0.21.205
             ForceOutputs(*e, pd.pkt.outputMask, pd.pkt.triggerCount);     // v0.15.0: the host's game ran it, so its outputs run
             // v0.21.96 (me3-qa 003200: the last resort came 1483 ms after the host's Toggle_0 start, the event left the waiting
             // list, and its chain reached Toggle_0 71 ms later; a start due in between had nothing to wait for)
@@ -1240,6 +1274,9 @@ void KismetSync::ClientApplyPending(double now) {
         }
     }
     m_pending.swap(keep);
+    std::vector<uint32_t> waiting;                                        // v0.21.205
+    for (const Pending& pd : m_pending) waiting.push_back(pd.order);
+    WorldOrder::Get().Settle(WorldOrder::Event, waiting);
 }
 
 // v0.21.97 (me3-qa 003205: 525 Combat.SFXSeqEvt_Touch_2 and 550 wormsign.SFXSeqEvt_Touch_0 "fired" here, OpNet host 1 /
@@ -1741,7 +1778,7 @@ void KismetSync::OnOpResult(const KismetOpResultPacket& p) {
     }
     auto& q = m_opResults[p.pathHash];
     while (!q.empty() && (q.size() >= kOpResultQueue || now - q.front().ms > kOpResultKeepMs)) q.erase(q.begin());
-    q.push_back(HostOpResult{ p.outputMask, now });
+    q.push_back(HostOpResult{ p.outputMask, now, WorldOrder::Get().Arrived(WorldOrder::Result, SafeString(p.path)) });
     if (m_resultLogs < 30) {
         ++m_resultLogs;
         char mask[16];
@@ -1772,6 +1809,7 @@ void KismetSync::OnResultOpActivated(UObject* op) {
     p.pathHash = Fnv1a32(p.path);
     p.outputMask = mask;
     net.Broadcast(CH_WORLD, p, true);
+    WorldOrder::Get().Sent(WorldOrder::Result, path, EngineBridge::NowMs());   // v0.21.205
     ++m_resultsSent;
     if (m_resultSendLogs < 40) {
         ++m_resultSendLogs;
@@ -1794,7 +1832,7 @@ bool KismetSync::OnResultOpActivating(UObject* op) {
     if (it != m_opResults.end()) {
         auto& q = it->second;
         while (!q.empty() && now - q.front().ms > kOpResultKeepMs) q.erase(q.begin());
-        if (!q.empty()) { mask = q.front().mask; q.erase(q.begin()); }
+        if (!q.empty()) { mask = q.front().mask; WorldOrder::Get().Applied(q.front().order); q.erase(q.begin()); }
         if (q.empty()) m_opResults.erase(it);
     }
     const std::string cls = eb.Name(eb.ClassOf(op));

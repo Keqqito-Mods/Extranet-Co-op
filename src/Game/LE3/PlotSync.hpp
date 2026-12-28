@@ -53,7 +53,7 @@ private:
     // v0.21.150 (me3-qa 003805, Leviathan's dive): the host's run-once gate (REF_Save_Actions) sets its plot bool as it runs; when that
     // bool reached us before our own copy of the gate asked, ours answered "has run before" and its chain (our Atlas, the fade back
     // from black) never ran. Such a bool waits until our own gate has set it, 5 s after its level shows here at most (15 s in all).
-    struct GateHeld { int32_t index; std::string level, target; double sinceMs, shownMs; };
+    struct GateHeld { int32_t index; std::string level, target; double sinceMs, shownMs; uint32_t order = 0; };   // order: WorldOrder (v0.21.206)
     std::vector<GateHeld> m_gateHeld;
     bool m_gateHoldOn = true;                      // v0.21.151: PlotSync.cpp kGateHoldDefault
     uint64_t m_gateEpoch = 0;

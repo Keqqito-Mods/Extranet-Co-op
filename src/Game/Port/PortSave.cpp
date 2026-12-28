@@ -16,6 +16,7 @@
 #include "GameState.hpp"
 #include "PortGame.hpp"
 #include "PortHud.hpp"
+#include "PortSquad.hpp"
 #include "PortWorld.hpp"
 
 namespace ME3Coop {
@@ -151,6 +152,9 @@ void PortSave::Tick() {
         MenuLoadTick(now);                                // v0.11.0
         LoadCheckTick(now);                               // v0.19.9 (ME3 v0.18.20 Q2)
         JoinWaitTick(now);                                // v0.21.208
+#if ME_GAME == 2
+        JokerTick(now);
+#endif
     } else {
         m_inPlayMs = 0;
         RestoreNoSave();
@@ -371,6 +375,14 @@ void PortSave::HandleSaveChanged(const HostSaveChangedPacket& p) {
     const std::string what = career + "/" + file;
     Log(std::string("PortSave: host ") + (loaded ? "loaded " : "saved ") + what +
         (m_client.haveCopy ? " (identical copy already here)" : ""));
+#if ME_GAME == 2
+    // v0.21.281 (E-CR3-3): the host's save from the attack on the Normandy would make us Joker too, in a copy of our own
+    if (StayOutOfJoker()) {
+        if (loaded || m_awaitingSave || !m_missionWait.empty())
+            Log("PortSave: the host plays Joker: we don't load " + what + ", we stay on the ordinary Normandy until that is over");
+        return;
+    }
+#endif
     if (!loaded) {
         // Waiting for the host's save (we just joined, or the host started a mission)? This is it.
         // v0.4.3 followed missions this way; v0.4.4 also downloads and loads it by itself.
@@ -383,6 +395,14 @@ void PortSave::HandleSaveChanged(const HostSaveChangedPacket& p) {
             FetchAndLoad(career, file, "Host saved for " + why + ".");
             return;
         }
+#if ME_GAME == 2
+        if (EngineBridge::Get().InGame() && PortSquad::JokerLevelShown() && !PortSquad::Get().HostPlaysJoker() && !m_leave.pending && !m_menuLoad.pending) {
+            m_jokerAskedEpoch = EngineBridge::Get().WorldEpoch();   // JokerTick needn't ask
+            Log("PortSave: the host's save after its Joker section: we leave our own copy of the attack with it");
+            FetchAndLoad(career, file, "The attack is over.");
+            return;
+        }
+#endif
         if (!m_client.loadedHere) GameState::Get().SetStatus("Host saved " + what + ".");
         return;
     }
@@ -421,6 +441,30 @@ void PortSave::JoinWaitTick(double now) {
     m_awaitingSave = false;
     m_missionWait.clear();
 }
+
+#if ME_GAME == 2
+bool PortSave::StayOutOfJoker() const {
+    EngineBridge& eb = EngineBridge::Get();
+    return PortSquad::Get().HostPlaysJoker() && eb.InGame() && eb.WorldSettled() && !m_leave.pending && !m_menuLoad.pending &&
+           PortGame::IsHubMap(eb.MapName()) && PortWorld::Get().SameMapAsHost() && !PortSquad::JokerLevelShown();
+}
+
+// A client that is in the attack itself (it joined during it, or loaded the save before the host's word came): the host's world after it has the same
+// map name, so nothing told us to follow. 3 s: the host's Resume ends its section too, for 1.4 s.
+void PortSave::JokerTick(double now) {
+    if (now - m_jokerCheckMs < 250.0) return;
+    m_jokerCheckMs = now;
+    EngineBridge& eb = EngineBridge::Get();
+    const bool own = eb.InGame() && eb.WorldSettled() && PortSquad::JokerLevelShown();
+    PortSquad::Get().SetOwnJoker(own);
+    if (!own || PortSquad::Get().HostPlaysJoker() || m_leave.pending || m_menuLoad.pending || !PortWorld::Get().SameMapAsHost()) { m_jokerLeftMs = 0; return; }
+    if (m_jokerLeftMs <= 0) { m_jokerLeftMs = now; return; }
+    if (now - m_jokerLeftMs < 3000.0 || m_jokerAskedEpoch == eb.WorldEpoch()) return;
+    m_jokerAskedEpoch = eb.WorldEpoch();
+    Log("PortSave: the host's Joker section is over and we are still in our own copy of the attack: we load the host's next save");
+    AwaitHostSave("the attack on the Normandy is over");
+}
+#endif
 
 void PortSave::AwaitHostSave(const std::string& why, bool fallBack) {
     m_awaitingSave = true;

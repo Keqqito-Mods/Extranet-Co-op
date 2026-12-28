@@ -86,7 +86,7 @@ struct CoopSettings {
     std::atomic<bool> hostAlsoOnIp{true};                   // host: also listen on LAN/IP (ENet) while on Steam
     std::atomic<bool> steamJoinable{true};                  // host: rich presence so Steam friends see and join the session
     std::atomic<bool> dialogueVoting{true};                 // v0.10.0: clients vote on replies; majority picked after voteSeconds. v0.18.2 (P7): on by default, plain 1-6 in conversation mode
-    std::atomic<int> voteSeconds{10};
+    std::atomic<int> voteSeconds{5};                        // 10 until 27 Dec 2026 (user decision)
     std::atomic<bool> hotbarSquadPowers{true};              // v0.17.0 (P6): client hotbar shows the controlled squadmate's powers
     std::atomic<bool> powerSync{true};                      // v0.7.0 item 20: host re-casts client powers; ragdolls mirrored
 #if ME_GAME == 3
@@ -261,6 +261,7 @@ struct GameSnapshot {
 #endif
     int squadMedigel = -1;                       // v0.6.0: host's medi-gel (host: own, client: mirrored)
     std::string hostSpecialSection;              // v0.7.0 item 21: client: "Atlas mech" etc. while the host is in one
+    std::string hostSpecialTitle;                // ME2 v0.21.280: the banner's title instead of "The host is in a special section (...)"
     std::string hostSpecialLine;                 // ME1 v0.20.113 (D2): the ports' banner line in it ("" = "You're watching...")
     std::string grabbedBy;                       // v0.8.0 item 27: client: an enemy holds our squadmate
     std::string hostGalaxy;                      // v0.8.0 item 29: client: where the host is on the galaxy map

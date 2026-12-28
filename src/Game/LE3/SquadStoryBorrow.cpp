@@ -61,7 +61,11 @@ constexpr double kLendGoneMs = 3000.0;
 constexpr double kConvSettleMs = 1000.0;        // v0.21.185 (E4222-1): the next scene can start this long after a talk's end
 constexpr double kLendAfterMs = 500.0;          // a use must last this long (one-frame ops don't count)
 constexpr double kLendCinematicAfterMs = 1500.0;
-constexpr double kReturnAfterMs = 2000.0;       // nothing needs it and normal play for this long
+// nothing needs it and normal play for this long. v0.21.207 (the user, 27 Dec: "the borrows still tend to hold the character for a second
+// or two"): 2 s until then; of 195 returns in QA's logs 180 had control within 0.5 s of the give-back, so this wait was the delay
+constexpr double kReturnAfterMs = 1000.0;
+constexpr double kRelentReturnMs = 5000.0;      // v0.21.207: lent again within 15 s of the last return by a scene (10 s until then)
+constexpr double kCtrlWaitMs = 15000.0;         // v0.21.207: the longest we protect a squadmate given back whose player isn't seen playing it
 constexpr float kClientDriftUnits = 800.0f;     // client: correct its own copy beyond this
 constexpr double kLendCapMs = 60000.0;          // v0.15.0: longest lend outside a cutscene or conversation
 constexpr double kQuietAfterReturnMs = 30000.0; // v0.15.0: after the cap or a take-back, no new lend (but cutscenes)
@@ -295,7 +299,8 @@ void SquadManager::SetLend(uint8_t slot, bool on, const std::string& reason) {
         // again every few seconds): a Kismet action (an interaction point, a move) gets 8 s of quiet before it goes back,
         // and a lend that comes back within 15 s of the last one 10 s.
         l.returnAfterMs = LendIsKismetAction(reason) ? 8000.0 : kReturnAfterMs;
-        if (now - m_lendReturnedMs[slot] < 15000.0) l.returnAfterMs = std::max(l.returnAfterMs, 10000.0);
+        if (now - m_lendReturnedMs[slot] < 15000.0) l.returnAfterMs = std::max(l.returnAfterMs, LendIsKismetAction(reason) ? 10000.0 : kRelentReturnMs);
+        m_ctrlWaitMs[slot] = 0;   // v0.21.207
         l.capAtMs = now + kLendCapMs;                                           // v0.18.6 (D-a): the safety net
         l.predEndMs = l.predMadeMs = l.predFirstEndMs = 0;
         l.predWhich.clear();
@@ -307,7 +312,12 @@ void SquadManager::SetLend(uint8_t slot, bool on, const std::string& reason) {
         Log("SquadManager: story borrows Player " + std::to_string(slot + 1) + "'s " + name + " (" + reason + ")");
     } else {
         Log("SquadManager: " + name + " returned to Player " + std::to_string(slot + 1) + " (" + reason + ", lent " +
-            std::to_string(static_cast<int>((now - l.sinceMs) / 1000.0)) + " s)");
+            std::to_string(static_cast<int>((now - l.sinceMs) / 1000.0)) + " s)" +
+            (l.clearSinceMs > 0 ? ", " + std::to_string(static_cast<int>(now - l.clearSinceMs)) + " ms after the story let go of it" : std::string()));
+        // v0.21.207: protected until its player plays it (LentGuardTick)
+        const bool comesBack = reason != kLendGone && reason != "new area" && reason != "claim released";
+        m_ctrlWaitMs[slot] = comesBack ? now : 0;
+        m_ctrlWaitFor[slot] = m_claims[slot];
         // v0.18.6 (D-a): how good the timer was
         if (l.predFirstEndMs > 0) {
             char line[240];
@@ -563,6 +573,7 @@ void SquadManager::HostStoryBorrowTick(double now) {
                     // lent again 1.8 s later): asked again until it has stayed quiet for kConvSettleMs
                     if (quiet && l.convEndedMs <= 0) l.convEndedMs = now;
                     if (quiet && now - l.convEndedMs < kConvSettleMs) continue;
+                    if (quiet) l.clearSinceMs = l.convEndedMs;   // v0.21.207: for the log
                     l.convEndedMs = 0;
                     l.convResRef = conv;
                     if (quiet) {
@@ -678,7 +689,14 @@ void SquadManager::HostStoryBorrowTick(double now) {
                 continue;
             }
             const bool normalPlay = use.empty() && !inScene;
-            if (!normalPlay) { l.clearSinceMs = 0; continue; }
+            if (!normalPlay) {
+                // v0.21.207: how short the wait may be: a pause between two uses that a shorter one would have cut
+                if (l.clearSinceMs > 0 && now - l.clearSinceMs >= 400.0 && m_lendResumeLogs++ < 60)
+                    Log("SquadManager: the story has Player " + std::to_string(s + 1) + "'s squadmate again after " + std::to_string(static_cast<int>(now - l.clearSinceMs)) +
+                        " ms without it (" + (use.empty() ? std::string("the host's scene") : use) + ")");
+                l.clearSinceMs = 0;
+                continue;
+            }
             if (l.clearSinceMs == 0) l.clearSinceMs = now;
             // v0.21.162 (003940: Liara came back 10 s into the fight after a 70 s scene, since a talk had ended 10 s before it): the
             // longer wait is against lends that come and go every few seconds, not for one that lasted over 30 s
@@ -713,6 +731,63 @@ void SquadManager::HostStoryBorrowTick(double now) {
         }
     }
     if (m_watchSectionUntilMs > now) m_watchSectionStarted = true;
+}
+
+// v0.21.207 (the user, 27 Dec: a borrowed squadmate is protected from damage until its player has control again; me3-qa 004368: Liara's
+// shields 1000 to 610 on the host while lent, 004364: down 1.8 s after she came back). Actor.bCanBeDamaged is the game's own gate
+// (BioPawn.ModifyDamage, SFXGame.txt #11369; its bIgnoreDamage custom actions use it, and set it TRUE when they end: hence every tick).
+void SquadManager::EndLentGuard(uint8_t slot, const char* why) {
+    if (slot >= kMaxPlayers) return;
+    EngineBridge& eb = EngineBridge::Get();
+    LentGuard& g = m_lentGuard[slot];
+    if (!g.pawn) return;
+    if (g.epoch == eb.WorldEpoch() && eb.IsLiveObject(g.pawn) && !eb.IsPendingKill(g.pawn)) {
+        if (g.wasOn) Field<uint32_t>(g.pawn, Actor_Flags260) |= Actor_bCanBeDamaged;
+        if (m_lentGuardLogs++ < 60) Log("SquadManager: " + eb.NameWithNumber(g.pawn) + " can be hurt again (" + why + "; protected " +
+                                        std::to_string(static_cast<int>(EngineBridge::NowMs() - g.sinceMs)) + " ms)" + (g.wasOn ? "" : "; the game itself had its damage off"));
+    }
+    g = LentGuard{};
+}
+
+// v0.21.209 (E4380-1, 004380: at the stairs the host's matinee had 0.6 s left, so no lend; the client's copy of it was at 16.4 of 20 s and
+// moved Liara for 3.6 s more, while she lost 1000 shields and 474 health here): the client's word counts only when a matinee of ours had
+// the squadmate in the last 10 s before it began, and for 15 s at most.
+bool SquadManager::ClientSceneHolds(uint8_t slot, double now) const {
+    if (slot >= kMaxPlayers || m_heldLastMs[slot] <= 0 || now - m_heldLastMs[slot] > 500.0) return false;
+    return now - m_heldSinceMs[slot] < kCtrlWaitMs && m_hostSceneMs[slot] > 0 && m_heldSinceMs[slot] - m_hostSceneMs[slot] < 10000.0;
+}
+
+void SquadManager::LentGuardTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (now - m_hostSceneCheckMs >= 100.0) {   // v0.21.209
+        m_hostSceneCheckMs = now;
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            if (m_claims[s] == SquadmateID::None || !NetManager::Get().IsSlotReady(s)) { m_hostSceneMs[s] = m_heldLastMs[s] = 0; continue; }
+            APawn* p = FindCompanion(m_claims[s]);
+            if (p && CutsceneWatch::Get().PlayingHolding(p)) m_hostSceneMs[s] = now;
+        }
+    }
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        LentGuard& g = m_lentGuard[s];
+        const bool waited = m_ctrlWaitMs[s] > 0 && now - m_ctrlWaitMs[s] >= kCtrlWaitMs;
+        if (waited || m_ctrlWaitFor[s] != m_claims[s]) m_ctrlWaitMs[s] = 0;
+        const bool on = m_claims[s] != SquadmateID::None && NetManager::Get().IsSlotReady(s) &&
+                        (m_lend[s].active || m_ctrlWaitMs[s] > 0 || ClientSceneHolds(s, now));   // v0.21.209: or its player's own scene has it
+        APawn* want = on ? FindCompanion(m_claims[s]) : nullptr;
+        if (g.pawn && (g.pawn != want || g.epoch != eb.WorldEpoch()))
+            EndLentGuard(s, waited ? "its player wasn't seen playing it" : on ? "another body" : !NetManager::Get().IsSlotReady(s) ? "its player left" :   // v0.21.208 (004374)
+                            m_claims[s] == SquadmateID::None ? "its claim ended" : "its player has it");
+        if (!want || !eb.IsLiveObject(want) || eb.IsPendingKill(want)) continue;
+        uint32_t& f = Field<uint32_t>(want, Actor_Flags260);
+        if (!g.pawn) {
+            g.pawn = want;
+            g.epoch = eb.WorldEpoch();
+            g.sinceMs = now;
+            if (m_lentGuardLogs++ < 60) Log("SquadManager: " + eb.NameWithNumber(want) + " takes no damage until Player " + std::to_string(s + 1) + " plays it again" +
+                                            (!m_lend[s].active && m_ctrlWaitMs[s] <= 0 ? " (not lent; the scene still plays on its player's screen)" : ""));
+        }
+        if (f & Actor_bCanBeDamaged) { g.wasOn = true; f &= ~Actor_bCanBeDamaged; }
+    }
 }
 
 void SquadManager::SendLentTransforms(double now) {
@@ -928,33 +1003,93 @@ bool SquadManager::MoveWeaponLights(APawn* from, APawn* to, const char* why) {
 }
 
 // v0.18.8b (WORKLIST_2026-10-22c S3: Kaidan came back inside a wall): a squadmate the lend moved without collision gets
-// its collision back where it stands, which may be in geometry here (the host's spot in a level this client didn't
-// have). SetLocation with collision on refuses a spot inside geometry, so try where it is, the host's last spot, a ring
-// around them, then the nearest path nodes, and log where it ends up.
+// its collision back where it stands, which may be in geometry here (the host's spot in a level this client didn't have).
+// SetLocation with collision on refuses a spot inside geometry, so other spots are tried and the log names the one taken.
+// v0.21.208 (E4373-1, 004373: in the crawl tunnel under the Normandy's CIC every spot in the tunnel was refused and the first one
+// accepted lay 200 units beside it and 80 up, outside the level: Liara fell out of the world): first where it stands and the host's
+// last spot, a little higher, then the same crouched; any other spot needs a floor close below and a free line from the host's.
 void SquadManager::PutOnSolidGround(APawn* pawn) {
     EngineBridge& eb = EngineBridge::Get();
     if (!pawn || !eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn)) return;
     const FVector here = eb.Location(pawn);
-    std::vector<FVector> spots{ here };
-    if (m_haveLentPos) spots.push_back(m_lentPos);
-    for (const FVector& c : std::vector<FVector>(spots)) {
-        const float ring[][3] = { {0, 0, 50}, {120, 0, 50}, {-120, 0, 50}, {0, 120, 50}, {0, -120, 50}, {200, 200, 80}, {-200, -200, 80} };
-        for (auto& r : ring) spots.push_back(FVector(c.X + r[0], c.Y + r[1], c.Z + r[2]));
-    }
+    const FVector lent = m_haveLentPos ? m_lentPos : here;
+    auto height = [&]() {
+        UObject* cyl = Field<UObject*>(pawn, Pawn_CylinderComponent);
+        const float h = cyl && eb.IsLiveObject(cyl) ? Field<float>(cyl, Cylinder_CollisionHeight) : 0.0f;
+        return std::isfinite(h) && h > 10.0f && h < 300.0f ? h : 90.0f;
+    };
     auto tryAt = [&](const FVector& at) {
         Parms::SetLocation loc{ { at.X, at.Y, at.Z }, 0, 0 };
         eb.Call(pawn, "SetLocation", "Actor", &loc);
         return loc.ReturnValue != 0;
     };
-    for (size_t i = 0; i < spots.size(); ++i) {
-        if (!tryAt(spots[i])) continue;
-        if (i == 0) return;   // where it stands is free
-        char line[200];
-        snprintf(line, sizeof(line), "SquadManager: %s was in geometry after the lend; put back on solid ground at (%.0f, %.0f, %.0f)",
-                 eb.NameWithNumber(pawn).c_str(), spots[i].X, spots[i].Y, spots[i].Z);
+    // a box, not a line: a line's floor doesn't always hold a body (003704). World only.
+    auto hits = [&](const FVector& from, const FVector& to, float half, FVector* at) {
+        Parms::ActorTrace t{};
+        t.TraceStart = { from.X, from.Y, from.Z };
+        t.TraceEnd = { to.X, to.Y, to.Z };
+        t.bTraceActors = 0;
+        t.Extent = { half, half, half };
+        if (!eb.Call(pawn, "Trace", "Actor", &t) || !t.ReturnValue) return false;
+        if (at) *at = FVector(t.HitLocation.X, t.HitLocation.Y, t.HitLocation.Z);
+        return true;
+    };
+    auto floorBelow = [&](const FVector& s) {
+        FVector at;
+        return hits(s, FVector(s.X, s.Y, s.Z - height() - 120.0f), 20.0f, &at) && at.Z < s.Z - 1.0f;   // a hit at the start is a spot inside something
+    };
+    auto freeLine = [&](const FVector& s) { return !hits(lent, s, 10.0f, nullptr); };
+    int refused = 0, noFloor = 0, walled = 0;
+    auto done = [&](const char* how) {
+        const FVector at = eb.Location(pawn);
+        char line[320];
+        snprintf(line, sizeof(line), "SquadManager: %s was in geometry after the lend; put back on solid ground at (%.0f, %.0f, %.0f), %s; it stood at "
+                 "(%.0f, %.0f, %.0f), the host's at (%.0f, %.0f, %.0f) (spots refused %d, without a floor %d, behind a wall %d)",
+                 eb.NameWithNumber(pawn).c_str(), at.X, at.Y, at.Z, how, here.X, here.Y, here.Z, lent.X, lent.Y, lent.Z, refused, noFloor, walled);
         Log(line);
-        return;
+    };
+    if (tryAt(here)) return;   // where it stands is free
+    const float lifts[] = { 0.0f, 2.0f, 5.0f, 10.0f, 20.0f, 35.0f, 50.0f };
+    // the spot itself, a little higher; the host's needs a floor here too (its level may be missing)
+    auto nearSpot = [&](const FVector& at, bool needFloor) {
+        if (needFloor && !floorBelow(FVector(at.X, at.Y, at.Z + 5.0f))) { ++noFloor; return false; }
+        for (float up : lifts) {
+            if (tryAt(FVector(at.X, at.Y, at.Z + up))) return true;
+            ++refused;
+        }
+        return false;
+    };
+    if (nearSpot(here, false)) { done("where it stood"); return; }
+    if (m_haveLentPos && nearSpot(lent, true)) { done("at the host's spot"); return; }
+    // crouched (as PuppetCrouch does it): the tunnel's own height. The game stands it up again where there is room.
+    if (eb.IsA(pawn, "BioPawn") && !eb.IsDownOrDead(pawn) && !(Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched)) {
+        const float tall = height();
+        Parms::BoolParm down{ 1u }, up{ 0u };
+        eb.Call(pawn, "ShouldCrouch", "Pawn", &down);
+        eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &down);
+        if (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) {
+            const float lower = std::max(0.0f, tall - height());   // a crouched body's middle is this much lower on the same floor
+            const char* how = nullptr;
+            if (nearSpot(FVector(here.X, here.Y, here.Z - lower), false)) how = "where it stood, crouched";
+            else if (m_haveLentPos && nearSpot(FVector(lent.X, lent.Y, lent.Z - lower), true)) how = "at the host's spot, crouched";
+            eb.Call(pawn, "ShouldCrouch", "Pawn", &up);
+            if (how) { done(how); return; }
+            eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &up);
+        } else {
+            eb.Call(pawn, "ShouldCrouch", "Pawn", &up);
+        }
     }
+    auto checked = [&](const FVector& s, bool line) {
+        if (!floorBelow(s)) { ++noFloor; return false; }
+        if (line && !freeLine(s)) { ++walled; return false; }
+        if (tryAt(s)) return true;
+        ++refused;
+        return false;
+    };
+    const float ring[][3] = { {120, 0, 50}, {-120, 0, 50}, {0, 120, 50}, {0, -120, 50}, {200, 200, 80}, {-200, -200, 80} };
+    for (auto& r : ring) if (checked(FVector(here.X + r[0], here.Y + r[1], here.Z + r[2]), true)) { done("beside it"); return; }
+    if (m_haveLentPos)
+        for (auto& r : ring) if (checked(FVector(lent.X + r[0], lent.Y + r[1], lent.Z + r[2]), true)) { done("beside the host's spot"); return; }
     // the nearest path nodes within 1500 units
     std::vector<std::pair<float, FVector>> navs;
     UClass* nav = eb.FindClass("NavigationPoint");
@@ -964,20 +1099,27 @@ void SquadManager::PutOnSolidGround(APawn* pawn) {
         if (!o || !eb.IsA(o, nav) || eb.IsPendingKill(o)) continue;
         const FVector l = eb.Location(static_cast<AActor*>(o));
         const float d = (l - here).Size();
-        if (d < 1500.0f) navs.emplace_back(d, l);
+        if (d < 1500.0f) navs.emplace_back(d, FVector(l.X, l.Y, l.Z + 50.0f));
     }
     std::sort(navs.begin(), navs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (size_t i = 0; i < navs.size() && i < 8; ++i) {
-        const FVector at(navs[i].second.X, navs[i].second.Y, navs[i].second.Z + 50.0f);
-        if (!tryAt(at)) continue;
-        char line[200];
-        snprintf(line, sizeof(line), "SquadManager: %s was in geometry after the lend; put back on solid ground at a path node (%.0f, %.0f, %.0f), %.0f units away",
-                 eb.NameWithNumber(pawn).c_str(), at.X, at.Y, at.Z, navs[i].first);
-        Log(line);
-        return;
+    if (navs.size() > 8) navs.resize(8);
+    for (const auto& n : navs) if (checked(n.second, true)) { done("at a path node in sight"); return; }
+    // the host's body stands there, so there is room for a player: without world collision for the move, as PuppetMoveRefused does it
+    if (m_haveLentPos && floorBelow(FVector(lent.X, lent.Y, lent.Z + 5.0f))) {
+        uint32_t& flags = Field<uint32_t>(pawn, Actor_Flags260);
+        const uint32_t world = flags & Actor_bCollideWorld;
+        flags &= ~Actor_bCollideWorld;
+        const bool ok = tryAt(lent);
+        flags = (flags & ~Actor_bCollideWorld) | world;
+        if (ok) { done("at the host's spot, world collision off for the move"); return; }
+        ++refused;
     }
-    Log("SquadManager: " + eb.NameWithNumber(pawn) + " may be in geometry after the lend: no free spot found nearby (" +
-        std::to_string(navs.size()) + " path nodes tried)");
+    for (const auto& n : navs) if (checked(n.second, false)) { done("at a path node out of sight"); return; }
+    char line[260];
+    snprintf(line, sizeof(line), "SquadManager: %s may be in geometry after the lend at (%.0f, %.0f, %.0f): no free spot with a floor nearby; left there "
+             "(spots refused %d, without a floor %d, behind a wall %d; %d path nodes)",
+             eb.NameWithNumber(pawn).c_str(), here.X, here.Y, here.Z, refused, noFloor, walled, static_cast<int>(navs.size()));
+    Log(line);
 }
 
 void SquadManager::EndLendPuppet(const char* why) {
@@ -1056,7 +1198,19 @@ void SquadManager::ProbeLend(const std::string& args) {
     if (!net.IsHost()) { Log("SquadManager: lend: host only (use `sim host 1` on one PC)"); return; }
     if (args == "off" || args.empty()) {
         for (uint8_t s = 1; s < kMaxPlayers; ++s) if (m_lend[s].active) SetLend(s, false, "probe off");
-        if (args.empty()) Log("SquadManager: lend <slot> [seconds] [reason] | lend off");
+        if (args.empty()) Log("SquadManager: lend <slot> [seconds] [reason] | lend off | lend skip <slot> [seconds 30]");
+        return;
+    }
+    // v0.21.210 (me3-qa 004391: a lend at Cit004's stairs hangs on some tenths of a second): no new lend of this player's squadmate by a story
+    // op for a while (cutscenes and conversations still lend it), as after a take-back
+    if (args.rfind("skip", 0) == 0) {
+        int sl = 0;
+        double hold = 30.0;
+        const int n = sscanf(args.c_str() + 4, "%d %lf", &sl, &hold);
+        if (n < 1 || sl < 1 || sl >= kMaxPlayers || !(hold >= 1.0 && hold <= 600.0)) { Log("SquadManager: lend skip <slot 1|2> [seconds 1-600]"); return; }
+        if (m_lend[sl].active) { Log("SquadManager: lend skip: FAILED, Player " + std::to_string(sl + 1) + "'s squadmate is lent now"); return; }
+        m_lend[sl].quietUntilMs = EngineBridge::NowMs() + hold * 1000.0;
+        Log("SquadManager: lend skip: OK, no story op lends Player " + std::to_string(sl + 1) + "'s squadmate for " + std::to_string(static_cast<int>(hold)) + " s");
         return;
     }
     char* end = nullptr;

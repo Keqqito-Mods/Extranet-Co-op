@@ -12,6 +12,7 @@
 #include "Network/NetManager.hpp"
 #include "Util/KeyNames.hpp"
 #include "Util/Validation.hpp"
+#include "Util/VoteTally.hpp"
 #include "GameState.hpp"
 #include "Gamepad.hpp"
 #include "PadCombos.hpp"
@@ -751,6 +752,8 @@ void WorldSync::PollDialogue(double now) {
                 }
                 // v0.21.53 (DECISIONS 088492eb, 9 Dec: "the sub-menu should allow for a return vote"): the sub-menu's Return, one more line
                 if (retPos >= 0 && p.numReplies < kMaxDialogueReplies) {
+                    // v0.21.220: never at Investigate's position (left empty and out of the mask), so a late vote for one can't be the other
+                    if (invPos < 0 && p.numReplies + 1 < kMaxDialogueReplies) ++p.numReplies;
                     std::string label;
                     if (m_convHandler) ResolveTlk(Field<int32_t>(m_convHandler, ConvHandler_srTextReturn), label);
                     m_voteReturn = p.numReplies;
@@ -786,6 +789,8 @@ void WorldSync::PollDialogue(double now) {
         p.voteOpen = p.voteMask ? 1 : 0;
         const double left = GameState::Get().Settings().voteSeconds.load() - (EngineBridge::NowMs() - m_voteStartMs) / 1000.0;
         p.voteSecondsLeft = static_cast<uint8_t>(std::max(0.0, std::min(255.0, std::ceil(left))));
+        if (left <= 0.0 && m_voteGraceMs >= 0)   // v0.21.218: the others' last seconds; 0 = open without a clock (nobody has voted)
+            p.voteSecondsLeft = static_cast<uint8_t>(std::max(1.0, std::ceil((kVoteGraceMs - (EngineBridge::NowMs() - m_voteGraceMs)) / 1000.0)));
     }
     if (memcmp(&p, &m_lastDialogue, sizeof(p)) != 0) {
         m_lastDialogue = p;
@@ -2854,7 +2859,11 @@ void WorldSync::HandleVote(uint8_t slot, const DialogueVotePacket& p) {
         Log("WorldSync: Player " + std::to_string(slot + 1) + "'s vote came for another wheel; ignored");
         return;
     }
-    if (p.reply >= m_lastDialogue.numReplies) return;
+    if (p.reply >= m_lastDialogue.numReplies || p.reply >= kMaxDialogueReplies) return;
+    if (!(m_lastDialogue.voteMask & (1u << p.reply))) {   // v0.21.220: sent before the wheel's change of level reached that player
+        Log("WorldSync: Player " + std::to_string(slot + 1) + "'s vote for line " + std::to_string(p.reply + 1) + " isn't on the host's wheel now; ignored");
+        return;
+    }
     m_votes[slot] = p.reply;
     Log("WorldSync: Player " + std::to_string(slot + 1) + " votes for reply " + std::to_string(p.reply + 1) + " (" +
         SafeString(m_lastDialogue.replies[p.reply]) + ")");
@@ -2865,6 +2874,13 @@ void WorldSync::HandleVote(uint8_t slot, const DialogueVotePacket& p) {
 static bool ClientCanVote() {
     EngineBridge& eb = EngineBridge::Get();
     return eb.InGame() && _stricmp(eb.MapName().c_str(), "EntryMenu") != 0;
+}
+
+// In our scene: lent to it or a position in the last 10 s, and in a hub scene only its watchers.
+bool WorldSync::VoterHere(uint8_t slot) const {
+    const uint8_t hub = CutsceneWatch::Get().HubSceneMask();
+    return NetManager::Get().IsSlotReady(slot) && (SquadManager::Get().LentToStory(slot) || SquadManager::Get().RemoteAgeMs(slot) < 10000.0) &&
+           (!hub || (hub & (1u << slot)));
 }
 
 void WorldSync::VoteTick(double now) {
@@ -2885,6 +2901,11 @@ void WorldSync::VoteTick(double now) {
             m_myVoteSeenMs = now;
             m_myVoteLoggedCount = -1;
             m_myVoteNoBoxLogged = false;
+        }
+        // v0.21.218: Investigate and Return keep the entry, and the host starts a new round: our old vote's line isn't there any more
+        if (m_myVote >= 0 && (!(d.voteMask & (1u << m_myVote)) || SafeString(d.replies[m_myVote]) != m_myVoteText)) {
+            Log("WorldSync: the host's wheel changed; our vote for " + m_myVoteText + " is cleared");
+            m_myVote = -1;
         }
         const std::string voteWhere = "the host's vote is open on conversation " + std::to_string(d.conversationResRef) + " entry " + std::to_string(d.currentEntry);
         if (CutsceneWatch::Get().HubSceneNotWatching() && !m_voteLocalConv) {
@@ -2941,6 +2962,7 @@ void WorldSync::VoteTick(double now) {
             v.entry = d.currentEntry;
             net.SendToHost(CH_WORLD, v, true);
             m_myVote = i;
+            m_myVoteText = SafeString(d.replies[i]);
             Log("WorldSync: we vote for reply " + std::to_string(i + 1) + " (" + SafeString(d.replies[i]) + ") with key " + std::to_string(k + 1));
             break;
         }
@@ -2958,27 +2980,68 @@ void WorldSync::VoteTick(double now) {
         m_voteResRef = resRef;
         m_voteEntry = entry;
         m_voteStartMs = now;
+        m_voteGraceMs = -1;
+        m_voteLevel = -1;
         m_voteDone = false;
         for (int& v : m_votes) v = -1;
         Log("WorldSync: vote open on conversation " + std::to_string(resRef) + " entry " + std::to_string(entry) +
             " (" + std::to_string(c.voteSeconds.load()) + " s; the host can pick any time)");
         return;
     }
-    if (m_voteDone || now - m_voteStartMs < c.voteSeconds.load() * 1000.0) return;
+    if (!m_voteDone && entry == m_hostAnsweredEntry) {   // v0.21.219 (E26-1): a reply of this wheel plays: no more votes, the boxes close
+        m_voteDone = true;
+        VoteListSlotsCheck();
+        Log("WorldSync: vote closed: a reply was picked on the host's wheel");
+        return;
+    }
+    // v0.21.220: the host clicked Investigate or Return itself (SelectConversationEntry refills the wheel's slots at once): a new round
+    if (entry != m_hostAnsweredEntry && WheelOpen(ctrl)) {
+        uint16_t shown = 0;
+        int invPos = -1, retPos = -1;
+        if (HostWheelSlots(ctrl, shown, invPos, &retPos)) {
+            const int level = retPos >= 0 ? 1 : 0;
+            const bool changed = m_voteLevel >= 0 && level != m_voteLevel;
+            m_voteLevel = level;
+            if (changed) {
+                m_voteDone = false;
+                m_voteStartMs = now;
+                m_voteGraceMs = -1;
+                m_lastDialogueMs = 0;   // the new list goes out in this tick
+                for (int& v : m_votes) v = -1;
+                Log(std::string("WorldSync: the host ") + (level ? "opened the wheel's sub-menu" : "went back to the wheel's top menu") + " itself: a new vote on it");
+                return;
+            }
+        }
+    }
+    const double overMs = now - m_voteStartMs - c.voteSeconds.load() * 1000.0;
+    if (m_voteDone || overMs < 0) return;
+    // v0.21.218 (user decisions 27 Dec 2026): the time is up. Nobody has voted: the box stays open without a clock; once someone has, the others
+    // in our scene (VoterHere) get kVoteGraceMs more; then the votes in decide (the rule: VoteTally.hpp).
+    Voter who[kMaxPlayers] = {};
+    for (uint8_t s = 1; s < kMaxPlayers; ++s)
+        if (net.IsSlotReady(s)) who[s] = VoterHere(s) ? Voter::Here : Voter::Away;
+    VoteTally tally = TallyVotes(m_votes, who, kMaxPlayers, kMaxDialogueReplies, false);
+    if (tally.voters == 0) m_voteGraceMs = -1;
+    else if (m_voteGraceMs < 0) m_voteGraceMs = now;
+    if (m_voteGraceMs >= 0 && now - m_voteGraceMs >= kVoteGraceMs) tally = TallyVotes(m_votes, who, kMaxPlayers, kMaxDialogueReplies, true);
+    if (tally.next == VoteTally::Next::StayOpen) {
+        if (m_voteLateStartMs != m_voteStartMs) {
+            m_voteLateStartMs = m_voteStartMs;
+            Log("WorldSync: the vote's time is up with " + std::to_string(tally.voters) + " vote(s); it stays open for " + std::to_string(tally.missing) +
+                " player(s) who can still vote (once a vote is in, 10 s more; the host can pick any time)");
+        }
+        return;
+    }
     m_voteDone = true;
     VoteListSlotsCheck();
-    int counts[kMaxDialogueReplies] = {};
-    int voters = 0;
-    for (uint8_t s = 1; s < kMaxPlayers; ++s)
-        if (m_votes[s] >= 0 && m_votes[s] < kMaxDialogueReplies && net.IsSlotReady(s)) { ++counts[m_votes[s]]; ++voters; }
-    int best = -1, bestCount = 0;
-    bool tie = false;
-    for (int i = 0; i < kMaxDialogueReplies; ++i) {
-        if (counts[i] > bestCount) { best = i; bestCount = counts[i]; tie = false; }
-        else if (counts[i] == bestCount && bestCount > 0) tie = true;
-    }
-    if (best < 0 || tie) { Log("WorldSync: vote closed: " + std::string(voters ? "tie" : "no votes") + "; the host decides"); return; }
+    if (overMs > 500.0) Log("WorldSync: the open vote is decided " + std::to_string(static_cast<int>(overMs / 1000.0)) + " s after its time was up");
+    const int best = tally.best, bestCount = tally.bestCount, voters = tally.voters;
+    if (tally.next != VoteTally::Next::Pick) { Log("WorldSync: vote closed: " + std::string(voters ? "tie" : "no votes") + "; the host decides"); return; }
     EngineBridge& eb = EngineBridge::Get();
+    if ((best == m_voteInvestigate || best == m_voteReturn) && !WheelOpen(ctrl)) {   // v0.21.219: as for a plain reply below
+        Log("WorldSync: vote closed: Investigate or Return, but a reply was already picked on the wheel; the sub-menu stays as it is");
+        return;
+    }
     if (best == m_voteInvestigate) {
         // v0.21.19 (DECISIONS 4f541bed): Investigate won: the host's wheel opens its sub-menu (the game's own wheel click), and a
         // new round votes on the sub-menu's replies (the dialogue state now lists them)
@@ -2992,8 +3055,11 @@ void WorldSync::VoteTick(double now) {
         Log("WorldSync: vote closed: Investigate (" + std::to_string(bestCount) + " of " + std::to_string(voters) + " votes): the wheel's sub-menu " +
             (open ? "is open; a new vote on its replies" : "did NOT open (" + std::string(called ? "the wheel refused" : "call FAILED") + "); the host decides"));
         if (!open) return;
+        m_voteLevel = -1;
+        m_lastDialogueMs = 0;
         m_voteDone = false;
         m_voteStartMs = now;
+        m_voteGraceMs = -1;
         for (int& v : m_votes) v = -1;
         return;
     }
@@ -3010,8 +3076,11 @@ void WorldSync::VoteTick(double now) {
         Log("WorldSync: vote closed: Return (" + std::to_string(bestCount) + " of " + std::to_string(voters) + " votes): the wheel " +
             (back ? "is back on its top menu; a new vote on it" : "did NOT leave its sub-menu (" + std::string(called ? "the wheel refused" : "call FAILED") + "); the host decides"));
         if (!back) return;
+        m_voteLevel = -1;
+        m_lastDialogueMs = 0;
         m_voteDone = false;
         m_voteStartMs = now;
+        m_voteGraceMs = -1;
         for (int& v : m_votes) v = -1;
         return;
     }
@@ -3028,6 +3097,61 @@ void WorldSync::VoteTick(double now) {
     if (q.ReturnValue) eb.Call(ctrl, "SkipNode", "BioConversationController", &sk);
     Log("WorldSync: vote closed: reply " + std::to_string(best + 1) + " (" + SafeString(m_lastDialogue.replies[best]) + ", " +
         std::to_string(bestCount) + " of " + std::to_string(voters) + " votes) " + (q.ReturnValue ? "picked" : "REFUSED by the wheel"));
+}
+
+// v0.21.220 (me3-qa): the host's own click on its dialogue wheel, as BioSFHandler_Conversation.SelectEntry does it: SelectConversationEntry
+// with the wheel position, then SkipNode when it says a reply was chosen. <n> is the n-th line of the vote list (Investigate and Return too).
+void WorldSync::ProbeConvClick(const std::string& what) {
+    if (NetManager::Get().IsClient()) { Log("BodyProbe: convclick refused (on a client: the host picks)"); return; }
+    UObject* ctrl = LocalFullConversation();
+    uint16_t shown = 0;
+    int invPos = -1, retPos = -1, pos = -1;
+    if (!ctrl || !WheelOpen(ctrl)) { Log("BodyProbe: convclick " + what + ": no reply wheel open; nothing clicked"); return; }
+    if (!HostWheelSlots(ctrl, shown, invPos, &retPos)) { Log("BodyProbe: convclick " + what + ": the wheel's slots don't match this entry yet; nothing clicked"); return; }
+    if (what == "investigate") pos = invPos;
+    else if (what == "return") pos = retPos;
+    else {
+        int order[kMaxDialogueReplies];
+        const int count = m_lastDialogue.voteOpen ? VoteOrder(m_lastDialogue, order) : 0;
+        const int line = std::atoi(what.c_str());
+        if (line < 1 || line > count) {
+            Log("BodyProbe: convclick '" + what + "': investigate|return|<n> expected; the vote list has " + std::to_string(count) + " lines now; nothing clicked");
+            return;
+        }
+        const int want = order[line - 1];
+        auto& avail = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
+        if (want == m_voteInvestigate) pos = invPos;
+        else if (want == m_voteReturn) pos = retPos;
+        else for (int s = 0; s < ConvHandler_SlotCount && pos < 0; ++s) {
+            const int32_t v = Field<int32_t>(m_convHandler, ConvHandler_SlotsUsed + static_cast<size_t>(s) * sizeof(int32_t));
+            if (v >= 0 && avail.Data && v < avail.Count && avail.Data[v] == want) pos = s;
+        }
+    }
+    if (pos < 0) { Log("BodyProbe: convclick " + what + ": not on the wheel now; nothing clicked"); return; }
+    Parms::SelectConversationEntry sel{};
+    sel.nWheelLocation = static_cast<uint8_t>(pos);
+    const bool called = EngineBridge::Get().Call(m_convHandler, "SelectConversationEntry", "BioSFHandler_Conversation", &sel);
+    Parms::BoolReturn sk{ 0 };
+    if (called && sel.ReturnValue) EngineBridge::Get().Call(ctrl, "SkipNode", "BioConversationController", &sk);
+    const bool sub = (Field<uint32_t>(m_convHandler, ConvHandler_Flags3E8) & ConvHandler_bDisplayInvestigateSubMenu) != 0;
+    Log("BodyProbe: convclick " + what + ": wheel position " + std::to_string(pos) + ", " +
+        (called ? "returned " + std::to_string(sel.ReturnValue ? 1 : 0) : std::string("call FAILED")) +
+        (sel.ReturnValue ? std::string(", SkipNode ") + (sk.ReturnValue ? "ok" : "refused") : std::string()) + ", the sub-menu is " + (sub ? "open" : "closed"));
+}
+
+// v0.21.220 (me3-qa): a vote sent without any check here, as one that was on its way when the host's wheel changed. <reply> is the number
+// in 'we vote for reply <n>', not the box's line.
+void WorldSync::ProbeVoteRaw(const std::string& args) {
+    if (!NetManager::Get().IsClient()) { Log("BodyProbe: voteraw refused (clients only)"); return; }
+    int reply = 0, conv = m_remoteDialogue.conversationResRef, entry = m_remoteDialogue.currentEntry;
+    sscanf(args.c_str(), "%d %d %d", &reply, &conv, &entry);
+    if (reply < 1 || reply > kMaxDialogueReplies) { Log("BodyProbe: voteraw <reply 1-" + std::to_string(kMaxDialogueReplies) + "> [<conversation> <entry>]"); return; }
+    DialogueVotePacket v{};
+    v.reply = static_cast<uint8_t>(reply - 1);
+    v.conversationResRef = conv;
+    v.entry = entry;
+    NetManager::Get().SendToHost(CH_WORLD, v, true);
+    Log("BodyProbe: voteraw: sent reply " + std::to_string(reply) + " for conversation " + std::to_string(conv) + " entry " + std::to_string(entry) + ", unchecked");
 }
 
 // v0.21.51 (me3-qa, V2150-1: the relay watcher can't press Ctrl+<n>): probe "vote <n>" casts the same vote as Ctrl+n, the n-th
@@ -3055,6 +3179,7 @@ void WorldSync::ProbeVote(int line) {
     v.entry = d.currentEntry;
     net.SendToHost(CH_WORLD, v, true);
     m_myVote = i;
+    m_myVoteText = SafeString(d.replies[i]);
     Log("BodyProbe: vote: line " + std::to_string(line) + " (" + SafeString(d.replies[i]) + ") sent for conversation " +
         std::to_string(d.conversationResRef) + " entry " + std::to_string(d.currentEntry));
 }
@@ -3081,14 +3206,25 @@ void WorldSync::FillVote(GameSnapshot& s) const {
         }
         // v0.15.1 (Cowork: the "9 s" stood still after an injected open): count down locally from the host's last
         // value instead of showing it until the next resend.
-        s.voteSecondsLeft = static_cast<float>(std::max(0.0, d.voteSecondsLeft - (EngineBridge::NowMs() - m_remoteDialogueMs) / 1000.0));
+        if (d.voteSecondsLeft > 0)   // v0.21.218: 0 = open without a clock: no time in the box
+            s.voteSecondsLeft = static_cast<float>(std::max(0.0, d.voteSecondsLeft - (EngineBridge::NowMs() - m_remoteDialogueMs) / 1000.0));
         return;
     }
     if (m_voteEntry < 0) return;
     for (uint8_t p = 1; p < kMaxPlayers; ++p)
         if (m_votes[p] >= 0 && m_votes[p] < m_lastDialogue.numReplies)
             s.voteLines.push_back(SquadManager::Get().PlayerName(p) + ": " + SafeString(m_lastDialogue.replies[m_votes[p]]));
-    if (!m_voteDone) s.voteSecondsLeft = static_cast<float>(std::max(0.0, GameState::Get().Settings().voteSeconds.load() - (EngineBridge::NowMs() - m_voteStartMs) / 1000.0));
+    if (m_voteDone) return;
+    if (s.voteLines.empty() && m_lastDialogue.active && m_lastDialogue.voteOpen) {   // v0.21.221 (user decision 27 Dec): nobody has voted yet
+        std::vector<std::string> names;
+        for (uint8_t p = 1; p < kMaxPlayers; ++p) if (VoterHere(p)) names.push_back(SquadManager::Get().PlayerName(p));
+        const std::string line = VoteWaitingLine(names);
+        if (!line.empty()) s.voteLines.push_back(line);
+    }
+    const double t = EngineBridge::NowMs();
+    const double left = m_voteGraceMs >= 0 ? (kVoteGraceMs - (t - m_voteGraceMs)) / 1000.0
+                                           : GameState::Get().Settings().voteSeconds.load() - (t - m_voteStartMs) / 1000.0;
+    if (left > 0.0) s.voteSecondsLeft = static_cast<float>(left);
 }
 
 } // namespace ME3Coop

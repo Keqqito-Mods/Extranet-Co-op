@@ -499,6 +499,9 @@ bool SetBlackScreen(UObject* handler, bool show);   // Show / Hide(bWithFade = t
 
 // ---- Stage 1 probes (src/Game/<game>/Stage1Probe.cpp) ------------------------------------------------------------
 void ProbeTick();
+// v0.21.272 (DECISIONS 27 Dec, PortBorrow): this pawn takes no damage here until it is called with off. Once on, once off, for the same pawn;
+// after a new world the pawn is just forgotten. False = it didn't take (then no off either)
+bool SetNoDamage(APawn* pawn, bool on);
 void ProbeRun(const std::string& line);
 
 } // namespace PortGame

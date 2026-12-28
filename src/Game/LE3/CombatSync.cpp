@@ -1,5 +1,6 @@
 #include "ClassScan.hpp"
 #include "CombatSync.hpp"
+#include "CutsceneWatch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -481,6 +482,71 @@ void CombatSync::ScaleEnemyHealth(APawn* pawn) {
 // factor: bonus' = (1 + bonus) x damage% - 1. (Cowork single-PC run of v0.6.0: multiplying the bonus
 // itself turned 0.04 into 0.05, i.e. no real change, and would have lowered damage on easy levels.)
 // The handler recomputes it on Update() (difficulty changes), so a value we didn't write is the game's.
+// v0.21.204 (me3-qa 004204, 004222, 004229, 004304: EDI stood 2170 units off here for 8 to 60 s after the clone mission's crawl): the
+// host's game leaves her at z -42 in the tunnel's end, 33 units into the floor (its floor holds pawns at -9). SetLocation fits the
+// cylinder at the new spot, so ours was refused every frame and stayed at the tunnel's start until the host's moved. Players' copies
+// have had this since v0.21.92 (SquadManager::PuppetMoveRefused). Here: first a little above the spot with the collision on, so ours
+// stands on the floor; then the exact spot with world collision off for the move, then with actor collision off too.
+// v0.21.212 (me3-qa 004408): our copy of an enemy, or of a squadmate nobody plays, crouches and stands as the host's does (the game's own way, as
+// SquadManager::PuppetCrouch). Until then it stood: 33 units too high behind low cover, and a client's shots were measured on that body.
+void CombatSync::CopyCrouch(uint32_t id, APawn* pawn, RemoteEnemy& r, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const bool have = (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) != 0;
+    if (have == r.crouched || r.dead || r.ragdoll || r.hidden || !eb.IsA(pawn, "BioPawn") || eb.IsDownOrDead(pawn) ||
+        Field<int32_t>(pawn, BioPawn_CurrentCustomAction) != 0 || CutsceneWatch::Get().PlayingHolding(pawn)) { r.crouchOffMs = 0; return; }
+    if (r.crouchOffMs <= 0) { r.crouchOffMs = now; return; }
+    if (now - r.crouchOffMs < 100.0 || now < r.crouchTryMs) return;
+    const float before = eb.Location(pawn).Z;
+    Parms::BoolParm p{ r.crouched ? 1u : 0u };
+    eb.Call(pawn, "ShouldCrouch", "Pawn", &p);
+    eb.Call(pawn, "SetCrouchStateInstantly", "BioPawn", &p);
+    const bool ok = ((Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) != 0) == r.crouched;
+    r.crouchTryMs = now + (ok ? 250.0 : 2000.0);   // refused: no room to stand, or a kind of pawn that can't crouch
+    if (m_copyCrouchLogs++ < 300) {   // v0.21.213: 30 were used up before the sample that mattered (004413)
+        char line[220];
+        snprintf(line, sizeof(line), "CombatSync: our %s (host pawn %u) %s as the host's: %s, height %.0f -> %.0f", eb.NameWithNumber(pawn).c_str(), id,
+                 r.crouched ? "crouches" : "stands up", ok ? "OK" : "REFUSED", before, eb.Location(pawn).Z);
+        Log(line);
+    }
+}
+
+void CombatSync::CopyMoveRefused(uint32_t id, APawn* pawn, RemoteEnemy& r, const FVector& want, bool moved, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const FVector at = eb.Location(pawn);
+    const float off = (want - at).Size();
+    if (moved || off < 100.0f || r.dead || r.ragdoll || r.hidden || CutsceneWatch::Get().PlayingHolding(pawn)) { r.refusedSinceMs = 0; return; }
+    if (r.refusedSinceMs == 0) { r.refusedSinceMs = now; return; }
+    const double held = now - r.refusedSinceMs;
+    if (held < 1000.0) return;
+    r.refusedSinceMs = 0;
+    auto put = [&](float up) {
+        Parms::SetLocation loc{ { want.X, want.Y, want.Z + up }, 0, 0 };
+        eb.Call(pawn, "SetLocation", "Actor", &loc);
+        return loc.ReturnValue != 0;
+    };
+    std::string how;
+    for (float up : { 20.0f, 40.0f, 60.0f })
+        if (put(up)) { how = "put " + std::to_string(static_cast<int>(up)) + " units above it"; break; }
+    if (how.empty()) {
+        uint32_t& flags = Field<uint32_t>(pawn, Actor_Flags260);
+        const uint32_t before = flags;
+        flags &= ~Actor_bCollideWorld;
+        if (put(0.0f)) how = "put there with world collision off for the move";
+        else {
+            flags &= ~Actor_bCollideActors;
+            how = put(0.0f) ? "put there with world and actor collision off for the move" : "still REFUSED";
+        }
+        flags = (flags & ~(Actor_bCollideWorld | Actor_bCollideActors)) | (before & (Actor_bCollideWorld | Actor_bCollideActors));
+    }
+    if (m_refusedLogs++ < 40) {
+        const FVector got = eb.Location(pawn);
+        char buf[260];
+        snprintf(buf, sizeof(buf), " (host pawn %u) was refused the host's spot (%.0f, %.0f, %.0f) for %.1f s, %.0f units off; now at (%.0f, %.0f, %.0f): ",
+                 id, want.X, want.Y, want.Z, held / 1000.0, off, got.X, got.Y, got.Z);
+        Log("CombatSync: our " + eb.NameWithNumber(pawn) + buf + how);
+    }
+}
+
 // v0.18.8b (WORKLIST_2026-10-22c C1: "enemies do not make reaction noises or flinch, no hit marker"; one hit reaction
 // in 45 minutes, since troopers' flinches aren't custom actions the host can send): when the host's numbers for an enemy
 // drop, our copy plays the game's own hit, BioPawn/SFXPawn.PlayHit with no damage: the weapon reaction (our copy is
@@ -610,6 +676,7 @@ void CombatSync::SendSnapshot(double now) {
                 f.shots = static_cast<uint8_t>(std::min(sc - it->second, 32));
                 const FVector hit = Field<FVector>(pawn, Pawn_FlashLocation);
                 f.hitX = hit.X; f.hitY = hit.Y; f.hitZ = hit.Z;
+                if (!IsFriendly(pawn) && NetManager::Get().ConnectedClientCount() > 0) PuppetFx::Get().NoteShotEnd(PuppetFx::EnemySent, pawn, hit);   // v0.21.206
             }
             m_enemyShotCount[id] = sc;
         }
@@ -664,6 +731,7 @@ void CombatSync::SendSnapshot(double now) {
         if (eb.IsDead(pawn) || eb.IsDownOrDead(pawn)) e.flags |= EnemyFlags::Dead;
         if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;   // v0.7.0 item 20
         if (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;       // v0.21.139 (003650)
+        if (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) e.flags |= kEnemyCrouched;         // v0.21.212 (004408)
         WatchHostHidden(id, pawn, (e.flags & EnemyFlags::Hidden) && !(e.flags & EnemyFlags::Dead));     // v0.21.152
         entries.push_back(e);
     }
@@ -1029,6 +1097,7 @@ void CombatSync::HandleSnapshot(const uint8_t* data, size_t size) {
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
         r.ragdoll = (e.flags & EnemyFlags::Ragdoll) != 0;
         r.hidden = (e.flags & EnemyFlags::Hidden) != 0;   // v0.21.139
+        r.crouched = (e.flags & kEnemyCrouched) != 0;     // v0.21.212
         r.lastSnapshotSeq = h.sequence;
         r.lastSeenMs = now;
     }
@@ -1228,8 +1297,11 @@ void CombatSync::ClientTick(double now) {
             if (!r.dead && !r.ragdoll && !r.hidden) { r.interp.NoteShown(now, m_c1); m_c1Ids.insert(id); }   // v0.21.197
             FRotator rot = eb.Rotation(pawn);
             rot.Yaw = s.yaw;
-            eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
-        }
+            const FVector want(s.pos[0], s.pos[1], s.pos[2]);
+            CopyCrouch(id, pawn, r, now);   // v0.21.212: before the move, which its height decides
+            const bool moved = eb.ApplyPuppetTransform(pawn, want, rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
+            CopyMoveRefused(id, pawn, r, want, moved, now);   // v0.21.204
+        } else r.refusedSinceMs = 0;
 
         if (r.health >= 0 && !friendly && !pet) PlayHostHit(pawn, r, now);   // v0.18.8b (22c C1)
         if (reconcile && r.health >= 0) {

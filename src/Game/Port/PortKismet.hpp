@@ -114,6 +114,10 @@ private:
         // v0.20.75 (census WORKLIST_2026-11-07 A): ownAsk = a client's own fire is asked of the host too (placeable uses, skill game
         // results, damage); hostOnly = a client's copy is switched off, only the host's fire runs it (input, physics, the host's view)
         bool ownAsk = false, hostOnly = false, hostOnlyBlocked = false;
+#if ME_GAME == 1
+        int8_t awayRow = -2;             // v0.21.385: the kAwayUses row of a use that waits for the host (-2 not looked at yet, -1 none)
+        bool awayHeld = false;           // client: off now, the host is too far away
+#endif
         bool elevKnown = false, isElevator = false;   // v0.20.88: a placeable use whose chain runs an elevator (host-only on clients)
         std::string hubWhy;              // the op that decided the group
         bool galaxyKnown = false, isGalaxy = false;   // v0.19.152: a galaxy-map use (IsGalaxyUse)
@@ -139,7 +143,7 @@ private:
     double m_busyFirstMs = 0;                                                        // set while one of them is asked again
     bool WaitWhileActive(uint8_t slot, const KismetUseRequestPacket& p, const Entry& e);
     void SayUnjudged(Entry& e, uint32_t mask);
-    struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; };   // v0.21.72: visibleMs 0 = level still hidden
+    struct PendingAsk { uint8_t slot; KismetUseRequestPacket pkt; double visibleMs; double showUntilMs = 0; };   // showUntilMs: ME1 v0.21.382, we ask for the level until then   // v0.21.72: visibleMs 0 = level still hidden
 
     void ResetWorld();
 #if ME_GAME == 1
@@ -159,6 +163,13 @@ private:
     void HostPoll(double now, bool hubJustBegan = false);
     void ClientReportUses(double now);
     void LockerBlockTick(bool on);   // v0.19.107 (ME2, O7-1)
+#if ME_GAME == 1
+    int AwayRow(Entry& e);             // v0.21.385 (E4441-1)
+    static bool AwayPathDue(const std::string& path);
+    bool AwayUseWaits(Entry& e, bool havePos, const FVector& hostAt);
+    void AwayUseTick(bool on);
+    bool AwayUsePress(UObject* target);
+#endif
     void HostOnlyBlockTick(bool on);   // v0.20.75 (census A2)
     bool IsElevatorUse(Entry& e);       // v0.20.88 (the 8 Nov session's Port Hanshan elevator)
     std::vector<std::string> m_elevOpPaths;   // v0.20.89: this world's op paths that name an elevator (lower case)
@@ -189,6 +200,7 @@ private:
     Entry* FindOrDup(uint32_t hash, const std::string& path, const std::string& originatorPath);
     int m_dupLogs = 0;
     std::unordered_set<std::string> m_dupSaid;              // v0.21.258: attached copies whose match is logged already
+    std::vector<std::pair<std::string, double>> m_answers;  // ME1 v0.21.377: levels whose waiting event ran here, and when: their answer is still to come
     std::unordered_set<std::string> m_dupRan;               // v0.21.258: attached copies that ran here ("path up to the number|originator")
     static std::string DupKey(const std::string& path, const std::string& originator);   // "" = no attached copy
     bool Activate(Entry& e, uint32_t mask, const std::string& originatorPath, APawn* user, const char* why);
@@ -266,6 +278,10 @@ private:
     std::unordered_multimap<uint32_t, size_t> m_byHash;
     std::vector<PendingEvt> m_pending;
     std::vector<PendingAsk> m_hostAsks;   // v0.21.72
+#if ME_GAME == 1
+    struct HeldUse { std::string pkg, why; double startMs, untilMs; };
+    std::vector<HeldUse> m_heldUses;      // v0.21.383: host: levels of players' uses, shown until their talk is over
+#endif
     double m_hostAskNextMs = 0;
     UClass* m_seqEventClass = nullptr;
     uint64_t m_epoch = 0;
