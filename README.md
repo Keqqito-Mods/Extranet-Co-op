@@ -27,6 +27,11 @@ One player hosts their own save and plays Shepard. Up to two friends join, and e
 - **Gamepad support** for votes, the host's prompts and the squad menu, alongside the keyboard.
 - **In-game overlay** (<kbd>F11</kbd> / <kbd>Insert</kbd>): hosting and joining, settings (such as rebindable mod keys), player list, text chat, ping, connection stats and a one-click log bundle for bug reports.
 
+## Recent improvements:
+
+- Massive gains in cutscene pacing and consistency for clients.
+- Reduction in enemy latency
+
 ## State of each game
 
 | Game | Status |
