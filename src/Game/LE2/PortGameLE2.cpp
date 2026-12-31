@@ -2555,6 +2555,18 @@ static std::string NotShownHere(UObject* trigger) {
     return out;
 }
 
+// v0.21.348 (E4818-1, RUNT 004818): the debriefing after the Collectors' attack needs the CIC's rooms here, and they come as our copy of the host's
+// Shepard leaves the trigger it stood in, when we have our squadmate back. From the attack to the end of that debriefing his copy streams as up to .341
+static double s_attackMs = 0;
+static uint64_t s_attackEpoch = 0;
+static void AttackStoryTick() {
+    if (JokerWatchLE2::Active()) { s_attackMs = EngineBridge::NowMs(); s_attackEpoch = EngineBridge::Get().WorldEpoch(); }
+    else if (PortScenes::Get().DebriefHereLE2()) s_attackMs = 0;   // from here the debriefing itself says how long
+}
+static bool AttackStory() {
+    return JokerWatchLE2::Active() || PortScenes::Get().DebriefHereLE2() ||
+           (s_attackMs > 0 && s_attackEpoch == EngineBridge::Get().WorldEpoch() && EngineBridge::NowMs() - s_attackMs < 30000.0);
+}
 bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
     if (!parms || Field<void*>(object, Object_Class) != g_triggerClass.load(std::memory_order_relaxed)) return false;
     if (!NetManager::Get().IsClient()) return false;
@@ -2569,13 +2581,16 @@ bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
         const bool leaves = fname.Index == g_untouchName.load(std::memory_order_relaxed);
         const bool part = PortScenes::Get().ShepardCopyInOurScene();
         const bool watch = JokerWatchLE2::NoStreaming();   // v0.21.309
-        if (part || watch || (leaves && PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()))) {
+        // v0.21.345 (E483-1, me2-qa RUNT2 000483): on the Normandy the host walked on the CIC deck and his copy's triggers took the crew deck
+        // away from under a client's Jacob (and the CIC's own Jacob level moved him to his station): our own squadmate's walk streams for us
+        const bool ours = PortSquad::Get().PossessedPawn() && PortGame::IsHubMap(EngineBridge::Get().MapName()) && !AttackStory();
+        if (part || watch || ours || (leaves && PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()))) {
             static int s_copyLogs = 0;
             static uint64_t s_copyEpoch = 0;
             if (s_copyEpoch != EngineBridge::Get().WorldEpoch()) { s_copyEpoch = EngineBridge::Get().WorldEpoch(); s_copyLogs = 0; }
             if (s_copyLogs++ < 20)
                 Log("PortGame (ME2): our copy of the host's Shepard " + std::string(leaves ? "left " : "entered ") + EngineBridge::Get().NameWithNumber(object) +
-                    (part ? " in our own scene" : watch ? " while we watch the host's scene" : " while a scene plays here") + ": no streaming for it");
+                    (part ? " in our own scene" : ours ? " while we walk the ship as our own squadmate" : watch ? " while we watch the host's scene" : " while a scene plays here") + ": no streaming for it");
             return true;
         }
         // v0.21.220 (me2-qa 003924/003935: the levels under Exp1Lvl4's start went within 0.3 s of the scene's end, by nothing we log)
@@ -3677,7 +3692,7 @@ static void PlayedLockTick() {
 }
 void MeleeTryTick();   // MeleeLE2.cpp
 void TalkSeatTick();   // TalkStageLE2.cpp (v0.21.338)
-void ProbeTick() { MeleeTryTick(); TalkSeatTick(); TurnWatchTick(); TurnViewTick(); StormTick(); PlayedLockTick(); NoDamageTick(); Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); JokerWatchLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+void ProbeTick() { LevelKeepLE2::AttackStoryTick(); MeleeTryTick(); TalkSeatTick(); TurnWatchTick(); TurnViewTick(); StormTick(); PlayedLockTick(); NoDamageTick(); Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); JokerWatchLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame
