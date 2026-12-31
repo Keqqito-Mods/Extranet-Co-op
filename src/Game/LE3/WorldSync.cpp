@@ -67,7 +67,15 @@ void WorldSync::Initialize() {
         if (NetManager::Get().IsClient()) OnHostMapAnnounced(SafeString(p.mapName));
     });
     net.RegisterHandler(PacketType::SubLevelStreamingSync, [this](uint8_t, const uint8_t* d, size_t n) {
-        if (NetManager::Get().IsClient()) ApplyStreaming(d, n);
+        if (!NetManager::Get().IsClient()) return;
+        // v0.21.287 (E466-1's cause, me3-qa 000466): this list is newer than the one kept for a retry. That one stayed when this one had nothing to
+        // wait for, and won 3 s later: a scene's level hidden, levels the host had dropped asked back
+        if (!m_pendingStreaming.empty()) {
+            static int s_logs = 0;
+            if ((m_pendingStreaming.size() != n || memcmp(m_pendingStreaming.data(), d, n) != 0) && s_logs < 60) { ++s_logs; Log("WorldSync: a newer host level list came; the one that waited is dropped"); }
+            m_pendingStreaming.clear();
+        }
+        ApplyStreaming(d, n);
     });
     net.RegisterHandler(PacketType::DoorStateSync, [this](uint8_t, const uint8_t* d, size_t n) {
         if (NetManager::Get().IsClient()) ApplyDoors(d, n);
@@ -2571,6 +2579,7 @@ int WorldSync::StreamInLevel(const std::string& package, const char* why) {
 
 int WorldSync::ShowHostVisibleLevels(const char* why) {
     EngineBridge& eb = EngineBridge::Get();
+    std::string left;
     if (!eb.WorldInfo() || !eb.PC() || !eb.WorldSettled()) return 0;
     auto& levels = Field<TArray<UObject*>>(eb.WorldInfo(), WorldInfo_StreamingLevels);
     int n = 0;
@@ -2583,6 +2592,18 @@ int WorldSync::ShowHostVisibleLevels(const char* why) {
         if (host == m_hostLevelState.end() || !(host->second & 2)) continue;     // the host doesn't show it
         const uint32_t f = Field<uint32_t>(lvl, LevelStreaming_Flags);
         if ((f & LevelStreaming_bShouldBeLoaded) && (f & LevelStreaming_bShouldBeVisible)) continue;
+        // v0.21.286 (E466-1, RUNT2 000466): our game is taking it away; asked back meanwhile, the engine adds a level it no longer has (the Eva
+        // chase crash, exe+0x8bddd1). The host's list brings it once that is over
+        if (!(f & LevelStreaming_bShouldBeLoaded)) {
+            const auto lc = m_localChangeMs.find(name);
+            const double ago = lc == m_localChangeMs.end() ? -1.0 : EngineBridge::NowMs() - lc->second;
+            const bool still = Field<UObject*>(lvl, LevelStreaming_LoadedLevel) != nullptr, pending = (f & LevelStreaming_bHasLoadRequestPending) != 0;
+            if (still || pending || (ago >= 0 && ago < kOwnChangeHoldMs)) {
+                left += " " + name + " (" + (ago >= 0 ? "changed by our game " + std::to_string(static_cast<int>(ago)) + " ms ago" : std::string("not changed by our game")) +
+                        (still ? ", still here" : "") + (pending ? ", loading or unloading" : "") + ")";
+                continue;
+            }
+        }
         Parms::LevelStreamingStatusChanged p{ lvl, 1u, 1u, 0u };
         eb.Call(eb.PC(), "LevelStreamingStatusChanged", "PlayerController", &p);
         m_localStreaming[name] = StreamState(true, true);
@@ -2590,6 +2611,7 @@ int WorldSync::ShowHostVisibleLevels(const char* why) {
         ++n;
     }
     if (n) Log(std::string("WorldSync: ") + why + ": showed the host's visible levels we didn't show:" + names);
+    if (!left.empty()) Log(std::string("WorldSync: ") + why + ": not asked back while our game takes them away:" + left);
     return n;
 }
 

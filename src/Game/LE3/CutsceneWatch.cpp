@@ -308,6 +308,7 @@ void CutsceneWatch::Tick() {
     MissionFailTick();                               // v0.21.82: before the early returns (a new world ends the host's failure)
     MovieModeTick(EngineBridge::NowMs());            // v0.21.83
     if (!m_putBackMutes.empty()) PutBackMuteTick(EngineBridge::NowMs());   // v0.21.91: every tick, before the early returns
+    if (!m_lateStartPart.empty()) LateStartTick(EngineBridge::NowMs());    // v0.21.286: only after the probe latestart
     if (eb.WorldEpoch() != m_epoch) {
         m_epoch = eb.WorldEpoch();
         m_ops.clear();
@@ -1290,6 +1291,7 @@ void CutsceneWatch::ClientApplyOpStarts(double now) {
         }
         Parms::ForceActivateInput f{ input };
         WorldOrder::Get().Applied(ps.order);        // v0.21.205
+        if (m_lateStartOp && m_lateStartOp == ps.op) LateStartRelease("the host's start is carried out now");   // v0.21.286 (probe)
         const bool called = eb.Call(ps.op, "ForceActivateInput", "SequenceOp", &f);
         m_ourStartMs[ps.op] = now;                  // v0.18.4 (S3.3)
         if (called && isInterp && ps.latePos > 0 && m_seeks.size() < 16)   // v0.21.225
@@ -1565,6 +1567,65 @@ void CutsceneWatch::ProbeLateScene(const std::string& arg) {
     m_lateProbeMs = ms >= 400.0 && ms <= 5000.0 ? ms : 0.0;
     Log(m_lateProbeMs > 0 ? "CutsceneWatch: latescene: the next cutscene here longer than " + std::to_string(static_cast<int>(ms / 1000.0 * 4.5 + 2.0)) + " s starts " +
                             std::to_string(static_cast<int>(ms)) + " ms late" : std::string("CutsceneWatch: latescene off (400 to 5000 ms)"));
+}
+
+// v0.21.286 (E466-1, asked for by me3-qa): our own start of one cutscene doesn't come (its inputs are off), so the host's start is carried out
+// late, after its usual waits, as in RUNT2 000466
+void CutsceneWatch::ProbeLateStart(const std::string& arg) {
+    if (m_lateStartOp) LateStartRelease("the probe was called again");
+    m_lateStartPart.clear();
+    const size_t sp = arg.find(' ');
+    const std::string part = arg.substr(0, sp);
+    if (part.empty() || part == "off") { Log("CutsceneWatch: latestart off"); return; }
+    if (!NetManager::Get().IsClient()) { Log("CutsceneWatch: latestart: only on a client"); return; }
+    const double ms = sp == std::string::npos ? 0.0 : std::atof(arg.c_str() + sp + 1);
+    m_lateStartMaxMs = ms >= 500.0 && ms <= 900000.0 ? ms : 300000.0;
+    m_lateStartPart = part;
+    m_lateStartLookMs = 0;
+    Log("CutsceneWatch: latestart: our own start of the next cutscene with '" + part + "' in its path will be held back (at most " +
+        std::to_string(static_cast<int>(m_lateStartMaxMs / 1000.0)) + " s once it is found)");
+}
+
+void CutsceneWatch::LateStartTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_lateStartOp) {
+        if (m_lateStartEpoch != eb.WorldEpoch() || !eb.IsLiveObject(m_lateStartOp) || eb.IsPendingKill(m_lateStartOp)) {
+            m_lateStartOp = nullptr;                // gone with its level: looked for again
+            m_lateStartLinks.clear();
+        } else if (now - m_lateStartMs > m_lateStartMaxMs) LateStartRelease("its time is up");
+        return;
+    }
+    if (now - m_lateStartLookMs < 250.0) return;
+    m_lateStartLookMs = now;
+    for (const Op& o : m_ops) {
+        if (!o.interp || !Alive(o) || eb.IsPendingKill(o.op)) continue;
+        const std::string path = eb.FullPath(o.op, 12);
+        if (path.find(m_lateStartPart) == std::string::npos) continue;
+        auto& ins = Field<TArray<uint8_t>>(o.op, SeqOp_InputLinks);
+        for (int i = 0; ins.Data && i < std::min(ins.Count, 16); ++i) {
+            uint32_t& fl = Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags);
+            if (!(fl & SeqInputLink_bDisabled)) { fl |= SeqInputLink_bDisabled; m_lateStartLinks.push_back(i); }
+        }
+        m_lateStartOp = o.op;
+        m_lateStartEpoch = eb.WorldEpoch();
+        m_lateStartMs = now;
+        Log("CutsceneWatch: latestart: found " + path + "; its " + std::to_string(m_lateStartLinks.size()) + " input(s) are off, our own start is held back");
+        return;
+    }
+}
+
+void CutsceneWatch::LateStartRelease(const char* why) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_lateStartOp && m_lateStartEpoch == eb.WorldEpoch() && eb.IsLiveObject(m_lateStartOp) && !eb.IsPendingKill(m_lateStartOp)) {
+        auto& ins = Field<TArray<uint8_t>>(m_lateStartOp, SeqOp_InputLinks);
+        for (const int i : m_lateStartLinks)
+            if (ins.Data && i < ins.Count) Field<uint32_t>(ins.Data + static_cast<size_t>(i) * SeqInputLink_Stride, SeqInputLink_Flags) &= ~SeqInputLink_bDisabled;
+        Log("CutsceneWatch: latestart: " + eb.NameWithNumber(m_lateStartOp) + "'s inputs are on again after " +
+            std::to_string(static_cast<int>(EngineBridge::NowMs() - m_lateStartMs)) + " ms: " + why);
+    }
+    m_lateStartOp = nullptr;
+    m_lateStartLinks.clear();
+    m_lateStartPart.clear();
 }
 
 void CutsceneWatch::CatchUpsStop() {

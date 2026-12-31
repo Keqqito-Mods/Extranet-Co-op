@@ -2177,6 +2177,7 @@ void BodyProbe::RunCommand(const std::string& line) {
         Log("BodyProbe: voc " + tag + " " + std::to_string(id) + (ok ? ": triggered" : ": no pawn, bad id or no SFXGRI"));
     }
     else if (cmd == "latescene") CutsceneWatch::Get().ProbeLateScene(arg);   // v0.21.277 (E689-1): <ms>|off (client)
+    else if (cmd == "latestart") CutsceneWatch::Get().ProbeLateStart(arg);   // v0.21.286 (E466-1): <part of a path> [ms]|off (client)
     else if (cmd == "rejoin") HostJoin::Get().Probe(arg);   // v0.21.275 (D34): status|offer|press (client)
     else if (cmd == "solo") SoloMode::Get().Probe(arg);   // v0.21.266: solo on|off|pause|resume|here|down|status (host)
     else if (cmd == "downhost") SquadManager::Get().ProbeDownHost();   // v0.7.1: host goes down (sim host 1, mission)

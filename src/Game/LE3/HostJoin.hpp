@@ -7,6 +7,7 @@
 //   The accept key (F7, or Back + D-pad Up; only the host uses it otherwise) puts our squadmate beside our copy of the host's Shepard, only where this
 //   game has a floor and a clear line from him; else a line says so and the offer stays.
 //   v0.21.280 (E383-1; the user, 30 Dec): the same key when the host has left on a one-way lift without us: 400 units above or below, for 10 s.
+//   v0.21.284 (E388-1; the user, 30 Dec): fallen out of the world, we are put beside the host by ourselves, no key; for this case only.
 //   v0.21.280 (E415-1): aboard when a one-way lift started and still down there when it has stopped: put onto its platform, once.
 // Game thread only.
 #include <cstdint>
@@ -27,12 +28,13 @@ public:
     void OnSessionEnded();
     void NoteHostLift(const std::string& path);   // client: the host used a one-way lift (KismetSync)
     void FillSnapshot(GameSnapshot& s) const;
-    void Probe(const std::string& args);         // rejoin status | offer (shown now, for 60 s) | press
+    void Probe(const std::string& args);         // rejoin status | offer (shown now, for 60 s) | press | drop [units] (us under the floor)
 
 private:
     HostJoin() = default;
     bool ShutOut(APawn* me, APawn* host, double now, std::string& why);   // why: what speaks against it
-    bool NotNow(APawn* me, APawn* host, std::string& why);
+    bool NotNow(APawn* me, APawn* host, std::string& why, bool fallen = false);
+    void FallTick(APawn* me, APawn* host, double now);
     void HostTick(double now);
     bool LeftByLift(APawn* me, APawn* host, double now, std::string& why);
     void LiftTick(APawn* me, APawn* host, double now);
@@ -53,6 +55,9 @@ private:
     struct LiftWatch { KismetSync::LiftSpot spot; FVector last, rest, mine; double stillMs = 0, untilMs = 0; FVector by; bool seen = false, moving = false, aboard = false, refused = false; };
     std::vector<LiftWatch> m_lifts;                // this level's one-way lifts, by their platforms here
     double m_liftScanMs = 0;
+    double m_fallMs = 0, m_underMs = 0, m_rescueMs = 0;
+    float m_fallZ = 0;
+    int m_fallLogs = 0;
 };
 
 } // namespace ME3Coop

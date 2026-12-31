@@ -55,6 +55,7 @@ public:
     std::string SceneLoadLine() const;                       // v0.18.15 (L6.2): client HUD: a host scene waits for its level here
     void HostSendFlashlight(UObject* op, bool on);           // v0.18.15 (L9): host: the level's flashlight op ran
     void ProbeLateScene(const std::string& arg);             // v0.21.277 (E689-1): client: latescene <ms>|off
+    void ProbeLateStart(const std::string& arg);             // v0.21.286 (E466-1): client: latestart <part of a SeqAct_Interp's path> [ms]|off
     void SendOpCatchUp(uint8_t slot);                        // v0.18.15 (L11): host: a client's world loaded; current op states
     // v0.18.6 (WORKLIST_2026-10-21 D-a): host: the time until the playing (not looping, not paused) matinees that use this
     // pawn are done with it, in ms ((InterpLength - Position) / PlayRate, or its group's last move key if earlier for a
@@ -229,6 +230,13 @@ private:
     // v0.21.275 (F1-19): client: our copies that play a little faster until they are level with the host's
     struct CatchUp { UObject* op = nullptr; uint64_t epoch = 0; std::string path; float lateS = 0, rateWas = 1.0f, rateSet = 0; double startMs = 0, movedMs = 0; float lastPos = 0; double holdUntilMs = 0; };
     double m_lateProbeMs = 0;                       // v0.21.277: latescene
+    void LateStartTick(double now);                 // v0.21.286: latestart; all empty unless the probe is called
+    void LateStartRelease(const char* why);
+    std::string m_lateStartPart;
+    UObject* m_lateStartOp = nullptr;
+    std::vector<int> m_lateStartLinks;              // its inputs we switched off
+    uint64_t m_lateStartEpoch = 0;
+    double m_lateStartMs = 0, m_lateStartMaxMs = 0, m_lateStartLookMs = 0;
     std::vector<CatchUp> m_catchUps;
     void CatchUpTick(double now);
     void CatchUpsStop();

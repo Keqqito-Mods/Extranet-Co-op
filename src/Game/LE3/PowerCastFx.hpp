@@ -100,13 +100,15 @@ private:
     // v0.21.20 (ME3 demo 30 Nov, item 5: the host couldn't cast near the end, cause unknown): host: why Shepard's powers are
     // refused, logged when a power-wheel close starts no cast, and when every power stays refused for 20 s outside scenes
     void HostPowerWatch(double now);
-    std::string HostPowerState(APawn* me, int* usable) const;
+    std::string HostPowerState(APawn* me, int* usable, bool ask = true) const;   // ask: also call the game's CanUsePower and cooldowns
     double m_powerNextMs = 0, m_powerNoneSinceMs = 0, m_wheelCheckAtMs = 0;
     int m_lastMode = -1, m_powerLogs = 0, m_wheelTrigger = 0;
     bool m_wheelOpenSeen = false;   // v0.21.47: m_wheelTrigger holds the count at the wheel's opening
     bool m_powerNoneLogged = false;
     uint64_t m_powerLoadEpoch = 0;       // v0.21.38: the host's power state logged once per world, in game mode 0
     int m_powerLoadLogs = 0;
+    uint64_t m_powerSettledEpoch = 0;    // v0.21.286 (E466-2)
+    double m_powerSettledMs = 0;
     uint32_t m_sent = 0, m_played = 0;
 
     // client: a host cast playing on a copy

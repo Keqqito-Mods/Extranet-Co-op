@@ -189,7 +189,7 @@ void PowerCastFx::HostTick() {
 
 // v0.21.20 (ME3 demo 30 Nov, item 5): Shepard's powers as the game judges them (SFXPowerManager's list: enabled flag, own
 // cooldown, CanUsePower with no target), the shared and forced cooldowns and the current custom action
-std::string PowerCastFx::HostPowerState(APawn* me, int* usable) const {
+std::string PowerCastFx::HostPowerState(APawn* me, int* usable, bool ask) const {
     EngineBridge& eb = EngineBridge::Get();
     int ok = 0;
     std::string line;
@@ -197,8 +197,8 @@ std::string PowerCastFx::HostPowerState(APawn* me, int* usable) const {
     if (!pm || !eb.IsLiveObject(pm)) { if (usable) *usable = -1; return "no power manager"; }
     Parms::GetSharedCooldown sc{};
     Parms::IsInForcedCooldown fc{};
-    const bool okS = eb.Call(pm, "GetSharedCooldown", "SFXPowerManager", &sc);
-    const bool okF = eb.Call(pm, "IsInForcedCooldown", "SFXPowerManager", &fc);
+    const bool okS = ask && eb.Call(pm, "GetSharedCooldown", "SFXPowerManager", &sc);
+    const bool okF = ask && eb.Call(pm, "IsInForcedCooldown", "SFXPowerManager", &fc);
     char head[240];
     // v0.21.38 (user 8 Dec, Ryzenberg: every power NO with enabled yes / cooldown 0.0): SFXPowerCustomAction.CanUsePower
     // (E:\ME LE 3 DUMP\SFXGame.txt #41330) also refuses for Rank < 1, any cooldown > 0 in a standalone world, and takes the AI
@@ -215,7 +215,7 @@ std::string PowerCastFx::HostPowerState(APawn* me, int* usable) const {
         if (!pw || !eb.IsLiveObject(pw) || !eb.IsA(pw, "SFXPowerCustomAction")) continue;
         const uint32_t fl = Field<uint32_t>(pw, PowerAction_bEnabledFlags);
         Parms::CanUsePower cu{ nullptr, 0u };
-        const bool okC = eb.Call(pw, "CanUsePower", "SFXPowerCustomAction", &cu);
+        const bool okC = ask && eb.Call(pw, "CanUsePower", "SFXPowerCustomAction", &cu);
         if (okC && cu.ReturnValue) ++ok;
         UObject* owner = Field<UObject*>(pw, CustomAction_Pawn);
         const std::string ownerText = owner == me ? std::string("ours") : owner ? (eb.IsLiveObject(owner) ? eb.NameWithNumber(owner) : std::string("dead object")) : std::string("None");
@@ -240,14 +240,16 @@ void PowerCastFx::HostPowerWatch(double now) {
         if (me && eb.IsLiveObject(me) && eb.IsA(me, "BioPawn") && !eb.IsDownOrDead(me)) {
             m_powerLoadEpoch = eb.WorldEpoch();
             ++m_powerLoadLogs;
-            int usable = 0;
-            const std::string state = HostPowerState(me, &usable);
-            Log("PowerCastFx: the host's powers in " + eb.MapName() + " (" + std::to_string(usable) + " usable, " +
+            const std::string state = HostPowerState(me, nullptr, false);   // v0.21.286 (E466-2): only read; asking the game this soon crashed
+            Log("PowerCastFx: the host's powers in " + eb.MapName() + " (not asked whether usable, " +
                 std::to_string(NetManager::Get().ConnectedClientCount()) + " client(s)): " + eb.NameWithNumber(me) + ": " + state);
         }
     }
     if (m_powerLogs >= 20) return;
-    if (NetManager::Get().ConnectedClientCount() == 0 || !eb.InMission() || !eb.WorldSettled()) { m_powerNoneSinceMs = 0; m_lastMode = -1; return; }
+    // v0.21.286 (E466-2, RUNT2 000466: a host's crash as its load settled, inside our CanUsePower): nothing is asked in a world's first 15 s
+    if (!eb.InMission() || !eb.WorldSettled()) m_powerSettledMs = 0;
+    else if (m_powerSettledMs <= 0 || m_powerSettledEpoch != eb.WorldEpoch()) { m_powerSettledEpoch = eb.WorldEpoch(); m_powerSettledMs = now; }
+    if (NetManager::Get().ConnectedClientCount() == 0 || m_powerSettledMs <= 0 || now - m_powerSettledMs < 15000.0) { m_powerNoneSinceMs = 0; m_wheelCheckAtMs = 0; m_lastMode = -1; return; }
     APawn* me = eb.PlayerPawn();
     if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "BioPawn") || eb.IsDownOrDead(me)) { m_powerNoneSinceMs = 0; return; }
     const int32_t trigger = Field<int32_t>(reinterpret_cast<const uint8_t*>(me) + BioPawn_ReplicatedCustomActionInfo, RCA_TriggerCounter);

@@ -854,6 +854,8 @@ static bool UsedUp(UObject* button) {
     return false;
 }
 
+static bool IsOneWayLift(const std::string& path);   // below, by the lifts
+
 void KismetSync::HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     const std::string who = "Player " + std::to_string(slot + 1);
@@ -967,6 +969,11 @@ void KismetSync::HandleUseRequest(uint8_t slot, const KismetUseRequestPacket& p)
     // v0.17.0 (P2.2): a press the game refused here still runs (the client's game allowed it): start its outputs directly;
     // the count rises, so every client gets the event as usual.
     if (!ok && press) ForceOutputs(*e, p.outputMask ? p.outputMask : 1u, here + 1);
+    // v0.21.285 (E367-1): both moved lastCount, so HostPoll never sent the press and the lift started up to 4.75 s late on the clients
+    if (IsOneWayLift(e->path) && Field<int32_t>(e->evt, SeqEvent_TriggerCount) > here) {
+        e->lastCount = here;
+        Log("KismetSync: " + who + "'s press on the lift " + path + " goes to every player, like our own");
+    }
 }
 
 bool KismetSync::OpenDoorForClient(uint8_t slot, UObject* originator, const std::string& who) {

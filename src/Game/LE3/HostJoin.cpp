@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "Core/Log.hpp"
@@ -37,7 +39,9 @@ constexpr double kLiftOverMs = 60000.0;
 constexpr float kLiftHeight = 400.0f;
 constexpr float kOnLift = 300.0f;          // so near its floor: on it; and so near where we stood: still there
 constexpr bool kPutBack = true;
-constexpr bool kOffer = false;              // the join key after a lift
+constexpr bool kOffer = true;              // the join key after a lift
+constexpr double kFallMs = 3000.0, kUnderMs = 2000.0, kRescueRetryMs = 1000.0;   // v0.21.284 (E388-1)
+constexpr float kFallUnits = 1000.0f, kFallSpeed = 300.0f;
 
 // Something of the level (a wall, a closed door) stands between the two; pawns don't count
 bool Blocked(APawn* me, const FVector& from, const FVector& to) {
@@ -51,6 +55,16 @@ bool Blocked(APawn* me, const FVector& from, const FVector& to) {
 }
 }
 
+// Anything of the level under us, down to where the world ends. Whatever stops the box counts: rather no rescue than a wrong one
+static bool FloorBelow(APawn* me, const FVector& at, float killZ) {
+    Parms::ActorTrace t{};
+    t.TraceStart = { at.X, at.Y, at.Z };
+    t.TraceEnd = { at.X, at.Y, killZ };
+    t.bTraceActors = 1;
+    t.Extent = { 20.0f, 20.0f, 20.0f };
+    return !EngineBridge::Get().Call(me, "Trace", "Actor", &t) || t.ReturnValue;
+}
+
 HostJoin& HostJoin::Get() { static HostJoin s; return s; }
 
 void HostJoin::NoteHostLift(const std::string& path) {
@@ -62,7 +76,7 @@ void HostJoin::NoteHostLift(const std::string& path) {
 void HostJoin::OnSessionEnded() {
     m_offered = false;
     m_sinceMs = m_okMs = m_forcedUntilMs = m_failMs = m_activeMs = 0;
-    m_liftMs = m_hostMovedMs = m_liftScanMs = 0;
+    m_liftMs = m_hostMovedMs = m_liftScanMs = m_fallMs = m_underMs = m_rescueMs = 0;
     m_lifts.clear();
     m_byLift = false;
     m_myHp = -1;
@@ -103,6 +117,7 @@ void HostJoin::Tick() {
         std::string why;
         const bool forced = now < m_forcedUntilMs;
         LiftTick(me, host, now);
+        FallTick(me, host, now);
         const bool lift = kOffer && me && host && me != host && LeftByLift(me, host, now, why);
         if (me && host && me != host && (forced || lift || ShutOut(me, host, now, why))) {
             m_byLift = lift;
@@ -123,8 +138,8 @@ void HostJoin::Tick() {
     if (pressed && m_offered && !GameState::Get().chatOpen.load() && !GameState::Get().overlayVisible.load()) Press(KeyName(c.keyHubAccept.load()), now);
 }
 
-// What speaks against moving us at all
-bool HostJoin::NotNow(APawn* me, APawn* host, std::string& why) {
+// What speaks against moving us at all. fallen: we are out of the world; the host may be down, and cover doesn't matter
+bool HostJoin::NotNow(APawn* me, APawn* host, std::string& why, bool fallen) {
     EngineBridge& eb = EngineBridge::Get();
     SquadManager& sq = SquadManager::Get();
     auto yes = [&](const char* w) { why = w; return true; };
@@ -134,6 +149,7 @@ bool HostJoin::NotNow(APawn* me, APawn* host, std::string& why) {
     if (!sq.HostSpecialSection().empty()) return yes("the host is in a special section");
     if (!eb.IsA(me, "BioPawn") || !eb.IsA(host, "BioPawn")) return yes("a vehicle");
     if (eb.IsDownOrDead(me) || sq.DownHere()) return yes("we are down");
+    if (fallen) return false;
     if (sq.HostDowned() || sq.HostShepardDead()) return yes("the host is down");
     if (Field<UObject*>(me, BioPawn_CurrentLink) || Field<uint8_t>(me, BioPawn_CoverType) != 0) return yes("we are in cover");
     return false;
@@ -203,7 +219,10 @@ void HostJoin::LiftTick(APawn* me, APawn* host, double now) {
             if (!isHost && !hostOn) continue;
             if (!left) {
                 w.untilMs = 0;
-                if (!isHost) NoteHostLift(w.spot.path);
+                if (!isHost) {
+                    NoteHostLift(w.spot.path);
+                    if (w.aboard && std::fabs(mine.Z - place.Z) < kLiftHeight) m_liftMs = now - (kLiftOverMs - 10000.0);   // v0.21.284: together, so soon over
+                }
                 Log("HostJoin: the lift " + w.spot.path + " went " + std::to_string(static_cast<int>(w.by.Z)) + " units" + (isHost ? "" : " with the host") + "; we were " +
                     (w.aboard ? "aboard and came along" : "not aboard"));
                 continue;
@@ -248,6 +267,41 @@ void HostJoin::HostTick(double now) {
     m_checkMs = now;
     APawn* me = EngineBridge::Get().PlayerPawn();
     LiftTick(me, me, now);
+}
+
+// v0.21.284 (E388-1): out of the world: back beside the host by ourselves
+void HostJoin::FallTick(APawn* me, APawn* host, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::string why;
+    UObject* wi = eb.WorldInfo();
+    if (!me || !host || me == host || !wi || NotNow(me, host, why, true) || CutsceneWatch::Get().PlayingHolding(me)) { m_fallMs = m_underMs = 0; return; }
+    const FVector at = eb.Location(me);
+    const float killZ = Field<float>(wi, ZoneInfo_KillZ);
+    const uint8_t phys = Field<uint8_t>(me, Actor_Physics);
+    if (at.Z >= killZ || phys == PHYS_Interpolating) m_underMs = 0;
+    else if (m_underMs <= 0) m_underMs = now;
+    if (phys != PHYS_Falling || eb.Velocity(me).Z > -kFallSpeed || Field<int32_t>(me, BioPawn_CurrentCustomAction) != 0) m_fallMs = 0;
+    else if (m_fallMs <= 0) { m_fallMs = now; m_fallZ = at.Z; }
+    const bool under = m_underMs > 0 && now - m_underMs >= kUnderMs;
+    const bool falls = !under && m_fallMs > 0 && now - m_fallMs >= kFallMs && m_fallZ - at.Z >= kFallUnits;
+    if ((!under && !falls) || now - m_rescueMs < kRescueRetryMs) return;
+    m_rescueMs = now;
+    if (falls && FloorBelow(me, at, killZ)) return;
+    std::string how;
+    const bool ok = SquadManager::PutBeside(me, eb.Location(host), eb.Rotation(host).Yaw, how, true);
+    if (ok) {
+        Field<FVector>(me, Actor_Velocity) = FVector();
+        Parms::SetPhysics ph{ PHYS_Falling, {} };   // lands on the floor under it
+        eb.Call(me, "SetPhysics", "Actor", &ph);
+        m_fallMs = m_underMs = 0;
+        GameState::Get().SetStatus("You fell out of the world and are back beside the host.");
+    }
+    if (ok || m_fallLogs++ < 60) {
+        char b[160];
+        snprintf(b, sizeof b, " out of the world at (%.0f, %.0f, %.0f), %s (KillZ %.0f, physics %u): beside the host: ", at.X, at.Y, at.Z,
+                 under ? "under its end" : "falling with nothing below", killZ, static_cast<unsigned>(phys));
+        Log("HostJoin: our " + eb.NameWithNumber(me) + b + how);
+    }
 }
 
 bool HostJoin::ShutOut(APawn* me, APawn* host, double now, std::string& why) {
@@ -307,6 +361,23 @@ void HostJoin::Probe(const std::string& args) {
     const double now = EngineBridge::NowMs();
     if (!NetManager::Get().IsClient()) { Log("HostJoin: only on a client"); return; }
     if (args == "offer") { m_forcedUntilMs = now + 60000.0; Log("HostJoin: offered for 60 s, whatever the case (probe)"); return; }
+    if (args.rfind("drop", 0) == 0) {            // E388-1: us through the floor, as a lift that lets us go does
+        EngineBridge& eb = EngineBridge::Get();
+        APawn* me = SquadManager::Get().PossessedPawn();
+        if (!me) { Log("HostJoin: drop: no squadmate of ours"); return; }
+        const float units = args.size() > 5 ? std::max(50.0f, static_cast<float>(std::atof(args.c_str() + 5))) : 600.0f;
+        const FVector at = eb.Location(me);
+        uint32_t& flags = Field<uint32_t>(me, Actor_Flags260);
+        const uint32_t keep = flags & (Actor_bCollideWorld | Actor_bCollideActors);
+        flags &= ~(Actor_bCollideWorld | Actor_bCollideActors);
+        Parms::SetLocation loc{ { at.X, at.Y, at.Z - units }, 0, 0 };
+        eb.Call(me, "SetLocation", "Actor", &loc);
+        flags = (flags & ~(Actor_bCollideWorld | Actor_bCollideActors)) | keep;
+        Parms::SetPhysics ph{ PHYS_Falling, {} };
+        eb.Call(me, "SetPhysics", "Actor", &ph);
+        Log("HostJoin: drop: our " + eb.NameWithNumber(me) + " " + std::to_string(static_cast<int>(units)) + " units down: " + (loc.ReturnValue ? "OK" : "REFUSED"));
+        return;
+    }
     if (args == "press") { if (m_offered) Press("probe", now); else Log("HostJoin: nothing is offered: " + m_why); return; }
     Log(std::string("HostJoin: ") + (m_offered ? "offered" : m_sinceMs > 0 ? "waiting, " + std::to_string(static_cast<int>((now - m_sinceMs) / 1000.0)) + " of 10 s" : "not offered: " + m_why));
 }
