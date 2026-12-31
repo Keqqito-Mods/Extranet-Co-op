@@ -31,6 +31,7 @@ public:
     void Tick();
     void OnSessionEnded();
     bool HostHolds(uint8_t slot) const { return slot < kMaxPlayers && m_hostGrab[slot].active; }
+    bool ClientGrabbed() const { return m_clientGrabbed; }   // v0.21.270
     std::string LocalGrabBanner() const { return m_clientGrabbed ? m_clientGrabber : std::string(); }
     void ProbeSyncWatch();                         // syncwatch: log every custom action change on party pawns
     static bool IsMeleeAction(int action);         // Shepard's melee (58-78) or a squadmate's (133, 134); SquadManager too

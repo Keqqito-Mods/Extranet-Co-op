@@ -27,6 +27,7 @@
 #include "PortRanks.hpp"
 #include "PortRevive.hpp"
 #include "PortSave.hpp"
+#include "PortSolo.hpp"
 #include "PortSquad.hpp"
 #include "UI/GamePopup.hpp"
 #include "UI/GameStyle.hpp"
@@ -758,6 +759,28 @@ void PortSquadMenuProbe(const std::string& line) {
 
 void LobbyUI::RenderSquad(const GameSnapshot& s) {
     const bool client = static_cast<NetRole>(s.role) == NetRole::Client;
+    if (static_cast<NetRole>(s.role) == NetRole::Host && PortSolo::Available()) {   // the solo test mode (reads atomics only)
+        bool solo = PortSolo::OnAnyThread();
+        if (ImGui::Checkbox("Solo test mode (nobody at the host)", &solo)) Queue([solo] { PortSolo::Get().SetOn(solo, "overlay"); });
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For testing alone as the co-op player: Shepard follows the player, can't be shot dead, is ignored by enemies, and the "
+                              "players' requests are accepted by themselves. Conversations stay yours. Off again when the session ends.");
+        if (PortSolo::OnAnyThread()) {
+            ImGui::TextColored(kAmber, "Solo test mode: %s", PortSolo::StateTextAnyThread());
+            const bool paused = PortSolo::PausedAnyThread();
+            if (ImGui::Button("Bring Shepard to the player")) Queue([] { PortSolo::Get().BringHere(); });
+            ImGui::SameLine();
+            if (ImGui::Button(paused ? "Follow again" : "Pause following")) Queue([paused] { PortSolo::Get().SetFollowPaused(!paused); });
+            bool getUp = PortSolo::GetUpAnyThread();
+            if (ImGui::Checkbox("Downed squadmates get up after 15 seconds", &getUp)) Queue([getUp] { PortSolo::Get().SetGetUp(getUp); });
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("A player's downed squadmate gets up by itself. Medi-gel from the host works before that. Switch it off to test being revived.");
+            ImGui::BeginDisabled(!s.inMission);
+            if (ImGui::Button("Shepard down (revive test)")) Queue([] { PortSolo::Get().Probe("down"); });
+            ImGui::EndDisabled();
+        }
+        ImGui::Separator();
+    }
     ImGui::BulletText("Player 1 (host): Commander Shepard");
     for (uint8_t slot = 1; slot < kMaxPlayers; ++slot) {
         const char* n = NameOf(s.claims[slot]);

@@ -295,9 +295,18 @@ void PortBorrow::SetLend(uint8_t slot, bool on, const std::string& reason) {
     NetManager::Get().Broadcast(CH_LOBBY, p, true);
 }
 
+#if ME_GAME == 2
+static bool s_backAfterJoker = false;   // v0.21.287 (me2-qa RUNT2 000119): given back while the host still plays Joker; said once we play it again
+#endif
 void PortBorrow::Tick() {
     NetManager& net = NetManager::Get();
     if (!net.IsActive() || !EngineBridge::Get().InGame()) return;
+#if ME_GAME == 2
+    if (s_backAfterJoker && net.IsClient() && !PortSquad::Get().HostPlaysJoker() && PortSquad::Get().PossessedPawn()) {   // v0.21.287
+        s_backAfterJoker = false;
+        GameState::Get().SetStatus(ShortName(PortSquad::Get().ClaimOf(net.MySlot())) + " is yours again.");
+    }
+#endif
     if (!net.IsHost()) return;
     // H1 (WORKLIST_2026-10-22b): the host's Use press, polled every frame (exec input never reaches ProcessEvent).
     const CoopSettings& c = GameState::Get().Settings();
@@ -353,6 +362,21 @@ void PortBorrow::HostTick(double now) {
         Lend& l = m_lend[s];
         if (!squad.ClaimOf(s) || !net.IsSlotReady(s) || l.forcedUntilMs > 0) continue;
         APawn* p = squad.FindCompanion(squad.ClaimOf(s));
+#if ME_GAME == 1
+        // v0.21.425 (E429-1, me1-qa RUNT2 000429: Noveria's debriefing lent Tali, the level hid her as that talk ended, and a hidden body nobody
+        // plays isn't found: no return and no cap ever came, and her player stood on the ship as Shepard). Only on the Normandy, and only once
+        // the host has been in play for 4 s on end (a debriefing goes from talk to talk and through black screens)
+        if (!p && hub && l.active && eb.StreamingLevelState("BIOA_NOR10_04A_DSG") >= 0) {
+            PortGame::ConvState gc;
+            const bool talking = PortGame::ReadConversation(gc) && gc.active && !gc.ended;
+            if (talking || HostInScene() || PortWorld::Get().BlackScreenUp() || !eb.PC() || !eb.PlayerPawn()) l.goneSinceMs = 0;
+            else if (l.goneSinceMs <= 0) l.goneSinceMs = now;
+            else if (now - l.goneSinceMs >= 4000.0) {
+                SetLend(s, false, "the scene is over and the level has hidden it");
+                squad.SeekHomeRoom(s);
+            }
+        } else l.goneSinceMs = 0;
+#endif
         if (!p) continue;
         if (eb.IsDownOrDead(p)) {
             // v0.21.274 (F4382-1): down while lent: back to its player, who sees that it is down and waits for a revive
@@ -514,6 +538,9 @@ void PortBorrow::HandleStoryBorrow(const StoryBorrowPacket& p) {
     }
     m_mineLent = on;
     m_mineReason = reason;
+#if ME_GAME == 2
+    s_backAfterJoker = !on && squad.HostPlaysJoker();
+#endif
     if (on) {
         std::string at;   // v0.21.380 (E4398-1's rows): where our copy of the host's Shepard stands as we take it, and how old his newest message is
         if (APawn* shep = squad.LocalShepard()) {
@@ -528,6 +555,9 @@ void PortBorrow::HandleStoryBorrow(const StoryBorrowPacket& p) {
         squad.EndLentPuppet("given back");
         PortTalk::Get().DropHostPicks("our squadmate was given back");   // v0.20.51 (the 5 Nov crash at the end of Gianna's talk)
         Log("PortBorrow: the host gave " + name + " back (" + reason + ")");
+#if ME_GAME == 2
+        if (s_backAfterJoker) { GameState::Get().SetStatus("You get " + name + " back when the host's Joker section is over."); return; }
+#endif
         GameState::Get().SetStatus(name + " is yours again.");
     }
 }

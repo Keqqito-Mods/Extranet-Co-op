@@ -17,6 +17,8 @@
 
 namespace ME3Coop {
 
+void PuppetFacingTick();   // v0.21.271 (EngineBridgeGame.cpp): lets go of the facing of our own pawn when the host stops placing it
+
 class ClientCamera {
 public:
     static ClientCamera& Get();

@@ -68,6 +68,7 @@ constexpr double kRelentReturnMs = 5000.0;      // v0.21.207: lent again within 
 constexpr double kCtrlWaitMs = 15000.0;         // v0.21.207: the longest we protect a squadmate given back whose player isn't seen playing it
 constexpr float kClientDriftUnits = 800.0f;     // client: correct its own copy beyond this
 constexpr double kLendCapMs = 60000.0;          // v0.15.0: longest lend outside a cutscene or conversation
+constexpr double kRepairCapMs = 600000.0;       // v0.21.268 (E647-1): the rooftop's repair of the guns lasts as long as its waves
 constexpr double kQuietAfterReturnMs = 30000.0; // v0.15.0: after the cap or a take-back, no new lend (but cutscenes)
 constexpr float kStillUnits = 30.0f;            // v0.18.15 (L3): a matinee "moving it" that hasn't moved it this far ...
 constexpr double kStillMs = 3000.0;             // ... for this long no longer holds it
@@ -270,7 +271,25 @@ std::string SquadManager::StoryUseOf(APawn* pawn, bool withCinematic, bool* cine
 
 // v0.15.0: the host is in a scene a squadmate must not leave (cutscene, conversation, special game mode).
 static bool HostInScene() {
-    return WorldSync::Get().LocalCinematic() || EngineBridge::Get().CurrentGameMode() != 0;
+    if (WorldSync::Get().LocalCinematic()) return true;
+    const int mode = EngineBridge::Get().CurrentGameMode();
+    return mode != 0 && !(mode == 1 && SquadManager::Get().HostFootGun());   // v0.21.254: Menae's gun is a fight, not a scene
+}
+
+// v0.21.254: beside the host's gun an interaction point no longer holds a player's squadmate (Menae: Liara, sent to one by the talk before
+// it, stayed lent through the whole gun). The game's own StopInteraction ends it, so the point's Stopped output still runs.
+bool SquadManager::FreeFromPoint(uint8_t slot, APawn* p, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (slot >= kMaxPlayers || !p) return false;
+    if (m_footFreeTries[slot] < 3 && now - m_footFreeMs[slot] >= 1000.0) {
+        m_footFreeMs[slot] = now;
+        ++m_footFreeTries[slot];
+        AController* c = eb.ControllerOf(p);
+        const bool ok = c && eb.IsLiveObject(c) && eb.IsA(c, "SFXAI_Henchman") && eb.Call(c, "StopInteraction", "SFXAI_Henchman", nullptr);
+        Log("SquadManager: the story still holds " + eb.NameWithNumber(p) + " at an interaction point beside the host's gun: StopInteraction " +
+            (ok ? "called" : "FAILED") + " (try " + std::to_string(m_footFreeTries[slot]) + ")");
+    }
+    return true;
 }
 
 void SquadManager::ResetLends(bool tellClients) {
@@ -541,6 +560,12 @@ void SquadManager::HostStoryBorrowTick(double now) {
             use = m_watchSection + " (co-op players watch)";
             cineOnly = false;
         }
+        if (p && !section && m_footGun && use.find("HenchmanUseInteractionPoint") != std::string::npos && !WorldSync::Get().LocalCinematic() &&
+            _stricmp(eb.MapName().c_str(), "Biop_CerJcb") != 0 &&   // v0.21.264: there it is the repair of the guns
+            FreeFromPoint(s, p, now)) {          // v0.21.254
+            use.clear();
+            if (l.active) { SetLend(s, false, "the host is on the gun"); continue; }
+        }
         if (!use.empty() && !cineOnly) {
             const std::string cls = use.rfind("Kismet: ", 0) == 0 ? use.substr(8) : use;
             if (m_storyClassesLogged.insert(cls).second)
@@ -679,6 +704,9 @@ void SquadManager::HostStoryBorrowTick(double now) {
             // the host's scene keeps the safety net 10 s ahead, so the end of a long scene gives the squadmate back the normal
             // way ("the scene is over"), as the ports do since v0.19.8 (E1)
             if (inScene) l.capAtMs = std::max(l.capAtMs, now + 10000.0);
+            // v0.21.268 (E647-1, 004647: 60 s after the pick the repairing Garrus went back to his player, the level's end came 6 s later)
+            if (now - l.sinceMs < kRepairCapMs && use.find("HenchmanUseInteractionPoint") != std::string::npos &&
+                _stricmp(eb.MapName().c_str(), "Biop_CerJcb") == 0) l.capAtMs = std::max(l.capAtMs, now + 10000.0);
             // The safety net: 60 s, or 60 s past the predicted end. Never in the middle of the host's scene.
             if (!inScene && !section && now >= l.capAtMs) {
                 Log("SquadManager: Player " + std::to_string(s + 1) + "'s squadmate was lent too long (" + (use.empty() ? l.reason : use) + "; lent " +
@@ -876,6 +904,7 @@ void SquadManager::HandleStoryBorrow(const StoryBorrowPacket& p) {
             m_possessionStatus.clear();
             return;
         }
+        if (SquadlessSection()) { m_haveLentPos = m_snapOnReturn = false; return; }   // v0.21.243 (E4565-1): told in the client's tick; its last spot is no use later
         // v0.21.149 (003804): not when nothing can be controlled yet: the special section's own box shows, or the claim is gone
         if (!m_hostSpecialMode && m_squadLostNotice.empty()) GameState::Get().SetStatus("The host gave " + name + " back; taking control...");
     }

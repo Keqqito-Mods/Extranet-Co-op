@@ -1,5 +1,6 @@
 #include "PlotSync.hpp"
 #include "WorldOrder.hpp"
+#include "WorldSync.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +19,8 @@ namespace ME3Coop {
 using namespace Sdk;
 
 static constexpr double kPollMs = 500.0;
+// v0.21.249 (E172-1): longer than KismetSync's kOutputSettleMs (150 and a frame; up to 250 ms in our logs) and CutsceneWatch's scan (200)
+static constexpr double kSendAfterMs = 300.0;
 static constexpr int kMaxWords = 8192;              // 262,144 bools: far above ME3's table
 static constexpr int kMaxMapSlots = 20000;
 static constexpr int kLogLines = 30;                // per world, then debug only
@@ -58,7 +61,18 @@ void PlotSync::Initialize() {
     });
 }
 
+void PlotSync::SendChanges(double now, bool all) {
+    while (!m_outChanges.empty() && (all || now - m_outChanges.front().foundMs >= kSendAfterMs)) {
+        OutChange c = std::move(m_outChanges.front());
+        m_outChanges.erase(m_outChanges.begin());
+        Flush(c.kind, c.entries, kSlotNone);
+    }
+}
+
 void PlotSync::OnSessionEnded() {
+    m_outChanges.clear();                       // v0.21.249
+    m_talkHeld.clear();                         // v0.21.247
+    m_lineHeld.clear();                         // v0.21.274
     m_haveBaseline = false;
     m_words.clear(); m_ints.clear(); m_floats.clear();
     m_resyncEpoch = 0;
@@ -125,6 +139,8 @@ void PlotSync::Tick() {
     if (!net.IsActive() || !GameState::Get().Settings().plotSync.load() || !eb.InGame()) return;
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) {
+        if (net.ConnectedClientCount() == 0) m_outChanges.clear();   // v0.21.249
+        SendChanges(now, eb.WorldEpoch() != m_epoch);                 // v0.21.249: the old world's go before anything of the new one
         if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_haveBaseline = false; }   // clients load our save: resync then
         if (net.ConnectedClientCount() == 0 || !eb.WorldSettled() || now < m_nextPollMs) return;
         m_nextPollMs = now + kPollMs;
@@ -132,6 +148,8 @@ void PlotSync::Tick() {
         return;
     }
     GateTick(now);                              // v0.21.150
+    TalkTick(now);                              // v0.21.247
+    LineHoldTick(now, false);                   // v0.21.274
     // Client: after our world settles (a load), ask for the host's whole table once.
     if (!eb.WorldSettled()) { m_settledSinceMs = 0; return; }
     if (m_settledSinceMs == 0) m_settledSinceMs = now;
@@ -177,7 +195,9 @@ void PlotSync::HostPoll(bool force) {
         }
     }
     m_words.assign(bools.Data, bools.Data + n);
-    if (!out.empty()) Flush(PlotKind::Bool, out, kSlotNone);
+    const double foundMs = EngineBridge::NowMs();
+    if (!out.empty()) m_outChanges.push_back(OutChange{ static_cast<uint8_t>(PlotKind::Bool), out, foundMs });   // v0.21.249
+    out.clear();
     for (int kind = PlotKind::Int; kind <= PlotKind::Float; ++kind) {
         auto& cur = kind == PlotKind::Int ? ints : floats;
         auto& base = kind == PlotKind::Int ? m_ints : m_floats;
@@ -190,7 +210,8 @@ void PlotSync::HostPoll(bool force) {
             if (logged++ < 8) Log("PlotSync: host " + std::string(kind == PlotKind::Int ? "int " : "float ") + std::to_string(k) + " changed");
         }
         base.swap(cur);
-        if (!out.empty()) Flush(static_cast<uint8_t>(kind), out, kSlotNone);
+        if (!out.empty()) m_outChanges.push_back(OutChange{ static_cast<uint8_t>(kind), out, foundMs });   // v0.21.249
+        out.clear();
     }
 }
 
@@ -240,6 +261,42 @@ bool PlotSync::HoldForGate(int32_t index) {
     return false;
 }
 
+// Client, v0.21.247 (E172-1, me3-qa 000172: Anderson's talk before the speech): a talk picks its first entry by plot bools, and its own
+// chain on the host sets them as it starts. The host's bool counted at once here while the start still waited (for its event, 0.5 s), so
+// ours began as a repeat visit and the host's replies never fitted. The bools that come behind such a start wait for it.
+bool PlotSync::HoldForTalk(int32_t index, int32_t value) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient()) return false;
+    const double now = EngineBridge::NowMs();
+    if (m_talkEpoch != eb.WorldEpoch()) { m_talkHeld.clear(); m_talkEpoch = eb.WorldEpoch(); }
+    bool held = false;                             // an earlier value of it waits: this one goes in after it
+    for (const TalkHeld& h : m_talkHeld) held = held || h.index == index;
+    if (!held && (!CutsceneWatch::Get().HostTalkStartWaits() || eb.GetPlotBool(index) == (value ? 1 : 0))) return false;
+    if (!held) m_talkWaitSeenMs = now;
+    m_talkHeld.push_back(TalkHeld{ index, value, now });
+    if (m_talkHoldLogs++ < 60) Log("PlotSync: host bool " + std::to_string(index) + " = " + std::to_string(value) + " waits: the host's talk before it hasn't started here yet");
+    return true;
+}
+
+void PlotSync::TalkTick(double now) {
+    if (m_talkHeld.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* table = Table();
+    if (!table) return;
+    if (m_talkEpoch != eb.WorldEpoch()) { m_talkHeld.clear(); return; }   // a new world asks for the whole table
+    if (CutsceneWatch::Get().HostTalkStartWaits()) m_talkWaitSeenMs = now;
+    const bool started = now - m_talkWaitSeenMs >= 300.0;
+    while (!m_talkHeld.empty() && (started || now - m_talkHeld.front().sinceMs >= 2000.0)) {
+        const TalkHeld h = m_talkHeld.front();
+        m_talkHeld.erase(m_talkHeld.begin());
+        Parms::PlotSetBool s{ h.index, h.value ? 1u : 0u, 0u, 0u };
+        if (eb.Call(table, "SetBool", "BioGlobalVariableTable", &s)) ++m_applied; else ++m_rejected;
+        if (m_talkHoldLogs++ < 60)
+            Log("PlotSync: host bool " + std::to_string(h.index) + " = " + std::to_string(h.value) + " applied here " + std::to_string(static_cast<int>(now - h.sinceMs)) +
+                " ms after it came" + (started ? " (no talk of the host's waits here now)" : " (the host's talk still waits: 2 s at most)"));
+    }
+}
+
 void PlotSync::ProbeGateHold(const std::string& args) {
     if (args == "on" || args == "off") m_gateHoldOn = args == "on";
     if (!m_gateHoldOn) { for (GateHeld& g : m_gateHeld) g.sinceMs = -1e9; GateTick(EngineBridge::NowMs()); }
@@ -274,7 +331,52 @@ void PlotSync::GateTick(double now) {
     }
 }
 
+// Client, v0.21.274 (N5; ME1's v0.21.414, E4627-1: the host's next line was chosen while a value was 0 and set it to 1 as it played; the 1 came while
+// our copy still spoke the line before, whose choice then went another way)
 void PlotSync::Apply(const PlotDeltaPacket& p) {
+    const uint64_t epoch = EngineBridge::Get().WorldEpoch();
+    if (m_lineEpoch != epoch) { m_lineHeld.clear(); m_lineEpoch = epoch; }   // a new world asks for the whole table
+    if (!m_lineHeld.empty() || WorldSync::Get().TalkCopyRuns()) {
+        if (m_lineHeld.size() >= 256) LineHoldTick(EngineBridge::NowMs(), true);
+        m_lineHeld.push_back(LineHeld{ p, EngineBridge::NowMs(), -1, false });
+        return;
+    }
+    ApplyNow(p);
+}
+
+void PlotSync::LineHoldTick(double now, bool all) {
+    if (m_lineHeld.empty()) return;
+    if (m_lineEpoch != EngineBridge::Get().WorldEpoch()) { m_lineHeld.clear(); return; }
+    WorldSync& talk = WorldSync::Get();
+    const bool runs = !all && talk.TalkCopyRuns();
+    size_t n = 0;
+    for (; n < m_lineHeld.size(); ++n) {
+        LineHeld& h = m_lineHeld[n];
+        const std::string first = std::to_string(h.pkt.entries[0].index) + "=" + std::to_string(h.pkt.entries[0].value);
+        if (runs) {
+            if (now - h.ms < 150.0) break;   // the host's new line may come just behind its value
+            if (h.place < 0) h.place = talk.HostTalkPlace();
+            if (now - h.ms < 30000.0 && talk.CopyShortOf(h.place)) {
+                if (!h.told && m_lineLogs < 80) {
+                    ++m_lineLogs;
+                    Log("PlotSync: " + std::to_string(h.pkt.count) + " host value(s) (kind " + std::to_string(h.pkt.kind) + ", first " + first +
+                        ") wait: our copy of the host's talk is behind the line they came with");
+                }
+                h.told = true;
+                break;
+            }
+        }
+        if (h.told && m_lineLogs < 80) {
+            ++m_lineLogs;
+            Log("PlotSync: the host value(s) from " + first + " are taken after " + std::to_string(static_cast<int>(now - h.ms)) + " ms (" +
+                (all ? "too many wait" : !runs ? "no copy of the host's talk runs here" : now - h.ms >= 30000.0 ? "30 s are up" : "our copy is at that line") + ")");
+        }
+        ApplyNow(h.pkt);
+    }
+    m_lineHeld.erase(m_lineHeld.begin(), m_lineHeld.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
+void PlotSync::ApplyNow(const PlotDeltaPacket& p) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* table = Table();
     if (!table || !GameState::Get().Settings().plotSync.load()) return;
@@ -288,6 +390,7 @@ void PlotSync::Apply(const PlotDeltaPacket& p) {
         bool ok = false;
         if (p.kind == PlotKind::Bool) {
             if (e.value && HoldForGate(e.index)) continue;   // v0.21.150
+            if (HoldForTalk(e.index, e.value)) continue;     // v0.21.247
             if (!e.value) m_gateHeld.erase(std::remove_if(m_gateHeld.begin(), m_gateHeld.end(), [&e](const GateHeld& g) { return g.index == e.index; }), m_gateHeld.end());
             Parms::PlotSetBool s{ e.index, e.value ? 1u : 0u, 0u, 0u };
             ok = eb.Call(table, "SetBool", "BioGlobalVariableTable", &s);
@@ -314,6 +417,8 @@ void PlotSync::ApplyWords(const PlotBoolWordsPacket& p) {
     UObject* table = Table();
     if (!table || !GameState::Get().Settings().plotSync.load()) return;
     m_gateHeld.clear();                         // v0.21.150: the whole table comes
+    m_lineHeld.clear();                         // v0.21.274
+    m_talkHeld.clear();                         // v0.21.247
     auto& bools = Field<TArray<uint32_t>>(table, GlobalVars_BoolVariables);
     const int count = std::min<int>(p.count, kMaxPlotWords);
     int changed = 0;

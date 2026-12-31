@@ -18,6 +18,7 @@
 #include "PortGame.hpp"
 #include "PortHooks.hpp"
 #include "PortSquad.hpp"
+#include "PortBorrow.hpp"
 #include "Network/NetManager.hpp"
 #include "PowerWheelRoute.hpp"
 #include "LevelKeep.hpp"
@@ -28,16 +29,57 @@ namespace ME3Coop {
 
 using namespace Sdk;
 
+// v0.21.327 (E305-1, RUNT2 000305: the 410 gunship's copy turned by itself up to 80.8 degrees, its AI off but in FiringWeapon): a level's
+// SFXSeqAct_FireWeaponAt runs in the client's own chain too. Its event FireWeapon(target) sets the AI's Focus and pushes FiringWeapon on top of
+// Disabled (SFXGame.txt:195656, :71384), so the copy aims and fires for itself beside the host's replayed shots. For a pawn whose AI we keep off
+// (our bit; clients' copies only) the event is skipped; the op then ends by its own time-out (fTimeOut) and its outputs still fire
+extern std::atomic<bool> g_gunshipFlies;               // PortCombat, v0.21.329
+namespace PortGame { void GunshipAfterCamera(); void GunshipAtEvent(UObject* object, const FNameRaw& event); }
+namespace PortGame { void ClothesAtOp(UObject* op, const FNameRaw& event); }   // TalkStageLE2.cpp, v0.21.337
+static std::atomic<uint32_t> s_fireWeaponName{ 0xFFFFFFFFu };
+static bool s_aiFireSkip = true;   // probe `aifire skip|run`
+namespace PortGame {
+bool AiFireSkipOn() { return s_aiFireSkip; }
+void AiFireNameTick() {   // game thread, once a second (AIOffWatchTick)
+    static int s_tries = 0;
+    if (s_fireWeaponName.load() != 0xFFFFFFFFu || s_tries >= 30) return;
+    ++s_tries;
+    FNameRaw n{};
+    if (EngineBridge::Get().FindName("FireWeapon", n)) s_fireWeaponName.store(n.Index);
+}
+} // namespace PortGame
+static bool DropAiFire(UObject* op, const FNameRaw& fname) {
+    if (fname.Index != s_fireWeaponName.load(std::memory_order_relaxed) || !s_aiFireSkip) return false;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.IsA(op, "SFXSeqAct_FireWeaponAt")) return false;
+    APawn* pawn = Field<APawn*>(op, FireWeaponAt_Pawn);
+    if (!pawn || !eb.IsLiveObject(pawn)) return false;
+    AController* ai = eb.ControllerOf(pawn);
+    if (!ai || !eb.IsLiveObject(ai) || !eb.IsA(ai, "SFXAI_NativeBase") || !(Field<int32_t>(ai, SFXAI_EnabledFlags) & AIRequester_Coop)) return false;
+    static int s_lines = 0;
+    if (s_lines < 40) { ++s_lines; Log("PortGame (ME2): the level's fire order for " + eb.NameWithNumber(pawn) + " skipped here (" + eb.FullPath(op) + "): the host's shots are shown"); }
+    return true;
+}
+namespace PortGame {
+void AiFireProbe(const std::string& arg) {
+    if (arg.rfind("skip", 0) == 0) s_aiFireSkip = true; else if (arg.rfind("run", 0) == 0) s_aiFireSkip = false;
+    Log(std::string("Probe: aifire ") + (s_aiFireSkip ? "skip: a level's fire order for a copy is skipped on a client" : "run: it runs, as before v0.21.327"));
+}
+} // namespace PortGame
+
 namespace EngineHook {
 void GameDetour(UObject* object, UFunction* function, void* parms, void* result) {
     if (function && object) {
         const FNameRaw fname = Field<FNameRaw>(function, Object_Name);
+        if (g_gunshipFlies.load(std::memory_order_relaxed)) PortGame::GunshipAtEvent(object, fname);   // v0.21.331 (E305-1)
         if (IsPlayerTick(function, fname)) {
             float dt = parms ? *reinterpret_cast<float*>(parms) : 0.016f;
             EngineBridge::Get().OnPlayerTick(object, dt);
         }
         ObserveForProbes(object, function);
         if (!PortHooks::Allow(object, fname, parms)) return;   // v0.19.0: a client's own wheel pick (the host picks)
+        if (DropAiFire(object, fname)) return;                 // v0.21.327 (E305-1): a level's fire order for a client's copy
+        PortGame::ClothesAtOp(object, fname);                  // v0.21.337 (E4680-1): "the player" is dressed: our Shepard, not the squadmate we play
         if (FireBlockLE2::Drop(object, function)) return;      // v0.19.67 (ME3 v0.18.47): the host's Shepard copy fires on our input
         if (ClientEndGameLE2::Drop(object, function)) return;  // v0.19.67 (ME3 v0.18.21 S2): a client's own game over
         if (LevelKeepLE2::IsWatched(fname) && LevelKeepLE2::HoldTriggerEvent(object, fname, parms)) return;   // v0.19.133
@@ -47,6 +89,8 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         g_origProcessEvent(object, function, parms, result);
         if (playerTick && EngineBridge::Get().IsOnGameThread()) PowerWheelRoute::GuardWheelController("after the game's PlayerTick");   // v0.21.167 (003402)
         PortHooks::After(object, fname, parms);                        // v0.19.11: the host's cutscene camera on a client
+        if (g_gunshipFlies.load(std::memory_order_relaxed) && fname.Index == PortHooks::g_updateCameraName.load(std::memory_order_relaxed))
+            PortGame::GunshipAfterCamera();                            // v0.21.329 (E305-1)
         if (wheelRoute) PowerWheelRoute::OnAfter(object, fname, parms);
         if (LevelKeepLE2::IsWatched(fname)) LevelKeepLE2::AfterEvent(object, fname, parms);   // v0.19.59 (000662)
         return;
@@ -115,6 +159,10 @@ bool LE2MissionWorldNow() { return s_missionWorldEpoch != 0 && s_missionWorldEpo
 // v0.19.0: "in a mission" for ME2 co-op = the player's squad has a squadmate in this world (missions and hubs with a
 // following squad: Omega, Illium...). The Normandy has Shepard alone (TESTING.md ME2 Stage 1: 1 member).
 bool EngineBridge::DetectInMission() {
+    // v0.21.334 (E4666-1, me2-qa 004666, Kasumi's gunship): the story borrowed our Kasumi 0.7 s into the landing scene; she wasn't in the squad
+    // before we took her, so the hand-back left Shepard alone in it, the mission read as a hub and the host's camera and our level handling
+    // stopped for the rest of the scene. A mission stays one while our squadmate is lent
+    if (m_inMission && s_missionWorldEpoch == WorldEpoch() && NetManager::Get().IsClient() && PortBorrow::Get().MineLent()) return true;
     UObject* squad = PlayerSquadOf(*this);
     if (!squad) return false;
     auto& members = Field<TArray<uint8_t>>(squad, BioBaseSquad_Members);
@@ -169,7 +217,12 @@ bool EngineBridge::IsCombatMissionMap(const std::string& mapName) {
 // samples gives it (smoothed), ignoring teleports and gaps over 0.25 s.
 namespace {
 struct PuppetSample { FVector pos; double ms; };
-struct PuppetTrack { std::vector<PuppetSample> hist; FVector vel; double lastLogMs = 0; };
+struct PuppetTrack {
+    std::vector<PuppetSample> hist; FVector vel; double lastLogMs = 0;
+    // v0.21.325: the yaw we set last, what the pawn turned by itself since, and its AI's focus
+    bool haveYaw = false; int32_t yaw = 0; double yawMs = 0, turnFromMs = 0, turnMax = 0, turnSum = 0; int turns = 0, applies = 0, flips = 0, lastSign = 0;
+    FVector focal; AActor* focalBase = nullptr; AActor* focus = nullptr; double focalMs = 0;
+};
 std::unordered_map<APawn*, PuppetTrack> s_puppetTrack;
 uint64_t s_puppetTrackEpoch = 0;
 int s_derivedLogs = 0;
@@ -442,6 +495,59 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const F
                      placed ? (up < 100.0f ? "placed 50 units higher" : "placed 120 units higher") : "left where it was");
             Log("Puppet: " + NameWithNumber(pawn) + line);
         }
+    }
+    // v0.21.325 (the user, 30 Dec: characters swing back and forth, "as if trying to look at two places at once"): a pawn's AI, off or not, turns it to
+    // its focal point every tick (JokerWatchLE2, v0.21.290), and we turn it to its player's or the host's yaw. A focus that stays the same for 2 s is
+    // left over from before we took the pawn, and is taken away; a newer one can be a power's (SFXGame.txt:69874). Puppet mode 256 leaves it, to compare
+    {
+        PuppetTrack& t = s_puppetTrack[pawn];
+        const double tnow = NowMs();
+        AController* ai = ControllerOf(pawn);
+        if (ai && (!IsLiveObject(ai) || !IsA(ai, "SFXAI_NativeBase"))) ai = nullptr;
+        if (t.haveYaw && tnow - t.yawMs < 250.0) {
+            const double own = static_cast<double>(static_cast<int16_t>((Rotation(pawn).Yaw - t.yaw) & 0xFFFF)) * 360.0 / 65536.0;
+            ++t.applies;
+            t.turnMax = std::max(t.turnMax, std::fabs(own)); t.turnSum += std::fabs(own);
+            if (std::fabs(own) > 1.0) {
+                ++t.turns;
+                const int sign = own > 0 ? 1 : -1;
+                if (t.lastSign && sign != t.lastSign) ++t.flips;
+                t.lastSign = sign;
+            }
+        }
+        if (t.turnFromMs <= 0) t.turnFromMs = tnow;
+        if (tnow - t.turnFromMs >= 5000.0) {
+            static int s_turnLogs = 0;
+            if (t.turns > 0 && s_turnLogs < 300) {
+                ++s_turnLogs;
+                const FVector fp = ai ? Field<FVector>(ai, Controller_FocalPosition) : FVector(0, 0, 0);
+                char b[320];
+                snprintf(b, sizeof b, " turned by itself between our turns: %d of %d times over 1 degree in 5 s, most %.1f, %.1f on average, %d changes of side; speed %.0f, physics %u, AI %s, focal point (%.0f, %.0f, %.0f)%s%s, puppet mode %d",
+                         t.turns, t.applies, t.turnMax, t.applies ? t.turnSum / t.applies : 0.0, t.flips, vel.Size2D(), Field<uint8_t>(pawn, Actor_Physics), ai ? "yes" : "none", fp.X, fp.Y, fp.Z,
+                         ai && Field<AActor*>(ai, Controller_FocalBase) ? ", a base" : "", ai && Field<AActor*>(ai, Controller_Focus) ? ", a focus" : "", m_puppetMode);
+                Log("Puppet: " + NameWithNumber(pawn) + b);
+            }
+            t.turnFromMs = tnow; t.turnMax = t.turnSum = 0; t.turns = t.applies = t.flips = t.lastSign = 0;
+        }
+        if (ai && !(m_puppetMode & 256)) {
+            FVector& point = Field<FVector>(ai, Controller_FocalPosition);
+            AActor*& base = Field<AActor*>(ai, Controller_FocalBase);
+            AActor*& focus = Field<AActor*>(ai, Controller_Focus);
+            const bool any = point.X != 0.0f || point.Y != 0.0f || point.Z != 0.0f || base || focus;
+            if (!any) t.focalMs = 0;
+            else if (t.focalMs <= 0 || focus != t.focus || base != t.focalBase || (point - t.focal).Size() > 1.0f) { t.focalMs = tnow; t.focal = point; t.focalBase = base; t.focus = focus; }
+            else {   // v0.21.326 (000301): at the next tick, no longer after 2 s: a replayed cast sets one (UsePowerOnTarget, SFXGame.txt:69874), and the yaw is the host's in a cast too
+                static int s_focalLogs = 0;
+                if (s_focalLogs < 40) {
+                    ++s_focalLogs;
+                    char b[200];
+                    snprintf(b, sizeof b, "'s AI is off but had a focal point (%.0f, %.0f, %.0f)%s%s: taken away", point.X, point.Y, point.Z, base ? ", a base" : "", focus ? ", a focus" : "");
+                    Log("Puppet: " + NameWithNumber(pawn) + b);
+                }
+                point = FVector(0, 0, 0); base = nullptr; focus = nullptr; t.focalMs = 0;
+            }
+        }
+        t.haveYaw = true; t.yaw = rot.Yaw; t.yawMs = tnow;
     }
     Parms::SetRotation r{ { rot.Pitch, rot.Yaw, rot.Roll }, 0 };
     Call(pawn, "SetRotation", "Actor", &r);
@@ -756,4 +862,147 @@ bool EngineBridge::LoadSaveFile(const std::string& career, const std::string& fi
     return Call(engine, "QueueSaveGameCommand", "SFXEngine", &q);
 }
 
+} // namespace ME3Coop
+
+// v0.21.325 (the user, 30 Dec: characters "occasionally oscillate back and forth, as if trying to look at two places at once"; me2-qa T1). Probe `turnwatch on`:
+// every tick, the 12 pawns nearest our view: the body's yaw and the head's against the body. A turn back is a change of side by more than 4 (body) or 8 (head)
+// degrees; two within 2 s are logged with who moves the pawn, once in 5 s per pawn. Off unless asked for. Reads only.
+namespace ME3Coop {
+namespace PortGame {
+namespace {
+struct Swing {
+    bool have = false; double top = 0, low = 0, last = 0, cur = 0; int dir = 0; std::vector<double> backs; int count = 0;
+    void Reset() { have = false; dir = 0; backs.clear(); }
+    // `cur` runs on without a wrap at 180 degrees
+    bool Add(double deg, double band, double now) {
+        if (!have) { have = true; cur = top = low = last = deg; dir = 0; return false; }
+        double d = std::fmod(deg - last, 360.0);
+        if (d > 180.0) d -= 360.0;
+        if (d < -180.0) d += 360.0;
+        last = deg; cur += d;
+        top = std::max(top, cur); low = std::min(low, cur);
+        bool back = false;
+        if (dir >= 0 && cur < top - band) { back = dir > 0; if (back) lastSpan = std::fabs(top - turnAt); turnAt = top; dir = -1; low = cur; }
+        else if (dir <= 0 && cur > low + band) { back = dir < 0; if (back) lastSpan = std::fabs(turnAt - low); turnAt = low; dir = 1; top = cur; }
+        if (!back) return false;
+        ++count;
+        backs.push_back(now);
+        while (!backs.empty() && now - backs.front() > 2000.0) backs.erase(backs.begin());
+        return backs.size() >= 2;
+    }
+    double lastSpan = 0, turnAt = 0;   // the whole swing that just ended, from one turning point to the next
+};
+struct Turner { APawn* pawn = nullptr; Swing body, head; int axis = -1; double logMs = 0; int logs = 0; std::string name; };
+bool s_turnOn = false;
+std::vector<Turner> s_turners;
+uint64_t s_turnEpoch = 0;
+double s_turnListMs = 0, s_turnCostMs = 0;
+int s_turnTicks = 0, s_turnLines = 0;
+struct QuatParms { Sdk::FNameRaw BoneName; int32_t Space; int32_t Pad; float X, Y, Z, W; };
+static_assert(sizeof(QuatParms) == 0x20 && offsetof(QuatParms, X) == 0x10, "GetBoneQuaternion layout (LE2 SDK Engine_f_structs.h)");
+double Deg(int32_t u) { return static_cast<double>(static_cast<int16_t>(u & 0xFFFF)) * 360.0 / 65536.0; }
+
+bool HeadYaw(EngineBridge& eb, Turner& t, double& out) {
+    static Sdk::FNameRaw s_head{};
+    static bool s_found = false;
+    if (!s_found) s_found = eb.FindName("Head", s_head);
+    UObject* mesh = Field<UObject*>(t.pawn, Sdk::Pawn_Mesh);
+    if (!s_found || !mesh || !eb.IsLiveObject(mesh)) return false;
+    QuatParms q{ s_head, 0, 0, 0, 0, 0, 0 };
+    if (!eb.Call(mesh, "GetBoneQuaternion", "SkeletalMeshComponent", &q)) return false;
+    const double x = q.X, y = q.Y, z = q.Z, w = q.W;
+    if (std::fabs(x) + std::fabs(y) + std::fabs(z) < 1e-6) return false;   // no such bone
+    const double ax[3][2] = { { 1 - 2 * (y * y + z * z), 2 * (x * y + z * w) }, { 2 * (x * y - z * w), 1 - 2 * (x * x + z * z) }, { 2 * (x * z + y * w), 2 * (y * z - x * w) } };
+    if (t.axis < 0) {   // the bone's flattest axis at the start turns as the head does
+        double best = 0;
+        for (int i = 0; i < 3; ++i) { const double l = std::hypot(ax[i][0], ax[i][1]); if (l > best) { best = l; t.axis = i; } }
+    }
+    if (std::hypot(ax[t.axis][0], ax[t.axis][1]) < 0.3) return false;
+    out = std::atan2(ax[t.axis][1], ax[t.axis][0]) * 180.0 / 3.14159265358979;
+    return true;
+}
+
+void TurnLine(EngineBridge& eb, Turner& t, const char* what, const Swing& s, double now) {
+    AController* c = eb.ControllerOf(t.pawn);
+    if (c && !eb.IsLiveObject(c)) c = nullptr;
+    const auto it = s_puppetTrack.find(t.pawn);
+    const bool ours = it != s_puppetTrack.end() && it->second.haveYaw && now - it->second.yawMs < 250.0;
+    int module = 999;
+    auto& modules = Field<TArray<UObject*>>(t.pawn, Sdk::Actor_Modules);
+    for (int i = 0; modules.Data && i < modules.Count && i < 32; ++i)
+        if (modules.Data[i] && eb.IsA(modules.Data[i], "SFXModule_Locomotion")) { module = static_cast<int>(Deg(Field<FRotator>(modules.Data[i], Sdk::LocomotionModule_DesiredRotation).Yaw)); break; }
+    const bool ai = c && eb.IsA(c, "SFXAI_NativeBase");
+    AActor* focus = ai ? Field<AActor*>(c, Sdk::Controller_Focus) : nullptr;
+    if (focus && !eb.IsLiveObject(focus)) focus = nullptr;
+    char b[460];
+    snprintf(b, sizeof b, "TurnWatch: %s's %s turned back %d times in 2 s, %.1f degrees the last time; %s; speed %.0f, physics %u, game mode %d; body yaw %.1f, wanted %.1f, module's %d, ours %s; controller %s, focus %s; %d so far",
+             t.name.c_str(), what, static_cast<int>(s.backs.size()), s.lastSpan, c && c == eb.PC() ? "played here" : ours ? "a copy we turn" : "turned by the game", eb.Velocity(t.pawn).Size2D(),
+             Field<uint8_t>(t.pawn, Sdk::Actor_Physics), static_cast<int>(eb.CurrentGameMode()), Deg(eb.Rotation(t.pawn).Yaw), Deg(Field<FRotator>(t.pawn, Sdk::Pawn_DesiredRotation).Yaw), module,
+             ours ? std::to_string(static_cast<int>(Deg(it->second.yaw))).c_str() : "none", c ? eb.NameWithNumber(c).c_str() : "none", focus ? eb.NameWithNumber(focus).c_str() : "none", s.count);
+    Log(b);
+}
+} // namespace
+
+void TurnWatchTick() {
+    if (!s_turnOn) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (!eb.InGame() || !eb.WorldSettled() || !eb.PC()) { s_turners.clear(); s_turnListMs = 0; return; }
+    if (s_turnEpoch != eb.WorldEpoch()) { s_turnEpoch = eb.WorldEpoch(); s_turners.clear(); s_turnListMs = 0; }
+    if (now - s_turnListMs >= 1000.0) {
+        s_turnListMs = now;
+        Sdk::Parms::GetPlayerViewPoint vp{};
+        if (!eb.Call(eb.PC(), "GetPlayerViewPoint", "Controller", &vp)) return;
+        const FVector eye(vp.out_Location.X, vp.out_Location.Y, vp.out_Location.Z);
+        std::vector<std::pair<float, APawn*>> near_;
+        for (APawn* p : eb.CollectPawns()) {
+            if (!eb.IsA(p, "BioPawn") || (Field<uint32_t>(p, Sdk::Actor_HiddenFlags) & Sdk::Actor_bHidden) || eb.IsDownOrDead(p)) continue;
+            const float d = (eb.Location(p) - eye).Size();
+            if (d < 3000.0f) near_.push_back({ d, p });
+        }
+        std::sort(near_.begin(), near_.end());
+        if (near_.size() > 12) near_.resize(12);
+        std::vector<Turner> next;
+        for (auto& n : near_) {
+            auto it = std::find_if(s_turners.begin(), s_turners.end(), [&](const Turner& t) { return t.pawn == n.second; });
+            if (it != s_turners.end() && it->name == eb.NameWithNumber(n.second)) next.push_back(*it);
+            else { Turner t; t.pawn = n.second; t.name = eb.NameWithNumber(n.second); next.push_back(t); }
+        }
+        s_turners.swap(next);
+    }
+    for (Turner& t : s_turners) {
+        if (!eb.IsLiveObject(t.pawn) || eb.IsPendingKill(t.pawn)) { t.body.Reset(); t.head.Reset(); continue; }
+        const double body = Deg(eb.Rotation(t.pawn).Yaw);
+        double head = 0;
+        const bool b = t.body.Add(body, 4.0, now);
+        const bool h = HeadYaw(eb, t, head) && t.head.Add(head - body, 8.0, now);
+        if ((b || h) && now - t.logMs >= 5000.0 && s_turnLines < 400) { t.logMs = now; ++s_turnLines; TurnLine(eb, t, b ? "body" : "head", b ? t.body : t.head, now); }
+    }
+    ++s_turnTicks; s_turnCostMs += EngineBridge::NowMs() - now;
+}
+
+void TurnWatchProbe(const std::string& arg) {
+    if (arg.rfind("on", 0) == 0) { s_turnOn = true; s_turners.clear(); s_turnListMs = 0; s_turnTicks = 0; s_turnCostMs = 0; }
+    else if (arg.rfind("off", 0) == 0) s_turnOn = false;
+    char b[200];
+    snprintf(b, sizeof b, "TurnWatch: %s, %d ticks, %.3f ms each, %d lines", s_turnOn ? "on" : "off", s_turnTicks, s_turnTicks ? s_turnCostMs / s_turnTicks : 0.0, s_turnLines);
+    Log(b);
+    // v0.21.326 (me2-qa, T1b): the played pawn at rest, on request
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = eb.PlayerPawn();
+    if (me && eb.PC() && eb.IsLiveObject(me) && eb.IsA(me, "BioPawn")) {
+        std::string module = "none";
+        auto& modules = Field<TArray<UObject*>>(me, Sdk::Actor_Modules);
+        for (int i = 0; modules.Data && i < modules.Count && i < 32; ++i)
+            if (modules.Data[i] && eb.IsA(modules.Data[i], "SFXModule_Locomotion")) { module = std::to_string(static_cast<int>(Deg(Field<FRotator>(modules.Data[i], Sdk::LocomotionModule_DesiredRotation).Yaw))); break; }
+        char m[320];
+        snprintf(m, sizeof m, "TurnWatch: we play %s: body yaw %.1f, view %.1f, wanted %.1f, module's %s; facing LOCKED: %s; in cover: %s; speed %.0f, physics %u, game mode %d", eb.NameWithNumber(me).c_str(),
+                 Deg(eb.Rotation(me).Yaw), Deg(Field<FRotator>(eb.PC(), Sdk::Actor_Rotation).Yaw), Deg(Field<FRotator>(me, Sdk::Pawn_DesiredRotation).Yaw), module.c_str(),
+                 (Field<uint32_t>(me, Sdk::Pawn_Flags5E0) & Sdk::Pawn_bLockDesiredRotation) ? "yes" : "no", Field<UObject*>(me, Sdk::BioPawn_CurrentLink) ? "yes" : "no", eb.Velocity(me).Size2D(),
+                 Field<uint8_t>(me, Sdk::Actor_Physics), static_cast<int>(eb.CurrentGameMode()));
+        Log(m);
+    }
+    for (const Turner& t : s_turners) Log("TurnWatch: " + t.name + ": body turned back " + std::to_string(t.body.count) + " times, head " + std::to_string(t.head.count) + (t.axis < 0 ? " (no head bone read)" : ""));
+}
+} // namespace PortGame
 } // namespace ME3Coop

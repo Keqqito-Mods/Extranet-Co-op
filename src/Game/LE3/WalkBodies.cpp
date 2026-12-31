@@ -33,6 +33,14 @@ static std::string Lower(std::string s) {
 
 // v0.21.196 (me3-qa 004257: a new body took 90 ms of a frame beside the game's own package load): the loaded AnimSet whose name comes first
 // in `names` (lower case), in one pass; it was one pass over all objects for each name.
+// v0.21.261 (E219-1): sets of one name differ (a Cannibal's MY_DYN_HMM_EX_Pistol has no walk): only one that holds EX_Walk
+static bool SetWalks(UObject* set) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto& seqs = Field<TArray<UObject*>>(set, AnimSet_Sequences);
+    for (int j = 0; seqs.Data && j < std::min(seqs.Count, 4096); ++j)
+        if (seqs.Data[j] && Lower(eb.FNameToString(Field<FNameRaw>(seqs.Data[j], AnimSequence_SequenceName))) == "ex_walk") return true;
+    return false;
+}
 static UObject* FindAnimSet(const std::vector<const char*>& names) {
     EngineBridge& eb = EngineBridge::Get();
     UClass* setClass = eb.FindClass("AnimSet");
@@ -44,7 +52,7 @@ static UObject* FindAnimSet(const std::vector<const char*>& names) {
         UObject* o = objs->Data[i];
         if (!o || !sets.Is(o) || eb.IsPendingKill(o)) continue;
         const std::string name = Lower(eb.Name(o));
-        for (size_t n = 0; n < rank; ++n) if (name == names[n]) { rank = n; best = o; break; }
+        for (size_t n = 0; n < rank; ++n) if (name == names[n]) { if (SetWalks(o)) { rank = n; best = o; } break; }
     }
     return best;
 }
@@ -152,14 +160,54 @@ AActor* WalkBodies::VisibleBodyFor(uint8_t slot) const {
     return (b.state == State::Ready && !b.hidden) ? b.actor : nullptr;
 }
 
-bool WalkBodies::ComputeActive() const {
+// v0.21.251 (the user, 29 Dec: "Test giving them a squad mate."): London's forward base, where the game takes the squad away and Shepard is
+// the hubs' pawn. Off while a scene or talk runs on either screen: the client then watches as since v0.21.242 (our Shepard is the host's copy).
+bool WalkBodies::MissionWalkOk() {
+    if (!GameState::Get().Settings().walkaroundHubs.load() || !SquadManager::SquadlessSection()) { m_walkQuietMs = m_walkFarSinceMs = 0; return false; }
+    EngineBridge& eb = EngineBridge::Get();
+    WorldSync& ws = WorldSync::Get();
+    SquadManager& sm = SquadManager::Get();
+    const bool client = NetManager::Get().IsClient();
+    const double now = EngineBridge::NowMs();
+    const int mode = eb.CurrentGameMode();
+    const bool busy = mode == 7 || mode == 8 || mode == 10 || ws.LocalCinematic() || ws.LocalConversationRunning() || CutsceneWatch::LocalSceneRunning() ||
+                      (client && (ws.HostInCinematic() || sm.ClientLent() || !sm.HostInMission() || !sm.HostSpecialSection().empty()));
+    if (busy || m_walkQuietMs <= 0) m_walkQuietMs = now;
+    if (busy || now - m_walkQuietMs < 1000.0) { m_walkFarSinceMs = 0; return false; }
+    // the levels are the host's: a client far away or below them for 2 s watches for a second, which puts it beside him
+    TransformSample h;
+    APawn* me = eb.PlayerPawn();
+    if (client && me && sm.RemoteSample(0, h)) {
+        const FVector d = FVector(h.pos[0], h.pos[1], h.pos[2]) - eb.Location(me);
+        const bool tooFar = std::sqrt(d.X * d.X + d.Y * d.Y) > 6000.0f || d.Z > 1500.0f;
+        if (!tooFar) m_walkFarSinceMs = 0;
+        else if (m_walkFarSinceMs <= 0) m_walkFarSinceMs = now;
+        else if (now - m_walkFarSinceMs > 2000.0) {
+            m_walkFarSinceMs = 0;
+            m_walkQuietMs = now;
+            if (m_walkLogs++ < 20) {
+                char line[160];
+                snprintf(line, sizeof(line), "WalkBodies: too far from the host in the forward base (%.0f, %.0f, %.0f units); back beside him", d.X, d.Y, d.Z);
+                Log(line);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool WalkBodies::ComputeActive() {
     EngineBridge& eb = EngineBridge::Get();
     if (!GameState::Get().Settings().walkaroundBodies.load() || !NetManager::Get().IsActive()) return false;
+    if (eb.InGame() && eb.WorldSettled() && eb.InMission()) return MissionWalkOk();   // v0.21.251
     if (!eb.InGame() || !eb.WorldSettled() || eb.InMission()) return false;
     if (SquadManager::Get().HostInMission()) return false;           // the client is following into a mission
     if (IsNormandyMap(eb.MapName())) return true;
     return GameState::Get().Settings().walkaroundHubs.load() && IsHubMap(eb.MapName());
 }
+
+// v0.21.259 (E591-2): the forward base's own squadmates are the story's; their player keeps its body beside them (from v0.21.253 it played them, and
+// the host, where nothing moves squadmates while bodies walk, saw nobody)
 
 void WalkBodies::Want(uint8_t slot, Kind& kind, uint8_t& squad) const {
     kind = Kind::None;
@@ -862,6 +910,8 @@ void WalkBodies::ForgetOldWorld() {
     }
 }
 
+static uint32_t LookOfShepard(APawn* me);          // v0.21.262
+
 void WalkBodies::Tick() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
@@ -876,10 +926,24 @@ void WalkBodies::Tick() {
                                                                                      : "; the host walks Shepard, co-op players show as their squadmate)")
                                                    : std::string("off")));
         if (!active) { ShowOwnShepard(true, "walkaround off"); DestroyAll("bodies off"); }
+        m_walkPlaceMs = active && MissionWalk() && NetManager::Get().IsClient() ? now + 500.0 : 0;   // v0.21.253
     }
     FeedTick(now);
     if (!m_active) { if (m_hiddenShepard) ShowOwnShepard(true, "walkaround off"); BodyDoorsTick(now, false); return; }
-    if (NetManager::Get().IsHost()) BodyDoorsTick(now, true);   // v0.18.15 (L12.3)
+    if (m_walkPlaceMs > 0 && now >= m_walkPlaceMs) {   // v0.21.253 (E195-1): we watched from inside the host's Shepard
+        m_walkPlaceMs = 0;
+        TransformSample h;
+        APawn* me = eb.PlayerPawn();
+        if (me && SquadManager::Get().RemoteSample(0, h)) {
+            const FVector at(h.pos[0], h.pos[1], h.pos[2]);
+            if ((eb.Location(me) - at).Size() < 100.0f) {
+                std::string how;
+                const bool ok = SquadManager::Get().PutBeside(me, at, h.yaw, how);
+                Log(std::string("WalkBodies: we stood on the host's spot; beside him now: ") + (ok ? "" : "NO, ") + how);
+            }
+        }
+    }
+    if (NetManager::Get().IsHost() && !MissionWalk()) BodyDoorsTick(now, true);   // v0.18.15 (L12.3); v0.21.251: never London's story doors
     if (NetManager::Get().IsHost()) HostSceneTick(now);         // v0.21.10 (B4)
     else if (m_hsActive) HostSceneEnd("no longer the host");
 
@@ -912,6 +976,20 @@ void WalkBodies::Tick() {
             if (!b.actor || eb.IsPendingKill(b.actor)) {
                 Log("WalkBodies: Player " + std::to_string(slot + 1) + "'s body was destroyed by the game; making a new one");
                 b = Body{};
+            } else if (b.kind == Kind::Shepard || b.asShepard) {
+                APawn* me = eb.PlayerPawn();
+                const uint32_t look = LookOfShepard(me);
+                if (look && !b.madeFrom) { b.madeFrom = me; b.madeLook = look; }   // the tick after it was made
+                if (!look || (b.madeFrom == me && b.madeLook == look)) b.lookDiffersMs = 0;
+                else if (b.lookDiffersMs <= 0) b.lookDiffersMs = now;
+                else if (now - b.lookDiffersMs > 1000.0) {
+                    Log("WalkBodies: Player " + std::to_string(slot + 1) + "'s Shepard copy is made again: our Shepard " +
+                        (b.madeFrom != me ? "is another pawn now, " + eb.NameWithNumber(me) : std::string("looks different now")));
+                    DestroyBody(b, "Shepard's look changed");
+                    b = Body{};
+                    break;
+                }
+                DriveBody(slot, b, now);
             } else {
                 DriveBody(slot, b, now);
             }
@@ -920,6 +998,19 @@ void WalkBodies::Tick() {
         }
     }
     SelfTick(now);                                   // v0.18.1 (P5.3)
+}
+
+// v0.21.262 (E230-1): what SpawnShepardCopy copies from our Shepard, as one number; 0 when our pawn is no Shepard
+static uint32_t LookOfShepard(APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!me || !eb.IsLiveObject(me) || eb.IsPendingKill(me) || !eb.IsA(me, "SFXPawn_Player")) return 0;
+    uint32_t h = 2166136261u;
+    auto add = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    for (int i = 0; i < SFXPawnPlayer_AppearanceIDCount; ++i) add(Field<uint32_t>(me, SFXPawnPlayer_AppearanceIDs + 4 * static_cast<size_t>(i)));
+    add(Field<uint32_t>(me, SFXPawnPlayer_Flags1560) & SFXPawnPlayer_bUseCasualAppearance);
+    add(Field<uint8_t>(me, SFXPawnPlayer_CombatAppearance));
+    add(Field<uint8_t>(me, SFXPawnParty_ForcedHelmetState));   // v0.21.263 (E235-1)
+    return h ? h : 1u;
 }
 
 void WalkBodies::StartBody(uint8_t slot, Body& b, Kind kind, uint8_t squad) {
@@ -946,6 +1037,9 @@ void WalkBodies::StartBody(uint8_t slot, Body& b, Kind kind, uint8_t squad) {
     for (int i = 0; levels.Data && i < std::min(levels.Count, 4096); ++i) {
         UObject* lvl = levels.Data[i];
         if (lvl && Lower(eb.FNameToString(Field<FNameRaw>(lvl, LevelStreaming_PackageName))) == level) { b.level = lvl; break; }
+    }
+    if (!b.level && MissionWalk()) {                 // v0.21.251: London's map has no NC levels
+        if (AActor* src = PackagedSquad(squad)) { FinishSquadBody(slot, b, src); return; }
     }
     if (!b.level && slot == NetManager::Get().MySlot()) {
         // v0.18.1 (P5.3): no copy of our squadmate on this map (the others see us as Shepard here too): we stay Shepard.
@@ -980,14 +1074,59 @@ void WalkBodies::StartBody(uint8_t slot, Body& b, Kind kind, uint8_t squad) {
     Log("WalkBodies: " + who + ": streaming " + level + " in for " + info->name + "'s body");
 }
 
-void WalkBodies::FinishSquadBody(uint8_t slot, Body& b) {
+// v0.21.251: the package's own stunt actor, loaded but in no world: only its class and archetype are used (SpawnSquadCopy), in this same tick
+AActor* WalkBodies::PackagedSquad(uint8_t squad) {
+    EngineBridge& eb = EngineBridge::Get();
+    const SquadmateInfo* info = GetSquadmateInfo(static_cast<SquadmateID>(squad));
+    UClass* stunt = eb.FindClass("SFXStuntActor");
+    UClass* gameClass = eb.FindClass("SFXGame");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!info || !objs || !stunt || !gameClass) return nullptr;
+    std::string pkg = std::string(info->package) + "_00_NC";
+    const std::string want = Lower(pkg) + ".", tag = Lower(info->tags[0]);
+    auto find = [&]() -> AActor* {
+        ClassScan stunts(stunt);
+        for (int32_t i = 0; i < objs->Count; ++i) {
+            UObject* o = objs->Data[i];
+            if (!o || !stunts.Is(o) || eb.IsPendingKill(o) || IsOurBody(o)) continue;
+            if (Lower(eb.FNameToString(eb.TagOf(static_cast<AActor*>(o)))) != tag) continue;
+            UObject* arch = Field<UObject*>(o, Object_ObjectArchetype);
+            if (!arch || strncmp(eb.Name(arch), "Default__", 9) == 0) continue;
+            if (Lower(eb.FullPath(o, 12)).rfind(want, 0) == 0) return static_cast<AActor*>(o);
+        }
+        return nullptr;
+    };
+    AActor* found = find();
+    if (found) return found;
+    UObject* game = nullptr;                         // static native: any SFXGame object will do
+    ClassScan games(gameClass);
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !games.Is(o) || eb.IsPendingKill(o)) continue;
+        game = o;
+        if (strncmp(eb.Name(o), "Default__", 9) != 0) break;
+    }
+    std::wstring w(pkg.begin(), pkg.end());
+    std::vector<wchar_t> buf(w.begin(), w.end());
+    buf.push_back(0);
+    Parms::LoadPackageParms p{ { buf.data(), static_cast<int32_t>(buf.size()), static_cast<int32_t>(buf.size()) } };
+    const double t0 = EngineBridge::NowMs();
+    const bool called = game && eb.Call(game, "LoadPackage", "SFXGame", &p);
+    found = find();
+    Log("WalkBodies: SFXGame.LoadPackage(" + pkg + ") for " + info->name + "'s body (" + std::to_string(static_cast<int>(EngineBridge::NowMs() - t0)) + " ms): " +
+        (!called ? "call FAILED" : found ? eb.FullPath(found, 8) + ", archetype " + eb.FullPath(Field<UObject*>(found, Object_ObjectArchetype), 8)
+                                         : "no stand-in tagged " + tag + " in it"));
+    return found;
+}
+
+void WalkBodies::FinishSquadBody(uint8_t slot, Body& b, AActor* src) {
     EngineBridge& eb = EngineBridge::Get();
     const SquadmateInfo* info = GetSquadmateInfo(static_cast<SquadmateID>(b.squad));
     TransformSample s;
     FVector at = eb.Location(eb.PlayerPawn());
     FRotator rot;
     if (SampleFor(slot, s)) { at = FVector(s.pos[0], s.pos[1], s.pos[2] + m_stuntZ); rot = FRotator(0, s.yaw, 0); }
-    b.actor = SpawnSquadCopy(info->tags[0], at, rot);
+    b.actor = SpawnSquadCopy(info->tags[0], at, rot, src);
     if (!b.actor) {
         b.state = State::Failed;
         b.retryMs = EngineBridge::NowMs() + kRetryMs;
@@ -1002,13 +1141,12 @@ void WalkBodies::FinishSquadBody(uint8_t slot, Body& b) {
 }
 
 // Copy of the level's own stunt actor (template = its archetype); the original stays for the game's scenes.
-AActor* WalkBodies::SpawnSquadCopy(const char* tag, const FVector& at, const FRotator& rot) {
+AActor* WalkBodies::SpawnSquadCopy(const char* tag, const FVector& at, const FRotator& rot, AActor* src) {
     EngineBridge& eb = EngineBridge::Get();
     UClass* actorClass = eb.FindClass("Actor");
     TArray<UObject*>* objs = eb.GObjects();
     if (!actorClass || !objs) return nullptr;
     const std::string want = Lower(tag);
-    AActor* src = nullptr;
     ClassScan actors(actorClass);   // v0.21.196
     for (int32_t i = 0; i < objs->Count && !src; ++i) {
         UObject* o = objs->Data[i];
@@ -1058,6 +1196,7 @@ AActor* WalkBodies::SpawnShepardCopy(const FVector& at, const FRotator& rot) {
     uint32_t& flags = Field<uint32_t>(copy, SFXPawnPlayer_Flags1560);
     flags = (flags & ~SFXPawnPlayer_bUseCasualAppearance) | (Field<uint32_t>(me, SFXPawnPlayer_Flags1560) & SFXPawnPlayer_bUseCasualAppearance);
     Field<uint8_t>(copy, SFXPawnPlayer_CombatAppearance) = Field<uint8_t>(me, SFXPawnPlayer_CombatAppearance);
+    Field<uint8_t>(copy, SFXPawnParty_ForcedHelmetState) = Field<uint8_t>(me, SFXPawnParty_ForcedHelmetState);   // v0.21.263 (E235-1): read by UpdateAppearance
     UObject* morph = Field<UObject*>(me, BioPawn_MorphHead);
     bool morphOk = true;
     if (morph) {
@@ -1072,7 +1211,8 @@ AActor* WalkBodies::SpawnShepardCopy(const FVector& at, const FRotator& rot) {
     if (c) eb.SetAIEnabled(copy, false);
     Log("WalkBodies: Shepard copy " + eb.NameWithNumber(copy) + ": template " + (arch ? eb.FullPath(arch, 16) : std::string("class default")) +
         ", morph head " + (morph ? (morphOk ? "copied" : "call FAILED") : "none on our Shepard (face copied from our head mesh below)") +
-        ", UpdateAppearance " + (appOk ? "ok" : "FAILED") + ", controller " + (c ? eb.Name(eb.ClassOf(c)) : "none"));
+        ", UpdateAppearance " + (appOk ? "ok" : "FAILED") + ", Kismet's helmet state " +
+        std::to_string(static_cast<int>(Field<uint8_t>(copy, SFXPawnParty_ForcedHelmetState))) + ", controller " + (c ? eb.Name(eb.ClassOf(c)) : "none"));
     MatchShepardCopy(copy, "at spawn");
     return copy;
 }
@@ -1354,6 +1494,16 @@ void WalkBodies::SetupStuntAnims(Body& b) {
             }
         }
         if (!pick) findSet(wanted);
+        if (!pick) {                                 // v0.21.261 (E219-1): the walk set of the Shepard who walks here
+            APawn* shep = eb.PlayerPawn();
+            UObject* mesh = shep && eb.IsA(shep, "BioPawn") ? Field<UObject*>(shep, Pawn_Mesh) : nullptr;
+            if (mesh) {
+                auto& his = Field<TArray<UObject*>>(mesh, SkelComp_AnimSets);
+                for (int i = 0; his.Data && i < std::min(his.Count, 64) && !pick; ++i)
+                    if (his.Data[i] && !eb.IsPendingKill(his.Data[i]) && SetWalks(his.Data[i])) pick = his.Data[i];
+            }
+            Log("WalkBodies: " + eb.NameWithNumber(b.actor) + ": no walk set by name here; Shepard's own: " + (pick ? eb.FullPath(pick, 8) : std::string("none either")));
+        }
         auto& sets = Field<TArray<UObject*>>(comp, SkelComp_AnimSets);
         // v0.18.15 (WORKLIST_2026-10-25 L4.2; docs/research/ME3_DUMP_FINDINGS_2026-10-25.md §2): the game layers the female set
         // over the male one (Liara's explore pawn: [..., MY_DYN_HMM_EX_Player_Pistol, HMF_EX_Pistol]): female walk and run, the
@@ -1401,9 +1551,12 @@ void WalkBodies::SetupStuntAnims(Body& b) {
         if (pick) {
             DropDeadSets(eb, comp);
             eb.Call(comp, "UpdateAnimations", "SkeletalMeshComponent", nullptr);
-            Log("WalkBodies: " + eb.NameWithNumber(b.actor) + " walks with " + eb.Name(pick) + (female && Lower(eb.Name(pick)).find("hmf") == std::string::npos ? " (no female set loaded here)" : ""));
+            Log("WalkBodies: " + eb.NameWithNumber(b.actor) + " walks with " + eb.FullPath(pick, 8) + (female && Lower(eb.Name(pick)).find("hmf") == std::string::npos ? " (no female set loaded here)" : ""));
         }
-        if (!findSeq("EX_Walk", b.walk)) return;
+        if (!findSeq("EX_Walk", b.walk)) {
+            Log("WalkBodies: " + eb.NameWithNumber(b.actor) + " has no EX_Walk in its " + std::to_string(sets.Count) + " sets");
+            return;
+        }
     }
     if (!findSeq("EX_Run", b.run)) b.run = b.walk;
     b.haveIdle = findSeq("EX_Idle", b.idle);
@@ -1507,7 +1660,7 @@ void WalkBodies::DriveBody(uint8_t slot, Body& b, double now) {
         // v0.21.48 (me3-qa 002082, V2116-c: the client's Kaidan vanished from the host's screen at the Flux pass-out, "-537 units
         // above/below us", until the claim's release): a body playing its player's own scene (BodyAnim) goes where that scene
         // takes it; the deck test would hide it mid-scene. Only the far test applies then.
-        const bool deck = std::fabs(d.Z) > m_deckDz && !b.animHold;
+        const bool deck = std::fabs(d.Z) > (MissionWalk() ? std::max(m_deckDz, 2000.0f) : m_deckDz) && !b.animHold;   // v0.21.253 (E195-2)
         wantHide = deck || std::sqrt(d.X * d.X + d.Y * d.Y) > m_farDist;
     }
     if (wantHide) { b.showSinceMs = 0; if (b.hideSinceMs <= 0) b.hideSinceMs = now; }

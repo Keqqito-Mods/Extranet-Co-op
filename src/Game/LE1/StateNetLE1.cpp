@@ -105,7 +105,12 @@ void Report() {
         if (net.IsHost() && slot != 0 && !net.IsSlotReady(slot)) continue;
         // a client in a hub: the host body stands in for the host (PortStateNet compares its place); it has no cover, anim or gun of
         // its own, and our own Shepard hides, so the host's values here aren't reported
-        if (slot == 0 && net.IsClient() && PortGame::HostBody()) continue;
+        if (APawn* body = slot == 0 && net.IsClient() ? PortGame::HostBody() : nullptr) {
+            // v0.21.406 (RUNT 004577: a false DIVERGE yaw.player1 270/90, our value from before the body stood): it does turn with the host
+            const int32_t by = static_cast<int32_t>(std::lround((Field<FRotator>(body, Actor_Rotation).Yaw & 0xFFFF) * 360.0 / 65536.0)) % 360;
+            StateNet::Report("yaw.player1", StateNet::Field::Custom, Tolerant("yaw.player1", by, 20, true));
+            continue;
+        }
         APawn* p = PortSquad::Get().PawnForSlot(slot);
         if (!p || !eb.IsLiveObject(p) || eb.IsPendingKill(p) || !eb.IsA(p, "BioPawn") || eb.IsA(p, "BioVehicleBase") || eb.IsDownOrDead(p)) continue;
         const std::string n = std::to_string(slot + 1);

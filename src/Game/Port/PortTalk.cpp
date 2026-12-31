@@ -142,6 +142,7 @@ void PortTalk::Initialize() {
         memcpy(&m_state, d, sizeof(m_state));
         m_stateMs = EngineBridge::NowMs();   // the countdown runs on from here between resends (ME3 v0.15.1)
         // v0.19.68b (ME2; ME3 v0.18.8 R2): the host's path through its conversation (its state is sent on every change)
+        if (!m_state.active || m_state.conversationResRef != m_trailResRef) m_trailBase += static_cast<int64_t>(m_hostTrail.size());   // v0.21.414: both cleared below
         if (!m_state.active) { m_trailResRef = 0; m_hostTrail.clear(); m_hostTalkSinceRes = 0; m_hostTalkSinceMs = 0; }
         else {
             if (m_state.conversationResRef != m_hostTalkSinceRes) { m_hostTalkSinceRes = m_state.conversationResRef; m_hostTalkSinceMs = m_stateMs; }   // v0.21.289
@@ -150,7 +151,10 @@ void PortTalk::Initialize() {
             if (e >= 0 && (m_hostTrail.empty() || m_hostTrail.back() != e)) {
                 m_seqAtHostEntry = m_seqSeen;   // v0.21.300
                 m_hostTrail.push_back(e);
-                if (m_hostTrail.size() > 128) m_hostTrail.erase(m_hostTrail.begin());
+                if (m_hostTrail.size() > 128) {
+                    m_hostTrail.erase(m_hostTrail.begin());
+                    ++m_trailBase;
+                }
             }
         }
     });
@@ -180,6 +184,24 @@ void PortTalk::Initialize() {
             std::to_string(p.conversationResRef) + " (#" + std::to_string(p.seq) + ")");
     });
 }
+
+// v0.21.414 (ME2 v0.21.316): our copy goes the host's way line by line, so each new line of ours is looked for after the last place it had. A line the host hasn't played
+// (yet) leaves the place open, and nothing waits for a copy whose place isn't known
+bool PortTalk::TalkCopyRuns() {
+    PortGame::ConvState c;
+    if (!NetManager::Get().IsClient() || !PortGame::ReadConversation(c) || !c.active || c.ended || c.ambient || c.entry < 0 || !HostTalkIs(c.resRef)) {
+        m_copyConv = nullptr;
+        return false;
+    }
+    if (c.conv != m_copyConv || m_copyAt < m_trailBase - 1) { m_copyConv = c.conv; m_copyAt = m_trailBase - 1; m_copyEntry = -1; }
+    if (c.entry != m_copyEntry) { m_copyEntry = c.entry; m_copyFound = false; }
+    if (!m_copyFound)
+        for (size_t i = static_cast<size_t>(m_copyAt + 1 - m_trailBase); i < m_hostTrail.size(); ++i)
+            if (m_hostTrail[i] == c.entry) { m_copyAt = m_trailBase + static_cast<int64_t>(i); m_copyFound = true; break; }
+    return true;
+}
+
+bool PortTalk::CopyShortOf(int64_t place) { return TalkCopyRuns() && m_copyFound && m_copyAt < place; }
 
 void PortTalk::OnSessionEnded() {
     PortHooks::g_blockWheel.store(false);
@@ -778,6 +800,10 @@ void PortTalk::CatchUpTick(double now) {
     if (!PortGame::ReadConversation(c) || !c.active || c.ended || c.resRef != m_trailResRef) return;
     if (m_lateConv && c.conv == m_lateConv) return;   // v0.21.289: LateCopyTick drives it
     if (c.conv != m_catchConv) { m_catchConv = c.conv; m_catchSkips = 0; m_catchNextMs = 0; m_catchLongLogged = false; m_catchLastHow.clear(); }
+#if ME_GAME == 1
+    // v0.21.397: the 60 tries count per line: on an entry with bSkippable off SkipNode answers TRUE and does nothing, and 18 s of those ended the catch-up
+    if (c.entry != m_catchEntry) { m_catchEntry = c.entry; if (m_catchSkips > 1) m_catchSkips = 1; }   // 1: not logged as a new catch-up
+#endif
     if (now < m_catchNextMs || m_catchSkips >= 60 || c.entry < 0) return;
     int at = -1;
     for (int i = static_cast<int>(m_hostTrail.size()) - 1; i >= 0; --i) if (m_hostTrail[i] == c.entry) { at = i; break; }
@@ -832,15 +858,37 @@ void PortTalk::EntryCompareTick(double now) {
         Log(std::string("PortTalk: ") + d);
         COOP_EXPECT_MSG(false, "N3169.talkline", d);
     };
+#if ME_GAME == 1
+    // v0.21.406 (E4575-1, RUNT 004575/004577: talk 1876 in the opening's film, where we were 1.4 s ahead)
+    auto early = [&]() {
+        if (inTrail(m_cmpEntry) || now - m_cmpSinceMs > 4000.0 || m_cmpEarly.size() >= 16) return false;
+        m_cmpEarly.push_back({ m_trailResRef, m_cmpEntry, m_cmpSpeaker, m_cmpSinceMs });
+        m_cmpChecked = true;
+        return true;
+    };
+    for (size_t i = 0; i < m_cmpEarly.size();) {
+        const EarlyLine l = m_cmpEarly[i];
+        const bool same = l.resRef == m_trailResRef;
+        if (same && !inTrail(l.entry) && now - l.sinceMs <= 4000.0) { ++i; continue; }
+        m_cmpEarly.erase(m_cmpEarly.begin() + static_cast<std::ptrdiff_t>(i));
+        if (!same || inTrail(l.entry)) continue;   // the host's talk is over, or it came to the line
+        const int32_t e = m_cmpEntry; const std::string sp = m_cmpSpeaker; const bool ch = m_cmpChecked;
+        m_cmpEntry = l.entry; m_cmpSpeaker = l.speaker;
+        check();
+        m_cmpEntry = e; m_cmpSpeaker = sp; m_cmpChecked = ch;
+    }
+#else
+    auto early = []() { return false; };
+#endif
     if (!have) {
-        if (m_cmpEntry >= 0 && !m_cmpChecked && m_trailResRef != 0) check();   // our talk ended or moved off the host's: judge the last line
+        if (m_cmpEntry >= 0 && !m_cmpChecked && m_trailResRef != 0 && !early()) check();   // our talk ended or moved off the host's: judge the last line
         if (!m_trailResRef) { m_cmpConv = nullptr; m_cmpLogs = 0; }
         m_cmpEntry = -1;
         return;
     }
     if (c.conv != m_cmpConv) { m_cmpConv = c.conv; m_cmpLogs = 0; m_cmpEntry = -1; }
     if (c.entry != m_cmpEntry) {
-        if (m_cmpEntry >= 0 && !m_cmpChecked) check();
+        if (m_cmpEntry >= 0 && !m_cmpChecked && !early()) check();
         EngineBridge& eb = EngineBridge::Get();
         m_cmpEntry = c.entry;
         m_cmpSinceMs = now;
@@ -1176,8 +1224,67 @@ void PortTalk::DropOldPicks(int32_t resRef, int32_t entry) {
                std::to_string(n) + " pick(s) of its earlier visit(s) dropped (up to #" + std::to_string(m_seqAtHostEntry) + ")");
 }
 
+#if ME_GAME == 2
+// v0.21.308 (E220-1, 000220: the host's Joker began at entry 22, our copy 1.4 s later at 44): a talk takes the first of its starts whose condition holds,
+// and the host's first line had changed a plot bool by then, which reached us first. As in ME1 (v0.21.301): the first start is the host's first line, with
+// no condition, until our copy runs or 10 s have passed. A copy that falls behind is caught up by CatchUpTick
+namespace {
+struct PrimedLE2 { UObject* conv = nullptr; int32_t index = -1, res = 0, entry = -1, start = 0, func = 0, param = 0; uint32_t fire = 0; double atMs = 0; void* starts = nullptr; uint8_t* entries = nullptr; };
+PrimedLE2 s_primed;
+void PrimedBack(const char* why) {
+    if (!s_primed.conv) return;
+    const PrimedLE2 p = s_primed;
+    s_primed = PrimedLE2{};
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsLiveAt(p.conv, p.index) || !eb.IsLiveObject(p.conv) || !eb.IsA(p.conv, "BioConversation") || Field<int32_t>(p.conv, Sdk::Conversation_ResRefID) != p.res) return;   // unloaded
+    auto& starts = Field<TArray<int32_t>>(p.conv, Sdk::Conversation_StartingList);
+    auto& entries = Field<TArray<uint8_t>>(p.conv, Sdk::Conversation_EntryList);
+    if (starts.Data != p.starts || entries.Data != p.entries || starts.Count < 1 || p.entry >= entries.Count) return;
+    starts.Data[0] = p.start;
+    uint8_t* node = entries.Data + static_cast<size_t>(p.entry) * Sdk::EntryNode_Stride;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc) = p.func;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalParam) = p.param;
+    uint32_t& fl = Field<uint32_t>(node, Sdk::DialogNode_Flags);
+    fl = (fl & ~Sdk::DialogNode_bFireConditional) | p.fire;
+    Log("PortTalk: conversation " + std::to_string(p.res) + "'s own starts are back (" + why + ")");
+}
+} // namespace
+
+std::string PortTalk::PrimeStartLE2(void* op, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    PrimedBack("another talk starts");
+    UObject* conv = op ? Field<UObject*>(op, Sdk::StartConversation_Conv) : nullptr;
+    if (!NetManager::Get().IsClient() || !conv || !eb.IsLiveObject(conv) || !eb.IsA(conv, "BioConversation")) return "";
+    const int32_t res = Field<int32_t>(conv, Sdk::Conversation_ResRefID);
+    if (!HostTalkIs(res) || m_trailResRef != res || m_hostTrail.empty()) return "; the host's first line isn't known here (its talk now: " + std::to_string(m_state.active ? m_state.conversationResRef : 0) + ")";
+    const int32_t want = m_hostTrail.front();
+    auto& starts = Field<TArray<int32_t>>(conv, Sdk::Conversation_StartingList);
+    auto& entries = Field<TArray<uint8_t>>(conv, Sdk::Conversation_EntryList);
+    if (!starts.Data || starts.Count < 1 || starts.Count > 256 || !entries.Data || want < 0 || want >= entries.Count || entries.Count > 4096 ||
+        IsBadReadPtr(starts.Data, static_cast<size_t>(starts.Count) * 4) || IsBadReadPtr(entries.Data, static_cast<size_t>(entries.Count) * Sdk::EntryNode_Stride))
+        return "; it can't be made to start at the host's first line " + std::to_string(want);
+    uint8_t* node = entries.Data + static_cast<size_t>(want) * Sdk::EntryNode_Stride;
+    uint32_t& fl = Field<uint32_t>(node, Sdk::DialogNode_Flags);
+    s_primed = PrimedLE2{ conv, Field<int32_t>(conv, Sdk::Object_Index), res, want, starts.Data[0], Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc), Field<int32_t>(node, Sdk::DialogNode_ConditionalParam),
+                          fl & Sdk::DialogNode_bFireConditional, now, starts.Data, entries.Data };
+    starts.Data[0] = want;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalFunc) = -1;
+    Field<int32_t>(node, Sdk::DialogNode_ConditionalParam) = -1;
+    fl |= Sdk::DialogNode_bFireConditional;
+    return "; it starts at the host's first line, " + std::to_string(want) + " (its own first start: " + std::to_string(s_primed.start) + "; the line's condition was " + std::to_string(s_primed.func) + ")";
+}
+#endif
+
 void PortTalk::ClientTick(double now) {
     ClientVoteTick();
+#if ME_GAME == 2
+    if (s_primed.conv) {   // v0.21.308
+        PortGame::ConvState c;
+        if (PortGame::ReadConversation(c) && c.active && c.conv == s_primed.conv && c.entry >= 0)
+            PrimedBack(("our copy began at entry " + std::to_string(c.entry) + ", asked for " + std::to_string(s_primed.entry)).c_str());
+        else if (now - s_primed.atMs > 10000.0) PrimedBack("our copy didn't begin within 10 s");
+    }
+#endif
 #if ME_GAME == 1
     PrimeTick(now);      // v0.21.301
     LateCopyTick(now);   // v0.21.289

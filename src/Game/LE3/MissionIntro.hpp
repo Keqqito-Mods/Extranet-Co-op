@@ -53,6 +53,7 @@ public:
     // [force]" (the overlay's "Start without them" button; only while the button is offered unless forced)
     void ProbeIntro(const std::string& args);
     bool CoverScreen() const { return m_cover; }   // client: our squad screen is covered by the wait panel
+    bool InMapSelection() const { return m_inMap != InMap::None; }   // v0.21.252: client: a squad selection inside this map, up to its last screen
     // v0.21.20 (ME3 demo 30 Nov, item 2): host: that player launched the mission through its own intro (it doesn't wait for
     // the mission's save for clients)
     bool SlotLaunchedWithIntro(uint8_t slot) const { return slot < kMaxPlayers && m_reported[slot] && m_progress[slot] == IntroProgress::Launched; }
@@ -117,6 +118,22 @@ private:
     void LaunchTick(double now);
     void LogWaitingOps(const char* why);
     void LoadoutTick(double now);
+    // v0.21.250 (E188-1): a squad selection inside a map (London, after the speech): client: covered while the host picks, closed after his
+    enum class InMap : uint8_t { None, Selection, After };
+    InMap m_inMap = InMap::None;
+    uint64_t m_inMapEpoch = 0;
+    double m_inMapSinceMs = 0, m_inMapNextMs = 0, m_inMapTryMs = 0, m_hostMenuMs = -1.0e9;
+    bool m_inMapHostOn = false, m_inMapLeft = false;   // the host's selection was seen on; left to the player (it didn't close)
+    int m_inMapTries = 0;
+    UObject* m_inMapGui = nullptr;                     // the selection, then the loadout or the record that is open here
+    double m_inMapGuiMs = 0;
+    void InMapTick(double now);
+    void EndInMap(const char* why);
+    void InMapMovieTick(double now);                   // v0.21.252
+    double m_inMapMovieMs = 0, m_inMapMovieNextMs = 0;
+    int m_inMapMovieTries = 0;
+    bool m_inMapPastLoad = false;                      // our own loadout or record has opened: the squad is loaded
+    UObject* FindOpenScreen(const char* cls, const char* cls2 = nullptr);
     void ArmLoadoutWatch(double now, double forMs, const char* why);
     void OnHostSquadScreen(UObject* gui);
     void HostIntroTick(double now);

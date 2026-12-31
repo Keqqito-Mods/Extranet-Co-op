@@ -645,6 +645,7 @@ void PortIntro::ClientTick(double now) {
         const bool ownFilm = GameInfo::kGameId == 2 && m_ownConfirmed && !m_confirmPending && eb.WorldEpoch() == m_clientEpoch && now - m_clientSinceMs > 1000.0 &&
                              !OpenScreen() && (eb.CurrentGameMode() == 8 || PortScenes::Get().OurCinematicPlaying(nullptr));
         if (ownFilm || ownClosed || eb.WorldEpoch() != m_clientEpoch || now - m_clientSinceMs > kCoverAfterLaunchMs) {
+            if (!ownFilm && ownClosed) m_ownScreenClosedMs = now;
             Log(std::string("PortIntro: cover lifted (") + (ownFilm ? "our own film or scene plays" : ownClosed ? "our own squad screen closed; the mission goes on in this map" :
                 eb.WorldEpoch() != m_clientEpoch ? "a new world" : "30 s after the launch") + ")");
             m_ownConfirmed = false;

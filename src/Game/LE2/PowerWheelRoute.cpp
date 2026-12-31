@@ -18,6 +18,7 @@
 #include "PortSquad.hpp"
 #include "SdkLayout.hpp"
 
+namespace ME3Coop { namespace PortGame { bool NoteOwnMelee(APawn* me, UObject* sfxPower); } }   // MeleeLE2.cpp
 namespace ME3Coop {
 namespace PowerWheelRoute {
 
@@ -617,6 +618,7 @@ void OnAfter(UObject* object, const FNameRaw& fname, void* parms) {
         return;
     }
     if (fname.Index == g_castName.load()) {
+        if (parms && PortGame::NoteOwnMelee(me, *static_cast<UObject**>(parms))) return;   // v0.21.335: our melee, shown on the host
         if (now - s.ownLookMs < 3000.0) {   // v0.19.53: our own look (PortCastFx logs it)
             if (!s.ownCastSeen) {   // v0.19.54: QA 000648 saw nothing play; did the game cast it at all?
                 s.ownCastSeen = true;

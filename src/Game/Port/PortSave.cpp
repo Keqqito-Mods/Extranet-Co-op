@@ -18,6 +18,9 @@
 #include "PortHud.hpp"
 #include "PortSquad.hpp"
 #include "PortWorld.hpp"
+#if ME_GAME == 1
+#include "OpeningLE1.hpp"   // v0.21.405 (src/Game/LE1)
+#endif
 
 namespace ME3Coop {
 
@@ -76,8 +79,24 @@ bool SameNoCase(const std::string& a, const std::string& b) {
 // v0.19.8 (WORKLIST_2026-10-26c E2, run 000342): ME1 keeps its GamerProfile.pcsav in Save\ME1\PROFILE and rewrites it
 // right after every save (50 ms after John04_QuickSave there), so the newest .pcsav on disk was the profile and the
 // host sent it as its save. It is no career save; neither is anything else of that name.
+// v0.21.420 (people session 30 Dec): Save\ME1\Char\Char_NN.pcsav is the look of a created character. The engine names it as its current save from the
+// character screen on; it was announced as the host's, and no game can load it. A career's own folder is never just "Char" (its id ends in a number).
+bool IsCreatedLook(const std::wstring& career) {
+#if ME_GAME == 1
+    return _wcsicmp(career.c_str(), L"Char") == 0 || _wcsicmp(career.c_str(), L"Coop_Char") == 0;
+#else
+    (void)career;
+    return false;
+#endif
+}
+#if ME_GAME == 1
+bool IsCreatedLookName(const std::string& engineName) {
+    std::wstring c, f;
+    return SplitEngineSaveName(engineName, c, f) ? IsCreatedLook(c) : _strnicmp(engineName.c_str(), "Char_", 5) == 0;
+}
+#endif
 bool IsCareerSave(const std::wstring& career, const std::wstring& file) {
-    return _wcsicmp(career.c_str(), L"PROFILE") != 0 && _wcsnicmp(file.c_str(), L"GamerProfile", 12) != 0;
+    return !IsCreatedLook(career) && _wcsicmp(career.c_str(), L"PROFILE") != 0 && _wcsnicmp(file.c_str(), L"GamerProfile", 12) != 0;
 }
 bool ReadWholeFile(const std::wstring& path, uint32_t size, std::vector<uint8_t>& out) {
     out.resize(size);
@@ -118,7 +137,8 @@ void PortSave::Initialize() {
         // "you join as soon as it can" is not shown
         if (where != HostMenuWhere::InGame && m_awaitingSave && !(cantSave && m_awaitFellBack))
             GameState::Get().SetStatus(where == HostMenuWhere::MainMenu ? "The host is at the main menu; you load when it loads a save."
-                                     : cantSave ? "The host's game can't save here yet; you join as soon as it can."
+                                     : cantSave ? (PortSquad::Get().HostPlaysJoker() ? "The host is playing Joker in the Collectors' attack; you join when that is over."
+                                                                                     : "The host's game can't save here yet; you join as soon as it can.")
                                                 : "The host is creating a character; you load when it starts the game.");
     });
     NetManager::Get().RegisterHandler(PacketType::HostSaveChanged, [this](uint8_t, const uint8_t* d, size_t) {
@@ -133,6 +153,10 @@ void PortSave::Tick() {
     if (!net.IsHost()) { m_baselined = false; m_announceTries = 0; m_saveWanted = false; m_seenEpoch = 0; m_reloadPending = false; m_lastWorldMap.clear(); m_sentWhere = 0xFF; m_joinHold = false; }
     if (!net.IsClient()) { m_client = HostSaveStatus{}; m_advertCrc = m_advertSize = 0; m_awaitingSave = false; m_loadAfterDownload = false; m_menuLoad.pending = false; m_loadCheck.active = false; m_leave = LeaveMenu{}; m_hostWhere = HostMenuWhere::InGame; }
     const double now = EngineBridge::NowMs();
+#if ME_GAME == 1
+    if (!net.IsClient()) LeftCareerTick();                       // v0.21.422
+    if (const uint64_t up = EngineBridge::Get().WorldEpoch(); up != m_menuUpEpoch && SameNoCase(EngineBridge::Get().MapName(), "EntryMenu")) { m_menuUpEpoch = up; m_menuUpMs = now; }   // v0.21.429
+#endif
     if (!net.IsClient()) SpotWorldTick(now);                     // v0.19.9 (D2): also before hosting
     if (net.IsHost() && net.IsActive()) HostMenuStateTick(now);   // v0.19.9 (D2)
     if (net.IsClient() && net.IsHandshaken()) {
@@ -162,11 +186,162 @@ void PortSave::Tick() {
         m_watchEpoch = 0;
         m_expectUntilMs = 0;
     }
+#if ME_GAME == 1
+    if (net.IsHost() && net.IsActive()) OpeningTick(now); else m_opening = Opening{};   // v0.21.405
+    if (m_opening.step != OpeningStep::None) return;   // the save, its announcement and our load are OpeningTick's
+#endif
     if (!net.IsActive()) return;
     if (now - m_lastPollMs < 1000.0) return;
     m_lastPollMs = now;
     if (net.IsHost()) { HostTick(); HostSaveRequestTick(now); } else ClientTick();
 }
+
+#if ME_GAME == 1
+void PortSave::ProbeOpening(bool on) {
+    m_openingOff = !on;
+    Log(std::string("PortSave: probe opening ") + (on ? "on: a new career's opening is saved for waiting players" : "off: players wait for the level's own AutoSave, as before v0.21.405"));
+}
+
+// v0.21.422 (E400-1, me1-qa RUNT2 000400: a host back at its main menu sent the career it had left to a waiting client's Get Host Save):
+// at the main menu, and where a new career begins, the engine names no save (or only a created character's look). What we played, saved or
+// announced before is then another career's. Once per world; a save the host loads from there is named by the engine and taken as before
+void PortSave::LeftCareerTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    if (m_leftEpoch == eb.WorldEpoch()) return;
+    const bool menu = SameNoCase(eb.MapName(), "EntryMenu");
+    if (!menu && !OpeningLE1::Plays()) return;
+    const std::string name = eb.CurrentSaveFilename();
+    if (!name.empty() && !IsCreatedLookName(name)) return;   // it names a real save (still, or again): looked at again next tick
+    m_leftEpoch = eb.WorldEpoch();
+    const HostSaveInfo& had = m_diskSave.valid ? m_diskSave : m_playingFrom;
+    if (had.valid) Log(std::string("PortSave: ") + (menu ? "back at the main menu" : "a new career begins") + ": " + had.career + "/" + had.file + " is no longer the save we play from");
+    m_playingFrom = HostSaveInfo{};
+    m_diskSave = HostSaveInfo{};
+    m_savedInfo = HostSaveInfo{};
+    m_spot.valid = false;
+}
+
+void PortSave::OpeningFail(const std::string& why) {
+    Opening& o = m_opening;
+    const bool sent = o.step == OpeningStep::Sending || o.step == OpeningStep::Loading;
+    Log("PortSave: opening: " + why + (sent ? "; the players have loaded it, so our next save brings them to us" : "; the players wait for the level's own AutoSave, as before"));
+    uint32_t size = 0; FILETIME mt{};
+    if (!o.path.empty() && StatFile(o.path, size, mt)) {   // a file that came late isn't announced as our save
+        const uint64_t w = (static_cast<uint64_t>(mt.dwHighDateTime) << 32) | mt.dwLowDateTime;
+        if (w > m_lastWriteTime) m_lastWriteTime = w;
+        m_saveWantedWrite = m_lastWriteTime;
+    }
+    o.step = OpeningStep::None;
+    o.doneEpoch = EngineBridge::Get().WorldEpoch();
+    if (sent) o.resync = true;
+}
+
+void PortSave::OpeningTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    Opening& o = m_opening;
+    if (o.step == OpeningStep::None) {
+        // v0.21.420: whether anybody waits or not, before the game's first save goes into a folder that isn't this career's
+        if (m_baselined && o.idEpoch != eb.WorldEpoch() && eb.InGame() && eb.WorldSettled() && eb.PlayerPawn()) {
+            o.idEpoch = eb.WorldEpoch();
+            if (OpeningLE1::Plays()) {
+                const std::string said = OpeningLE1::TakeFreeId(eb.CurrentSaveFilename());
+                if (!said.empty()) Log("PortSave: opening: " + said);
+            }
+        }
+        if (m_openingOff || !m_baselined || o.doneEpoch == eb.WorldEpoch() || now < o.checkMs) return;
+        o.checkMs = now + 250.0;
+        if (!m_saveWanted || net.ConnectedClientCount() == 0 || !eb.InGame() || !eb.WorldSettled() || !eb.PlayerPawn() || !OpeningLE1::Plays() ||
+            !PortGame::IsCinematicMode(eb.CurrentGameMode())) { o.filmMs = 0; return; }
+        if (o.filmMs <= 0) { o.filmMs = now; return; }
+        if (now - o.filmMs < 2000.0) return;   // the film has run for 2 s
+        o.doneEpoch = eb.WorldEpoch();         // once per world, whatever comes
+        const float at = OpeningLE1::WorldSeconds();
+        std::string why;
+        if (at > 60.0f) { Log("PortSave: opening: a player waits, but it has run for " + std::to_string(static_cast<int>(at)) + " s: not started over; the player waits for the level's own AutoSave"); return; }
+        if (!OpeningLE1::NewCareer(o.career, o.path, why)) { Log("PortSave: opening: not saved for the waiting players: " + why); return; }
+        if (!IsSafePathComponent(o.career) || !IsSafeSaveFileName(o.career + "_AutoSave.pcsav")) { Log("PortSave: opening: not saved: the career's name can't be sent"); return; }
+        Log("PortSave: opening: " + o.career + " is new and has no save, " + std::to_string(net.ConnectedClientCount()) + " player(s) wait (" + m_saveWhy + "), " +
+            std::to_string(static_cast<int>(at)) + " s in: saving, so that all begin the film together");
+        o.step = OpeningStep::Saving;
+        o.epoch = eb.WorldEpoch();
+        o.sinceMs = now;
+        o.size = 0;
+        o.writeTime = 0;
+        if (!OpeningLE1::Save()) OpeningFail("the game didn't take the save call");
+        return;
+    }
+    if (o.step == OpeningStep::Loading) {
+        if (eb.WorldEpoch() == o.epoch) {
+            if (now - o.sinceMs > 45000.0) OpeningFail("our own load of it started no new world in 45 s");
+            return;
+        }
+        const std::string map = eb.MapName();
+        if (map.empty() || map == "None" || !eb.WorldSettled()) {
+            if (now - o.sinceMs > 120000.0) OpeningFail("our own load of it didn't settle in 2 min");
+            return;
+        }
+        if (!OpeningLE1::Plays()) { OpeningFail("our load brought us to " + map + ", not into the opening"); return; }
+        // the players were sent this load already: HostTick must not announce it as another one
+        m_seenEpoch = o.doneEpoch = o.idEpoch = eb.WorldEpoch();
+        m_reloadPending = false;
+        m_lastWorldMap = map;
+        m_lastSaveObj = eb.CurrentSaveGame();
+        m_lastSaveName = m_lastSaveObj ? eb.CurrentSaveFilename() : std::string();
+        m_announceTries = 0;
+        o.step = OpeningStep::None;
+        Log("PortSave: opening: we are in it again, " + std::to_string(static_cast<int>(now - o.sinceMs)) + " ms after our load; the players loaded the same save");
+        return;
+    }
+    if (eb.WorldEpoch() != o.epoch) { OpeningFail("our world changed meanwhile"); return; }
+    if (o.step == OpeningStep::Saving) {
+        if (now < o.checkMs) return;
+        o.checkMs = now + 250.0;
+        const int done = OpeningLE1::SaveDone();
+        uint32_t size = 0; FILETIME mt{};
+        const bool there = StatFile(o.path, size, mt) && size > 0;
+        const uint64_t w = (static_cast<uint64_t>(mt.dwHighDateTime) << 32) | mt.dwLowDateTime;
+        if (done == 0 && now - o.sinceMs > 1000.0) { OpeningFail("the game says the save failed"); return; }
+        if (done != 1 || !there || size != o.size || w != o.writeTime) {   // the same size and time twice: written out
+            o.size = there ? size : 0;
+            o.writeTime = there ? w : 0;
+            if (now - o.sinceMs > 10000.0) OpeningFail("no finished save after 10 s");
+            return;
+        }
+        if (size > kMaxSaveFileBytes) { OpeningFail("the save is too large to send"); return; }
+        HostSaveInfo info;
+        info.valid = info.fromEngine = true;
+        info.career = o.career;
+        info.file = o.career + "_AutoSave.pcsav";
+        info.fullPath = o.path;
+        info.sizeBytes = size;
+        info.ageSeconds = AgeSeconds(mt);
+        info.writeTime = w;
+        m_diskSave = info;
+        o.sentMs = now;
+        if (!AnnounceSave(info, SaveChangeKind::Loaded)) { m_diskSave = HostSaveInfo{}; OpeningFail("the save can't be read"); return; }
+        m_lastWriteTime = w;
+        m_saveWanted = false;
+        m_joinHold = false;
+        m_quickSaveMs = 0;
+        o.step = OpeningStep::Sending;
+        PortHud::Get().SendChat("[co-op] The opening starts over once, so that everyone sees it from the beginning.");
+        return;
+    }
+    // Sending: once every player has asked for the file (3 s at most) we load it as well
+    bool all = true;
+    double last = o.sentMs;
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if (!net.IsSlotReady(s)) continue;
+        if (m_sentMs[s] < o.sentMs) all = false; else last = std::max(last, m_sentMs[s]);
+    }
+    if (all ? now - last < 300.0 : now - o.sentMs < 3000.0) return;
+    if (!all) Log("PortSave: opening: not every player has asked for the save after 3 s; loading it here");
+    o.step = OpeningStep::Loading;
+    o.sinceMs = now;
+    if (!eb.LoadSaveFile(o.career, o.career + "_AutoSave.pcsav")) OpeningFail("our own load of it couldn't start");
+}
+#endif
 
 // ===========================================================================
 // Host: announce save changes
@@ -198,7 +373,33 @@ void PortSave::HostTick() {
         const std::string mapNow = eb.MapName();
         const uint64_t epoch = eb.WorldEpoch();
         if (epoch != m_seenEpoch) {
-            if (m_seenEpoch != 0) { m_reloadPending = true; m_announcedSinceReload = false; }
+            if (m_seenEpoch != 0) {
+                m_reloadPending = true;
+                m_announcedSinceReload = false;
+                m_loadTold = m_loadedAheadMs > 0 && EngineBridge::NowMs() - m_loadedAheadMs < 10000.0;
+#if ME_GAME == 2
+                FILETIME ft{};
+                GetSystemTimeAsFileTime(&ft);
+                const float open = eb.WorldInfo() ? Field<float>(eb.WorldInfo(), Sdk::WorldInfo_RealTimeSeconds) : 0.0f;
+                m_worldOpenedFt = ((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) -
+                                  static_cast<uint64_t>(open > 0.0f && open < 60.0f ? open * 1e7f : 0.0f);
+                m_autoSavedHere = false;
+#endif
+            }
+#if ME_GAME == 1
+            if (m_areaEpoch != 0 && m_areaEpoch == m_seenEpoch) {   // v0.21.424
+                m_reloadPending = false;
+                m_travelEpoch = epoch;
+                FILETIME ft{};
+                GetSystemTimeAsFileTime(&ft);
+                const float open = eb.WorldInfo() ? Field<float>(eb.WorldInfo(), Sdk::WorldInfo_RealTimeSeconds) : 0.0f;
+                m_travelOpenedFt = ((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) - static_cast<uint64_t>(open > 0.0f && open < 60.0f ? open * 1e7f : 0.0f);
+                Log("PortSave: a new world on the same map by the game's own area transition: not a reload");
+                if (NetManager::Get().ConnectedClientCount() > 0) HostRequestSave("the host reached " + m_lastWorldMap + " again");
+            }
+            m_areaEpoch = 0;
+#endif
+            m_loadedAheadMs = 0;
             m_seenEpoch = epoch;
         }
         const bool mapKnown = !mapNow.empty() && mapNow != "None";
@@ -206,10 +407,14 @@ void PortSave::HostTick() {
             m_reloadPending = false;
             if (SameNoCase(mapNow, m_lastWorldMap) && eb.InMission() && !m_announcedSinceReload) {
                 HostSaveInfo newest = ReloadedSave();   // v0.21.82 (ME2, R2432-1): was the newest on disk
-                if (newest.valid) {
+                if (newest.valid && m_loadTold && newest.career + "/" + newest.file == m_loadedAheadPath) {
+                    // E318-2 (me1-qa RUNT2 000318: told at the load's start and again here, the client loaded twice)
+                    Log("PortSave: host loaded " + newest.career + "/" + newest.file + " on " + mapNow + ": the clients were told as it began");
+                } else if (newest.valid) {
                     newest.fromEngine = true;
                     Log("PortSave: host reloaded " + mapNow + " (death or checkpoint load); clients reload " + newest.career + "/" + newest.file);
                     if (AnnounceSave(newest, SaveChangeKind::Loaded) && newest.writeTime > m_lastWriteTime) m_lastWriteTime = newest.writeTime;
+                    m_loadedAheadMs = 0;   // the word for this world, not for a next one: a death right after still gets its own
                 }
             } else if (SameNoCase(mapNow, m_lastWorldMap) && !m_announcedSinceReload) {
                 // v0.17.0 (P5.1, two-PC 23:16/23:17: the host loaded the save it had just made and nothing was announced:
@@ -219,13 +424,25 @@ void PortSave::HostTick() {
                 // client), the engine-save check below sees "already announced" and stays silent, and
                 // the client keeps the old world. Announce the engine's save as loaded.
                 HostSaveInfo engine = EngineSaveInfo();
-                if (engine.valid) {
+#if ME_GAME == 2
+                // v0.21.341 (E4747-1, RUNT 004747: after the Collectors' attack the host's game opens the ship as a new world by itself and writes
+                // its AutoSave there; since E318-1 that save no longer counted, so the client was sent back to the save from before the attack).
+                // A load is followed by no AutoSave before this point (ten loads, RUNT2 000404); the quicksave of E318-1 is older than the world
+                const HostSaveInfo disk = NewestSaveOnDisk();
+                if (!m_loadTold && (m_autoSavedHere || (disk.valid && SameNoCase(disk.file, "AutoSave.pcsav") && disk.writeTime > m_worldOpenedFt))) {
+                    Log("PortSave: the game opened " + mapNow + " anew by itself and saved there (AutoSave): no load, the clients keep their world");
+                } else
+#endif
+                if (engine.valid && m_loadTold && engine.career + "/" + engine.file == m_loadedAheadPath) {
+                    Log("PortSave: host loaded " + engine.career + "/" + engine.file + " on " + mapNow + ": the clients were told as it began");
+                } else if (engine.valid) {
                     Log("PortSave: host loaded " + engine.career + "/" + engine.file + " on " + mapNow + " (new world); clients reload it");
                     if (AnnounceSave(engine, SaveChangeKind::Loaded)) {
                         m_lastSaveObj = obj;
                         m_lastSaveName = name;
                         if (engine.writeTime > m_lastWriteTime) m_lastWriteTime = engine.writeTime;
                     }
+                    m_loadedAheadMs = 0;
                 }
             }
         }
@@ -239,7 +456,23 @@ void PortSave::HostTick() {
     (void)map;   // v0.19.0: no hold in the ports (PortWorld announces the host's map before any save there)
 
     // 1. The engine switched saves (the host loaded one). Its file is the session's save now.
-    const bool changed = obj != m_lastSaveObj || name != m_lastSaveName;
+    bool changed = obj != m_lastSaveObj || name != m_lastSaveName;
+#if ME_GAME == 1
+    if (changed && IsCreatedLookName(name)) {   // v0.21.420
+        Log("PortSave: the engine names '" + name + "', a created character's look: a new career, without a save yet");
+        m_lastSaveObj = obj;
+        m_lastSaveName = name;
+        m_announceTries = 0;
+        // where a career begins, what we played, saved or announced before is another one's. Later the engine still names the look file while the
+        // new career's own saves are on disk (CurrentSaveGame doesn't follow saves)
+        if (SameNoCase(map, "EntryMenu") || OpeningLE1::Plays()) {
+            m_playingFrom = HostSaveInfo{};
+            m_diskSave = HostSaveInfo{};
+            m_savedInfo = HostSaveInfo{};
+        }
+        changed = false;
+    }
+#endif
     bool engineMissing = false;
     if (changed && !name.empty()) {
         const HostSaveInfo engine = EngineSaveInfo();
@@ -304,10 +537,33 @@ bool PortSave::AnnounceHostSave(bool allowFallback) {
     return ok || allowFallback;
 }
 
+// v0.21.424 (E4747-1): BioSeqAct_AreaTransition (BioWorldInfo.MoveToArea) opens a new world without a load. To another map the map follow
+// brings the clients (PortWorld::HostTick). The end of Noveria opens the map it is in (BIOA_ICE50_13_PLC #155 -> BIOA_ICE00, "Do load instead of
+// teleport so that the memory is refreshed"), which HostTick took for a reload: the clients were sent back into an old save
+void PortSave::OnAreaTransition(const std::string& area) {
+    EngineBridge& eb = EngineBridge::Get();
+    const bool same = SameNoCase(area, eb.MapName());
+    Log("PortSave: the game goes to " + area + (same ? ", the map we are on: a new world, but no reload" : ""));
+    if (same) m_areaEpoch = eb.WorldEpoch();
+}
+
 bool PortSave::AnnounceSave(const HostSaveInfo& info, uint8_t kind) {
     if (info.sizeBytes == 0 || info.sizeBytes > kMaxSaveFileBytes) return true;   // HandleSaveRequest refuses it too
     std::vector<uint8_t> bytes;
     if (!ReadWholeFile(info.fullPath, info.sizeBytes, bytes)) return false;
+#if ME_GAME == 1
+    if (m_opening.resync) {   // v0.21.405
+        m_opening.resync = false;
+        if (kind == SaveChangeKind::Saved) Log("PortSave: opening: this save is sent as loaded: the players play the opening's save without us");
+        kind = SaveChangeKind::Loaded;
+    }
+    const bool travel = m_travelEpoch != 0 && m_travelEpoch == EngineBridge::Get().WorldEpoch() && info.writeTime > m_travelOpenedFt;   // v0.21.424
+    if (travel) {
+        m_travelEpoch = 0;
+        if (kind == SaveChangeKind::Saved) Log("PortSave: our first save in the new world on the same map is sent as loaded, so that the players come along");
+        kind = SaveChangeKind::Loaded;
+    }
+#endif
 
     HostSaveChangedPacket p{};
     p.kind = kind;
@@ -320,7 +576,18 @@ bool PortSave::AnnounceSave(const HostSaveInfo& info, uint8_t kind) {
     m_lastAnnouncedPath = info.fullPath;
     m_lastAnnouncedWrite = info.writeTime;
     m_lastAnnounceMs = EngineBridge::NowMs();
-    if (m_reloadPending) m_announcedSinceReload = true;
+    // E318-1 (me1-qa RUNT2 000318: a QuickSave and a load 0.3 s later; the save was announced while the new world loaded, that counted as the
+    // reload's own word, and the client stayed in its old world): only a save announced as loaded tells the clients to load
+#if ME_GAME == 2
+    if (kind == SaveChangeKind::Saved && m_reloadPending && SameNoCase(info.file, "AutoSave.pcsav") && info.writeTime > m_worldOpenedFt) m_autoSavedHere = true;   // E4747-1
+#endif
+    if (kind == SaveChangeKind::Loaded) {
+        if (m_reloadPending) m_announcedSinceReload = true;
+        else { m_loadedAheadPath = info.career + "/" + info.file; m_loadedAheadMs = EngineBridge::NowMs(); }
+    }
+#if ME_GAME == 1
+    if (travel) m_loadedAheadMs = 0;   // no load of ours: a death right after still gets its own word
+#endif
     if (p.kind == SaveChangeKind::Saved) {   // v0.21.145
         m_savedInfo = info;
         m_savedEpoch = EngineBridge::Get().WorldEpoch();
@@ -519,6 +786,16 @@ void PortSave::LoadNow(const std::string& career, const std::string& file, const
         LeaveForMenu(why, true);
         return;
     }
+#if ME_GAME == 1
+    // v0.21.429 (E451-1, me1-qa RUNT2 000451: the save had come during the map change, so the load ran in the main menu's first tick; the engine's
+    // save scan in it (SFXEngine.ScanSaveData) keeps the audio device updating while it waits, and by the native code a sound component of the
+    // level just left most likely still named a freed sound cue: +0x300E9D): a menu younger than 2 s waits, as after LeaveForMenu above; MenuLoadTick then loads
+    if (const double nowMs = EngineBridge::NowMs(); m_menuUpEpoch != EngineBridge::Get().WorldEpoch() || nowMs - m_menuUpMs < 2000.0) {
+        m_menuLoad = MenuLoad{ true, career, file, why, nowMs, 0, 0, tries };
+        Log("PortSave: the main menu has just come up; loading " + career + "/" + file + " 2 s into it");
+        return;
+    }
+#endif
     m_menuLoad.pending = false;
     Log("PortSave: loading the host's save " + career + "/" + file + " (" + why + ")");
     ExpectWorldChange("loading the host's save: " + why);
@@ -687,11 +964,19 @@ void PortSave::HostSaveRequestTick(double now) {
         Log("PortSave: no client left; stopped saving for clients (" + m_saveWhy + ")");
         return;
     }
+#if ME_GAME == 2
+    // v0.21.314 (E257-1, 000257): after the 10 minutes a joiner loaded the attack's own save and was Joker itself, in a world of its own. While
+    // the host plays Joker the 10 minutes don't count; they begin when that section is over
+    const bool jokerHere = PortSquad::Get().HostPlaysJoker();
+    if (jokerHere) m_saveWantedSinceMs = now;
+#else
+    const bool jokerHere = false;
+#endif
     if (now - m_saveWantedSinceMs > 600000.0 && m_saveWhy.rfind("the host reached ", 0) == 0) {
         if (!m_followWaitTold) {
             m_followWaitTold = true;
             Log("PortSave: the game hasn't let us save for 10 min; clients keep waiting (" + m_saveWhy + ")");
-            PortHud::Get().SendChat("[co-op] The host's game can't save here yet, so your game stays where it is. It follows the host as soon as the host's game can save.");
+            PortHud::Get().SendChat("[co-op] The host's game can't save here yet, so your game stays where it is. It follows as soon as the host can save.");
         }
     } else if (now - m_saveWantedSinceMs > 600000.0) {
         m_saveWanted = false;
@@ -709,6 +994,9 @@ void PortSave::HostSaveRequestTick(double now) {
     // v0.21.317 (me1-qa 003762: a player joined on the host's failure screen; the QuickSave of the dead game replaced the career's own
     // and brought the player into it): no save until the host has loaded one; the joiner waits (HostMenuStateTick). ME2: v0.21.201
     if (can && PortGame::GameOver()) { can = false; reason = "the mission failed; the host loads a save first"; }
+    // v0.21.315 (E261-1, 000261: our QuickSave 2 s into the world after the attack still had the attack's levels in it; the joiner loaded it, stood in
+    // the debriefing with them, and JokerTick sent it through the main menu to our next save): not before those levels are gone here
+    if (can && jokerHere) { can = false; reason = "the attack on the Normandy isn't over here yet"; }
     if (can && m_probeCantSave) { can = false; reason = "the probe says no (cooptest cantsave)"; }
     if (!can) {
         if (reason != m_saveReasonLogged) {
@@ -732,7 +1020,8 @@ void PortSave::HostSaveRequestTick(double now) {
         // goes out or the 10 minutes are up), whatever later checks say.
         if (m_saveWhy.size() > 7 && m_saveWhy.compare(m_saveWhy.size() - 7, 7, " joined") == 0) {
             std::string where;
-            const bool elsewhere = LastSaveElsewhere(GetHostSaveInfo(), where);
+            bool elsewhere = LastSaveElsewhere(GetHostSaveInfo(), where);
+            if (jokerHere && !elsewhere) { elsewhere = true; where = "would make the joiner Joker too (the attack on the Normandy)"; }   // v0.21.314
             // v0.21.192 (me2-qa 003641, PtyMtL: the joiner had loaded our AutoSave by its 15 s fallback at 17:34:26; at 17:35:58 a goto
             // took Shepard 3419 units away and the hold came on, telling a client already playing that it waited, for 8 more minutes):
             // once the joiner took our last save, a later move does not start the hold (our next save still brings it to us)
@@ -1023,6 +1312,9 @@ void PortSave::RecordSpot(const HostSaveInfo& info, const char* why) {
 // Every 5 s after that, the levels shown in every sample of this world so far (m_alwaysVisible) are kept.
 void PortSave::SpotWorldTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
+#if ME_GAME == 1
+    if (eb.WorldEpoch() != m_spotEpoch && IsCreatedLookName(eb.CurrentSaveFilename())) m_spot.valid = false;   // v0.21.420: a spot of the career before
+#endif
     if (eb.WorldEpoch() != m_spotEpoch) { m_spotEpoch = eb.WorldEpoch(); m_spotSettledMs = 0; m_spotDone = false; m_alwaysVisible.clear(); m_alwaysSampled = false; }
     if (!eb.InGame() || !eb.WorldSettled()) return;
     const std::string map = eb.MapName();
@@ -1163,22 +1455,32 @@ void PortSave::ProbeSpot() {
 }
 
 void PortSave::HandleSaveRequest(uint8_t slot) {
+#if ME_GAME == 1
+    if (m_opening.step == OpeningStep::Saving) {   // v0.21.405
+        Log("PortSave: Player " + std::to_string(slot + 1) + " asked for our save while the opening's is being written: it is announced in a moment");
+        return;
+    }
+#endif
     HostSaveInfo info = GetHostSaveInfo();
     if (!info.valid) {
         Log("PortSave: no save file found to send");
         return;
     }
+#if ME_GAME == 1
+    // v0.21.422 (E400-1): at the main menu or during a load the newest file on disk is only a guess, and the player would sit in it alone
+    if (!info.fromEngine && !info.lastKnown && (SameNoCase(EngineBridge::Get().MapName(), "EntryMenu") || !EngineBridge::Get().WorldSettled())) {
+        Log("PortSave: Player " + std::to_string(slot + 1) + " asked for our save, but we are at the main menu or loading, in no save yet: not sent; the save we load or make next brings that player in");
+        return;
+    }
+#endif
     // v0.21.287 (ME1 people session 19 Dec, #1: the host had started a new career's intro; the joiners' 15 s fallback got the newest
     // file on disk, another career's save from 4 days before on Therum, and sat in a Mako there until the host's first autosave):
     // in a world of the host's own, a file that is neither the engine's save nor the last one we played from, and over an hour
     // old, isn't where the host is. Nothing is sent; the host's next save (announced to every client) brings them in.
-    // v0.21.305 (me1-qa 003620: a new career's host sent another career's AutoSave, 755 s old, when the waiting client asked for one): ME1
-    // knows where each save it made or loaded in this game was made (m_spot, the joiner's wait uses it), so any age is refused there
-#if ME_GAME == 1
+    // v0.21.305 (me1-qa 003620: a new career's host sent another career's AutoSave, 755 s old, when the waiting client asked for one): the
+    // game knows where each save it made or loaded was made (m_spot, the joiner's wait uses it), so any age is refused (ME2 too since v0.21.330).
+    // A host that changes careers loads or writes a save of the new one: that is the engine's or the disk watch's, never this fallback
     const bool notOurs = !m_spot.valid || m_spot.path != info.fullPath || m_spot.writeTime != info.writeTime;
-#else
-    const bool notOurs = info.ageSeconds > 3600;
-#endif
     if (!info.fromEngine && !info.lastKnown && notOurs && EngineBridge::Get().WorldSettled() &&
         !SameNoCase(EngineBridge::Get().MapName(), "EntryMenu")) {
         Log("PortSave: Player " + std::to_string(slot + 1) + " asked for our save, but our game has none of its own yet (a new career?); "
@@ -1226,6 +1528,12 @@ void PortSave::RequestHostSave(bool loadAfterDownload) {
     NetManager::Get().SendToHost(CH_LOBBY, SaveStateRequestPacket{}, true);
     // me1-qa 003697: Get host save pressed while we wait for the host's first save: the host refuses it, so keep saying why we wait
     const bool waiting = m_awaitingSave && !m_awaitFellBack && m_hostWhere == HostMenuWhere::CantSaveHere;
+#if ME_GAME == 1
+    if (m_hostWhere == HostMenuWhere::MainMenu || m_hostWhere == HostMenuWhere::CharacterCreation) {   // v0.21.422: the host has no save to send there
+        GameState::Get().SetStatus(m_hostWhere == HostMenuWhere::MainMenu ? "The host is at the main menu; you load when it loads a save." : "The host is creating a character; you join once the game starts.");
+        return;
+    }
+#endif
     GameState::Get().SetStatus(waiting ? "The host's game can't save here yet; you join as soon as it can." : "Requested the host's save...");
 }
 

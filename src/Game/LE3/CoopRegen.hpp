@@ -33,6 +33,7 @@ private:
     std::vector<APawn*> Targets();
     UObject* DamageModuleOf(APawn* pawn);
     void RestoreAll(const char* why);
+    void StartMissingTimer(APawn* pawn, UObject* module);   // v0.21.279 (E4727-1), host
     bool OwnModule(APawn* pawn, const UObject* module);   // v0.21.181: the pawn is in this world and the module is still its own
     void HandleRules(const SquadRegenRulesPacket& p);
 
@@ -46,6 +47,8 @@ private:
     double m_sentMs = 0;
     uint64_t m_epoch = 0;
     int m_logs = 0;
+    int m_timerLogs = 0;
+    double m_timerLookMs = 0;
     double m_watchUntilMs = 0, m_watchNextMs = 0; // probe `regen watch <s>`: health every second
 };
 

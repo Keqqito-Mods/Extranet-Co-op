@@ -134,6 +134,38 @@ bool EngineBridge::IsLiveAt(const UObject* obj, int32_t index) const {
     return objs && objs->Data && index < objs->Count && objs->Data[index] == obj;
 }
 
+// v0.21.336 (E4681-1, me2-qa 004681: a client crashed in IsA, from the black screen search, just as the squad screen's level went out):
+// a class can still be in GObjects while its parent is already freed, so every step up the parents is checked.
+bool EngineBridge::IsLiveClass(const UClass* c) const {
+    if (!c) return false;
+    if (!m_liveCheckOn) return true;
+    struct Slot { const UClass* cls; int32_t index; };
+    static Slot s_slots[1024] = {};   // only a hint: IsLiveAt decides, so an old entry costs time, never a wrong answer
+    const uintptr_t a = reinterpret_cast<uintptr_t>(c);
+    Slot& s = s_slots[((a >> 4) ^ (a >> 14)) & 1023];
+    const Slot kept = s;
+    if (kept.cls == c && IsLiveAt(c, kept.index)) return true;
+    if (!IsLiveObject(c)) return false;
+    s.index = Field<int32_t>(c, Object_Index);
+    s.cls = c;
+    return true;
+}
+
+UClass* EngineBridge::SuperClassOf(const UClass* c, bool* gone) const {
+    if (gone) *gone = false;
+    UClass* up = c ? Field<UClass*>(c, Field_SuperField) : nullptr;
+    if (!up || IsLiveClass(up)) return up;
+    if (gone) *gone = true;
+    static int s_lines = 0;
+    if (s_lines < 10) {
+        ++s_lines;
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%p", static_cast<const void*>(up));
+        Log(std::string("EngineBridge: the parent class of ") + Name(c) + " is gone (" + buf + "): not read (E4681-1)");
+    }
+    return nullptr;
+}
+
 // One line per caller (function name) and session of the game, so a log shows who held a stale pointer.
 void EngineBridge::WarnDeadObject(const UObject* obj, const char* what) {
     std::string key = std::string("dead:") + what;
@@ -219,6 +251,7 @@ void EngineBridge::OnPlayerTick(UObject* pc, float deltaSeconds) {
     }
     m_inTick = true;
     m_pc = pc;
+    m_pcIndex = pc ? Field<int32_t>(pc, Object_Index) : -1;   // v0.21.423
     m_publishedGameMode.store(CurrentGameMode());
     m_deltaSeconds = (deltaSeconds > 0.0f && deltaSeconds < 1.0f) ? deltaSeconds : 0.016f;
     try {
@@ -429,7 +462,8 @@ void EngineBridge::RunGameThreadTick() {
 }
 
 APawn* EngineBridge::PlayerPawn() const {
-    return m_pc ? Field<APawn*>(m_pc, Controller_Pawn) : nullptr;
+    UObject* pc = PC();
+    return pc ? Field<APawn*>(pc, Controller_Pawn) : nullptr;
 }
 
 bool EngineBridge::InGame() const {
@@ -645,7 +679,7 @@ bool EngineBridge::IsA(const UObject* obj, const UClass* cls) const {
     const UClass* c = ClassOf(obj);
     for (int depth = 0; c && depth < 64; ++depth) {
         if (c == cls) return true;
-        c = Field<UClass*>(c, Field_SuperField);
+        c = SuperClassOf(c);   // v0.21.336 (E4681-1)
     }
     return false;
 }
@@ -716,6 +750,13 @@ void EngineBridge::RefreshObjectIndex(const char* missing) {
     }
     const double t1 = NowMs();
     m_indexWorstMs = std::max(m_indexWorstMs, t1 - t0);
+    static int s_slowLooks = 0;   // ME3 v0.21.226 (me3-qa 004478: op scans of 174 and 191 ms; was it this look inside them?)
+    if (t1 - t0 >= 40.0 && s_slowLooks++ < 40) {
+        char slow[256];
+        snprintf(slow, sizeof(slow), "EngineBridge: the look for %s, not in the class index, took %.1f ms (%s)", missing, t1 - t0,
+                 m_lastIndexBuildMs == t0 ? (quick ? "changed slots only" : "all objects, nothing new") : "index built again");
+        Log(slow);
+    }
     if (t1 - m_indexLogMs < 60000.0) return;
     char line[256];
     snprintf(line, sizeof(line), "EngineBridge: names not in the class index since the last such line: %d looks with nothing new loaded, %d rebuilds, worst %.1f ms; the last one: %s",
@@ -864,7 +905,7 @@ bool EngineBridge::Call(UObject* target, const char* fnName, const char* ownerCl
     } else {
         if (cached != m_virtualCache.end()) { m_virtualCache.clear(); m_funcIndex.clear(); }   // v0.18.0: a package unloaded
         if (m_funcIndex.empty()) RebuildObjectIndex();
-        for (UClass* c = cls; c && !fn; c = Field<UClass*>(c, Field_SuperField)) {
+        for (UClass* c = cls; c && !fn; c = SuperClassOf(c)) {
             auto it = m_funcIndex.find(std::string(Name(c)) + "." + fnName);
             if (it != m_funcIndex.end()) fn = it->second;
             if (strcmp(Name(c), ownerClass) == 0) break;
@@ -923,7 +964,7 @@ std::vector<APawn*> EngineBridge::CollectPawns() {
 }
 
 bool EngineBridge::PossessWithPlayerController(APawn* pawn) {
-    if (!m_pc || !pawn) return false;
+    if (!PC() || !pawn) return false;
     APawn* old = PlayerPawn();
     Parms::Possess p{ pawn, 0 };
     m_lastPossessMs = NowMs();
@@ -949,14 +990,14 @@ bool EngineBridge::PossessWithController(AController* controller, APawn* pawn) {
 }
 
 void EngineBridge::SetViewTarget(AActor* target) {
-    if (!m_pc || !target) return;
+    if (!PC() || !target) return;
     Parms::SetViewTarget p{};
     p.NewViewTarget = target;
     Call(m_pc, "SetViewTarget", "PlayerController", &p);
 }
 
 void EngineBridge::SetInputLocked(bool locked) {
-    if (!m_pc) { m_inputLocked = false; return; }
+    if (!PC()) { m_inputLocked = false; return; }
     if (m_lockedPc != m_pc) { m_lockedPc = m_pc; m_inputLocked = false; }   // new controller: fresh counters
     if (locked == m_inputLocked) return;
     Parms::BoolParm p{ locked ? 1u : 0u };
@@ -968,7 +1009,7 @@ void EngineBridge::SetInputLocked(bool locked) {
 
 bool EngineBridge::GetCameraPOV(FVector& loc, FRotator& rot, float& fov) const {
     // v0.18.8b (WORKLIST_2026-10-22c S1): a camera being replaced (claims, possession) is skipped for that frame
-    if (!m_pc || !IsLiveObject(m_pc)) return false;
+    if (!PC() || !IsLiveObject(m_pc)) return false;
     UObject* cam = Field<UObject*>(m_pc, PC_PlayerCamera);
     if (!cam || !IsLiveObject(cam) || IsPendingKill(cam)) return false;
     loc = Field<FVector>(cam, Camera_CameraCachePOV);
@@ -978,7 +1019,7 @@ bool EngineBridge::GetCameraPOV(FVector& loc, FRotator& rot, float& fov) const {
 }
 
 void EngineBridge::SetCameraPOV(const FVector& loc, const FRotator& rot, float fov) {
-    if (!m_pc) return;
+    if (!PC()) return;
     UObject* cam = Field<UObject*>(m_pc, PC_PlayerCamera);
     if (!cam) return;
     Field<FVector>(cam, Camera_CameraCachePOV) = loc;
@@ -988,7 +1029,7 @@ void EngineBridge::SetCameraPOV(const FVector& loc, const FRotator& rot, float f
 
 AActor* EngineBridge::GetViewTarget() {
     Parms::GetViewTarget p{ nullptr };
-    return Call(m_pc, "GetViewTarget", "PlayerController", &p) ? static_cast<AActor*>(p.ReturnValue) : nullptr;
+    return Call(PC(), "GetViewTarget", "PlayerController", &p) ? static_cast<AActor*>(p.ReturnValue) : nullptr;
 }
 
 // ===========================================================================
@@ -1004,7 +1045,7 @@ std::string EngineBridge::QueryMapName() {
 }
 
 bool EngineBridge::ExecuteConsoleCommand(const std::wstring& cmd) {
-    if (!m_pc) return false;
+    if (!PC()) return false;
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(L'\0');
     Parms::ConsoleCommand p{};

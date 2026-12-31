@@ -107,6 +107,8 @@ private:
     double m_galaxyPollMs = 0;
     // R1.3 / R1.6
     std::unordered_map<std::string, int> m_loadWaitLogged;                  // level -> 1 waiting logged, 2 gave up logged
+    std::unordered_map<uint32_t, double> m_lendDoors;                       // client, ME1: a door our lent squadmate stands at -> when it was last open
+    std::unordered_map<uint32_t, double> m_localShut;                       // client, ME1: a door -> when ours was last seen to have shut
     std::unordered_map<uint32_t, uint8_t> m_localDoors;                     // client: door id -> its state last tick
     std::unordered_map<uint32_t, double> m_doorPressUntil;                  // client: our press of a door, waiting for the host
     double m_galaxySendMs = 0;

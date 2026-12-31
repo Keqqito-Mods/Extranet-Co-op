@@ -140,6 +140,7 @@ private:
     // (EnemyCensus::IsCombatPawn), now and as it spawns, is killed (TakeDamage from us) or has its AI off;
     // "savegate open|off": the Kismet save block (BioSeqAct_ToggleSave's bKismetNoSave) is cleared while open
     bool m_testGod = false;
+    bool m_testGodSquad = false;                 // v0.21.232 "testgod squad on|off": the co-op players' squadmates, on the host
     int m_hostiles = 0;                          // 0 off, 1 kill, 2 freeze
     bool m_saveGateOpen = false, m_saveGateCleared = false;
     int32_t m_saveGateReason = 0;

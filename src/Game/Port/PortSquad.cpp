@@ -18,6 +18,7 @@
 #include "PortBorrow.hpp"
 #include "PortCombat.hpp"
 #include "PortRevive.hpp"
+#include "PortSelfUp.hpp"
 #include "PortGame.hpp"
 #include "PortScenes.hpp"
 #include "PortHelm.hpp"
@@ -28,6 +29,9 @@
 #if ME_GAME == 1
 #include "DownPoseLE1.hpp"   // v0.21.224 (src/Game/LE1)
 #include "FallGuardLE1.hpp"  // v0.21.254 (src/Game/LE1)
+#endif
+#if ME_GAME == 2
+#include "JokerWatchLE2.hpp"  // v0.21.285 (src/Game/LE2)
 #endif
 
 namespace ME3Coop {
@@ -568,6 +572,7 @@ bool PortSquad::JokerLevelShown() {
     EngineBridge& eb = EngineBridge::Get();
     UObject* wi = eb.WorldInfo();
     if (!wi || eb.InMission() || !PortGame::IsHubMap(eb.MapName())) return false;
+    if (JokerWatchLE2::Active()) return false;   // v0.21.285: we only watch the host's
     auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
     for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i) {
         UObject* ls = levels.Data[i];
@@ -584,7 +589,13 @@ void PortSquad::HostTick(double now) {
     if (now - s_jokerCheckMs > 250.0) {
         s_jokerCheckMs = now;
         const bool joker = JokerLevelShown();
-        if (joker != m_hostJoker) {
+        // v0.21.282 (RUNT2 000053): after our Resume as Joker the new world shows the attack's levels only 1.4 s in; the clients read meanwhile
+        // that it was over. A new world has 2 s, or until it has settled, to show them
+        static uint64_t s_epoch = 0;
+        static double s_worldMs = 0;
+        if (s_epoch != EngineBridge::Get().WorldEpoch()) { s_epoch = EngineBridge::Get().WorldEpoch(); s_worldMs = now; }
+        const bool wait = m_hostJoker && !joker && now - s_worldMs < 2000.0 && !EngineBridge::Get().WorldSettled();
+        if (joker != m_hostJoker && !wait) {
             m_hostJoker = joker;
             m_rosterDirty = true;
             Log(joker ? "PortSquad: the Collectors' attack on the Normandy is on: the clients are told that we play Joker" : "PortSquad: the attack on the Normandy is over here");
@@ -721,6 +732,7 @@ namespace PortGame { void HoldLevelLE2(const std::string& pkg, const std::string
 // squadmate): ME2 holds the level loaded from the hand-back until the squadmate is ours again (PortGameLE2, HoldLevelLE2)
 static void HoldHelmLevel(const std::string& pkg, const char* why) {
 #if ME_GAME == 2
+    if (pkg.empty() && JokerWatchLE2::HoldsMate()) return;   // v0.21.287 (RUNT2 000118: ended 0.6 s after it began): the watch's own hold
     PortGame::HoldLevelLE2(pkg, why);
 #else
     (void)pkg; (void)why;
@@ -859,7 +871,19 @@ void PortSquad::UpdatePossession(double now) {
 #endif
     // v0.21.41 (ME1 G6): a player on foot by choice keeps its squadmate through the host's special section
     const bool special = m_hostSpecialMode != 0 && !PortGame::OnFootInSpecial(me);
-    const bool want = mine && !lent && !watching && !atHelm && m_hostInMission && !special && (eb.InMission() || FindCompanion(mine) != nullptr);
+    bool want = mine && !lent && !watching && !atHelm && m_hostInMission && !special && (eb.InMission() || FindCompanion(mine) != nullptr);
+#if ME_GAME == 2
+    // v0.21.313 (E246-1, 000246): the host's reload in the Joker section ends the lend and nothing lends again; on the next deck the host's roster
+    // said "a hub with squadmates", and we took Jacob in the middle of watching. One we don't play stays away until that section is over
+    if (want && !m_possessed && m_hostJoker) {
+        want = false;
+        static double s_jokerWaitMs = -1e9;
+        if (now - s_jokerWaitMs > 30000.0) {
+            s_jokerWaitMs = now;
+            Log("PortSquad: " + std::string(NameOf(mine)) + " waits: the host still plays Joker");
+        }
+    }
+#endif
     // v0.19.134: nor while our copy of the host's ended conversation still runs here (PortTalk ends it; ME1's +0xc856f6)
     // v0.21.145 (me2-qa 003297: the host launched BioP_N7DriveBy while we were still on BioP_N7ShipWreck waiting for its save; we
     // possessed Tali there, moved her to the host's DriveBy coordinates, and she fell out of our level and died): a squadmate is
@@ -1126,6 +1150,9 @@ void PortSquad::UpdatePossession(double now) {
                 m_possessed = comp;
                 m_originalShepard = shepard;
                 m_companionAI = ai;
+                m_companionAISlot = ai ? Field<int32_t>(ai, Object_Index) : -1;
+                m_companionAIClass = ai ? eb.ClassOf(ai) : nullptr;
+                m_companionAIName = ai ? Field<FNameRaw>(ai, Object_Name) : FNameRaw{};
                 if (parkedInHub) moveBesideHost();   // v0.21.4: now its level's keep sees the triggers it leaves
                 eb.SetViewTarget(comp);
                 if (m_watching) { eb.SetInputLocked(false); m_watching = false; }
@@ -1311,6 +1338,20 @@ void PortSquad::StepAsideFromHost(APawn* shepard, double now) {
 }
 #endif
 
+#if ME_GAME == 1
+// v0.21.412 (E249-1, RUNT2 000249: Kirrahe's talk 690 without our Kaidan here, with him on the host): does the running talk have this pawn on its stage?
+bool PortSquad::OnTalkStage(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    PortGame::ConvState cs;
+    if (!pawn || !PortGame::ReadConversation(cs) || cs.ended) return false;
+    UObject* stage = Field<UObject*>(cs.conv, Conversation_Stage);
+    if (!stage || !eb.IsLiveObject(stage) || eb.IsPendingKill(stage) || !eb.IsA(stage, "BioStage")) return false;
+    for (int n = 0; n < BioStage_PlacementOverrideCount; ++n)
+        if (Field<UObject*>(stage, BioStage_PlacementOverride + static_cast<size_t>(n) * sizeof(void*)) == pawn) return true;
+    return false;
+}
+#endif
+
 void PortSquad::BodyTick() {
     EngineBridge& eb = EngineBridge::Get();
     if (m_possessed) Release("ME1 hubs use a body instead");
@@ -1364,6 +1405,7 @@ void PortSquad::BodyTick() {
         eb.Call(comp, "SetCollision", "Actor", &sc);
         PortGame::SetSelectable(comp, false);   // H2.1 (WORKLIST_2026-10-22b): no "<name> Talk" on the body we play
         m_bodyShowsShepard = true;   // forces the first hide below
+        m_bodyStaged = false;
         m_status = std::string("Walking as ") + NameOf(mine) + " (your Shepard is hidden; " + NameOf(mine) + " follows you).";
         GameState::Get().SetStatus(m_status);
         Log(std::string("PortSquad: our ") + NameOf(mine) + " (" + eb.NameWithNumber(comp) + ", controller " +
@@ -1382,13 +1424,24 @@ void PortSquad::BodyTick() {
     if (scene) m_bodySceneSeen = true;
     else if (m_bodySceneSeen) { m_bodySceneSeen = false; m_bodyTakenMs = EngineBridge::NowMs(); m_stepAfterScene = true; }
 #endif
+#if ME_GAME == 1
+    // v0.21.412 (E249-1): a body taken before the talk was hidden in it, one taken a moment after its start was not (RUNT2 000141). A talk that places
+    // our body shows it, as the host's does. Once on the stage it stays shown until the scene is over (the stage's list empties a little earlier)
+    if (!scene) m_bodyStaged = false;
+    else if (!m_bodyStaged && OnTalkStage(m_body)) {
+        m_bodyStaged = true;
+        Parms::SetHidden show{ 0u };
+        eb.Call(m_body, "SetHidden", "Actor", &show);
+        Log("PortSquad: the talk has our body " + eb.NameWithNumber(m_body) + " on its stage: it stays shown");
+    }
+#endif
     if (scene != m_bodyShowsShepard) {
         m_bodyShowsShepard = scene;
         Parms::SetHidden hs{ scene ? 0u : 1u };
         eb.Call(shepard, "SetHidden", "Actor", &hs);
-        Parms::SetHidden hb{ scene ? 1u : 0u };
+        Parms::SetHidden hb{ scene && !m_bodyStaged ? 1u : 0u };
         eb.Call(m_body, "SetHidden", "Actor", &hb);
-        Log(std::string("PortSquad: ") + (scene ? "a scene: our Shepard shows, our body hides" : "our body shows, our Shepard hides"));
+        Log(std::string("PortSquad: ") + (!scene ? "our body shows, our Shepard hides" : m_bodyStaged ? "a scene: our Shepard shows, and our body with it" : "a scene: our Shepard shows, our body hides"));
     }
 #if ME_GAME == 1
     if (!scene) StepAsideFromHost(shepard, EngineBridge::NowMs());   // v0.21.303
@@ -1641,6 +1694,23 @@ void PortSquad::KeepBodyLevelsShown(double now) {
     }
 }
 
+#if ME_GAME == 1
+// v0.21.425 (E429-1): the comm room's copies are a debriefing's; the hub bodies stand in these rooms (ScanHubSquad's note of v0.21.22)
+void PortSquad::SeekHomeRoom(uint8_t slot) {
+    if (slot == 0 || slot >= kMaxPlayers || !m_claims[slot]) return;
+    const char* name = NameOf(m_claims[slot]);
+    const char* home = "BIOA_NOR10_11_DSG";   // Ashley, Garrus, Wrex
+    if (strncmp(name, "Kaidan", 6) == 0) home = "BIOA_NOR10_06A_DSG";
+    else if (strncmp(name, "Liara", 5) == 0) home = "BIOA_NOR10_08_DSG";
+    else if (strncmp(name, "Tali", 4) == 0) home = "BIOA_NOR10_12_DSG";
+    if (EngineBridge::Get().StreamingLevelState(home) < 0) return;   // not the Normandy
+    Log("PortSquad: " + PlayerName(slot) + "'s " + name + " is hidden in " + (m_bodyLevel[slot].empty() ? std::string("no known room") : m_bodyLevel[slot]) +
+        "; its own room " + home + " (" + LevelStateName(EngineBridge::Get().StreamingLevelState(home)) + ") is used from here");
+    m_bodyLevel[slot] = home;
+    m_bodyLevelId[slot] = m_claims[slot];
+}
+#endif
+
 // v0.21.244 (ME1, 15 Dec people session note 1, "frequent loading screens" with Wrex claimed: KeepBodyLevelsShown found
 // BIOA_NOR10_11_DSG "not loaded" every 2-3 s on the host and on Alex's client while Wrex walked the upper decks, each streaming
 // trigger the players crossed having asked his room away; each show was then a load from disk, and Alex's Wrex was a new pawn each
@@ -1716,6 +1786,16 @@ void PortSquad::KeepBodyLevelsNow(const char* why) {
             return;
         }
     }
+    for (UObject* mate : m_talkMates) {   // E330-1
+        if (!eb.IsLiveObject(mate)) continue;
+        const uint32_t mf = Field<uint32_t>(mate, LevelStreaming_Flags);
+        if (((mf & LevelStreaming_bShouldBeVisible) && (mf & LevelStreaming_bShouldBeLoaded)) || !Field<UObject*>(mate, LevelStreaming_LoadedLevel)) continue;
+        if (now - m_keptWindowMs > 10000.0) { m_keptWindowMs = now; m_keptInWindow = 0; }
+        if (++m_keptInWindow > 40) break;   // the same limit as below, which pauses and says so
+        Parms::UpdateLevelStreaming mu{ Field<FNameRaw>(mate, LevelStreaming_PackageName), 1u, 1u, 0u };
+        eb.Call(eb.PC(), "ClientUpdateLevelStreamingStatus", "PlayerController", &mu);
+        ++m_talkKept;
+    }
     UObject* ls = m_talkLevelLs;
     if (!eb.IsLiveObject(ls)) { m_talkLevelPkg.clear(); m_talkLevelLs = nullptr; return; }
     const uint32_t f = Field<uint32_t>(ls, LevelStreaming_Flags);
@@ -1734,6 +1814,31 @@ void PortSquad::KeepBodyLevelsNow(const char* why) {
             ((f & LevelStreaming_bIsVisible) ? ", shown" : "") + "); kept at once: " + (called ? "OK" : "FAILED") + " (" + std::to_string(m_talkKept) + " in this talk)");
 }
 
+// E330-1 (me1-qa RUNT2 000330: a client 6600 units from the comm room was pulled into the briefing and saw black figures before a grey void): only
+// the talk's own level (BIOA_NOR10_04_DS1) was shown; the room's walls and lights are BIOA_NOR10_04_ART and _LAY (level list: ME1 dump BIOA_NOR00.txt).
+// The levels of the same room number that are nothing but looks and sound; the logic levels (_DSG) stay the game's.
+std::vector<std::string> PortSquad::TalkRoomLevels(const std::string& pkg) {
+    std::vector<std::string> out;
+#if ME_GAME == 1
+    constexpr size_t kRoom = 13;   // "BIOA_NOR10_04"
+    if (pkg.size() <= kRoom || _strnicmp(pkg.c_str(), "BIOA_NOR10_", 11) != 0 || pkg[11] < '0' || pkg[11] > '9' || pkg[12] < '0' || pkg[12] > '9') return out;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi) return out;
+    auto& levels = Field<TArray<UObject*>>(wi, WorldInfo_StreamingLevels);
+    for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i) {
+        if (!levels.Data[i]) continue;
+        const std::string name = eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName));
+        if (name.size() <= kRoom || _strnicmp(name.c_str(), pkg.c_str(), kRoom) != 0) continue;
+        const char* end = name.c_str() + kRoom;
+        if (!_stricmp(end, "_ART") || !_stricmp(end, "_LAY") || !_stricmp(end, "_PLC") || !_stricmp(end, "_SND")) out.push_back(name);
+    }
+#else
+    (void)pkg;
+#endif
+    return out;
+}
+
 void PortSquad::KeepTalkLevel(const std::string& pkg, double untilMs) {
     EngineBridge& eb = EngineBridge::Get();
     if (pkg.empty()) return;
@@ -1742,6 +1847,18 @@ void PortSquad::KeepTalkLevel(const std::string& pkg, double untilMs) {
         m_talkLevelEpoch = eb.WorldEpoch();
         m_talkLevelUntilMs = untilMs;
         Log("PortSquad: keeping " + pkg + " shown while the host's talk there plays here (a streaming change that asks it away is undone at once)");
+        m_talkMates.clear();
+        std::string mates;
+        for (const std::string& m : TalkRoomLevels(pkg)) {
+            auto& levels = Field<TArray<UObject*>>(eb.WorldInfo(), WorldInfo_StreamingLevels);
+            for (int i = 0; levels.Data && i < levels.Count && i < 1024; ++i)
+                if (levels.Data[i] && _stricmp(eb.FNameToString(Field<FNameRaw>(levels.Data[i], LevelStreaming_PackageName)).c_str(), m.c_str()) == 0) {
+                    m_talkMates.push_back(levels.Data[i]);
+                    mates += (mates.empty() ? "" : ", ") + m + " " + LevelStateName(eb.StreamingLevelState(m));
+                    break;
+                }
+        }
+        if (!mates.empty()) Log("PortSquad: the talk's room with it: " + mates);
     }
     m_talkLevelUntilMs = std::max(m_talkLevelUntilMs, untilMs);
 }
@@ -2000,6 +2117,16 @@ void PortSquad::ReleaseIfLevelLeaves() {
 }
 #endif
 
+// v0.21.399 (ME1 E2124-1, RUNT2 000124: a client crash at MassEffect1.exe+0xc6367e): the AI our squadmate had, if it is still that object. The
+// address alone isn't enough: the kept AI was freed and a level character's controller made there; the hand-back took it from its own pawn.
+AController* PortSquad::CompanionAI() const {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!m_companionAI || !eb.IsLiveAt(m_companionAI, m_companionAISlot) || eb.IsPendingKill(m_companionAI)) return nullptr;
+    const FNameRaw name = Field<FNameRaw>(m_companionAI, Object_Name);
+    if (eb.ClassOf(m_companionAI) != m_companionAIClass || memcmp(&name, &m_companionAIName, sizeof(name)) != 0) return nullptr;
+    return m_companionAI;
+}
+
 void PortSquad::Release(const char* why) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* comp = m_possessed;
@@ -2019,7 +2146,13 @@ void PortSquad::Release(const char* why) {
         if (const PortGame::CastSupport* cs = PortGame::GetCastSupport(); cs && cs->releaseCopy) cs->releaseCopy(m_originalShepard);   // v0.20.16 (ME1)
         eb.PossessWithPlayerController(m_originalShepard);
     }
-    if (m_companionAI && eb.IsLiveObject(m_companionAI) && !eb.IsPendingKill(m_companionAI)) eb.PossessWithController(m_companionAI, comp);
+    AController* kept = CompanionAI();
+    if (kept)
+        if (APawn* its = Field<APawn*>(kept, Controller_Pawn); its && its != comp) {   // v0.21.399: it plays somebody else by now
+            Log("PortSquad: the AI kept for " + eb.NameWithNumber(comp) + " (" + eb.NameWithNumber(kept) + ") plays " + (eb.IsLiveObject(its) ? eb.NameWithNumber(its) : std::string("another pawn")) + " now: left there");
+            kept = nullptr;
+        }
+    if (kept) eb.PossessWithController(kept, comp);
     // v0.20.16b (ME1 000538): the squadmate's AI's Possess calls UnPossess on the squadmate's Controller field; when that still
     // named our PlayerController, it took Shepard from us (both links None, ME1 then stopped calling PlayerTick). Check and
     // possess Shepard again if it happened.
@@ -2042,7 +2175,7 @@ void PortSquad::Release(const char* why) {
             eb.Call(comp, "SpawnDefaultController", "Pawn", nullptr);
             AController* made = eb.ControllerOf(comp);
             Log(std::string("PortSquad: ") + eb.NameWithNumber(comp) + " had no AI of its own at the hand-back (" +
-                (m_companionAI ? (eb.IsLiveObject(m_companionAI) ? "its " + eb.NameWithNumber(m_companionAI) + " didn't take it" : std::string("its kept AI is gone"))
+                (m_companionAI ? (kept ? "its " + eb.NameWithNumber(kept) + " didn't take it" : std::string("its kept AI is gone"))
                                : std::string("none was kept")) + "); SpawnDefaultController -> " +
                 (made && made != eb.PC() ? eb.NameWithNumber(made) : std::string("still none")));
         }
@@ -2385,6 +2518,40 @@ void PortSquad::ApplyRemoteTransforms(double now) {
 #endif
             if (slot == me && net.IsClient() && sceneRule && sceneHere) {
                 if (eb.InMission() && !m_lentSceneLogged) { m_lentSceneLogged = true; Log("PortSquad: our lent " + eb.NameWithNumber(pawn) + " is in a scene of ours: our scene moves it, not the host's transforms"); }
+#if ME_GAME == 2
+                // v0.21.310 (000228: Jacob spoke in the debriefing from his old spot, an empty wall in the picture): the host's story puts him in the
+                // room before the talk, the talk itself doesn't. Until he is there he goes by the host's; once there, the talk has him
+                const TransformSample* at = m_remote[slot].Newest();
+                const bool place = PortScenes::Get().DebriefHereLE2() && at && !(at->flags & MovementFlags::HostVehicle) && Field<uint8_t>(pawn, Actor_Physics) != Physics_Interpolating &&
+                    std::fabs(at->pos[0]) + std::fabs(at->pos[1]) + std::fabs(at->pos[2]) > 1.0f && (FVector(at->pos[0], at->pos[1], at->pos[2]) - eb.Location(pawn)).Size() > 100.0f;
+                static double s_placeLogMs = -1e9;
+                if (place && now - s_placeLogMs > 5000.0) { s_placeLogMs = now; Log("PortSquad: the debriefing: our lent " + eb.NameWithNumber(pawn) + " goes to the host's place for it"); }
+                // v0.21.311 (E231-1, 000231 and 000232: 67 units off, half behind Shepard, his close-up beside him): the engine's collision check may put
+                // him on a free spot nearby, and within 100 units he was left alone: then onto the exact spot without that check, four times at most
+                static double s_exactMs = -1e9;
+                static int s_exact = 0;
+                if (place) s_exact = 0;
+                else if (PortScenes::Get().DebriefHereLE2() && at && !(at->flags & MovementFlags::HostVehicle) && Field<uint8_t>(pawn, Actor_Physics) != Physics_Interpolating &&
+                         std::fabs(at->pos[0]) + std::fabs(at->pos[1]) + std::fabs(at->pos[2]) > 1.0f && s_exact < 4 && now - s_exactMs > 500.0) {
+                    const FVector was = eb.Location(pawn), want(at->pos[0], at->pos[1], at->pos[2]);
+                    // v0.21.314 (000251): he stood right already and was never turned
+                    const int off = static_cast<int16_t>(static_cast<uint16_t>(at->yaw - eb.Rotation(pawn).Yaw));
+                    if ((want - was).Size() > 50.0f || off > 1500 || off < -1500) {
+                        s_exactMs = now; ++s_exact;
+                        JokerWatchLE2::PutThere(pawn, want.X, want.Y, want.Z);   // nothing within 50 units
+                        const int yawWas = eb.Rotation(pawn).Yaw & 0xFFFF;   // v0.21.312 (E234-1, 000234: about 30 degrees off, he looked past the camera)
+                        // v0.21.315 (000264: back at 43644 within 0.5 s each time): the yaw his own physics turns him to is the host's too
+                        const std::string wanted = JokerWatchLE2::FaceThere(pawn, at->yaw);
+                        Parms::SetRotation turn{ { 0, at->yaw, 0 }, 0 };
+                        eb.Call(pawn, "SetRotation", "Actor", &turn);
+                        Log("PortSquad: the debriefing: " + wanted + "; his yaw " + std::to_string(yawWas) + ", the host's " + std::to_string(at->yaw & 0xFFFF) + ", now " + std::to_string(eb.Rotation(pawn).Yaw & 0xFFFF));
+                        const FVector is = eb.Location(pawn);
+                        Log("PortSquad: the debriefing: " + eb.NameWithNumber(pawn) + " stood " + std::to_string(static_cast<int>((want - was).Size())) + " units from the host's place, " +
+                            std::to_string(static_cast<int>((want - is).Size())) + " now (" + std::to_string(s_exact) + ")");
+                    }
+                }
+                if (!place)
+#endif
                 continue;
             }
 #if ME_GAME == 2
@@ -2560,6 +2727,9 @@ void PortSquad::BroadcastVitals() {
         e.shieldsMax = eb.GetMaxShields(pawn);
         e.downed = eb.IsDownOrDead(pawn) ? 1 : 0;
         if (s == 0 && PortRevive::Get().HostDowned()) e.downed = 1;   // R5: held at 1 health by the co-op revive
+#if ME_GAME == 1
+        if (s > 0 && e.downed && PortSelfUp::Get().WaitsFor(s)) e.downed = 2;   // its player sees the countdown
+#endif
         m_vitals[s] = e;
         m_haveVitals[s] = true;
         if ((e.downed != 0) != m_loggedDown[s]) {
@@ -2647,6 +2817,9 @@ void PortSquad::ApplyVitals(const PlayerVitalsPacket& p) {
             if (std::fabs(local - want) > 1.0f && (std::fabs(e.shields - prev.shields) > 1.0f || std::fabs(local - want) > maxS * 0.25f))
                 eb.SetShields(m_possessed, want);
         }
+#if ME_GAME == 1
+        if (e.downed == 2) PortSelfUp::Get().HostSaidAlone();
+#endif
         if (e.downed && !m_downLocked) {
             m_downLocked = true;
             eb.SetInputLocked(true);
@@ -2698,6 +2871,9 @@ void PortSquad::FillSnapshot(GameSnapshot& s) {
         s.hostSpecialSection = "Joker";
         s.hostSpecialTitle = "The Collectors attack the Normandy: the host is playing Joker";
         if (m_ownJoker) s.hostSpecialLine = "This is your own copy of the attack. You rejoin the host when it's over.";   // v0.21.281
+#if ME_GAME == 2
+        else if (JokerWatchLE2::Watching()) s.hostSpecialLine = mine ? std::string("You watch the host. You get ") + NameOf(mine) + " back when it's over." : std::string("You watch the host until it's over.");   // v0.21.287
+#endif
         else s.hostSpecialLine = mine ? std::string("You wait here meanwhile. You get ") + NameOf(mine) + " back when it's over." : std::string("You wait here until it's over.");
     }
     if (const PortGame::SpecialSupport* sp = PortGame::GetSpecialSupport(); sp && net.IsClient() && m_hostSpecialMode) {

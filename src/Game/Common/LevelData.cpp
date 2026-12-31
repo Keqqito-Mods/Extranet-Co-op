@@ -170,10 +170,12 @@ Policy PolicyOf(UClass* cls) {
     if (it != s_cache.end() && s_names[cls] == name) return it->second;
     Policy p = Policy::Unknown;
     UClass* c = cls;
+    bool gone = false;
     for (int depth = 0; c && depth < 16 && p == Policy::Unknown; ++depth) {
         p = PolicyOfClassName(eb.Name(c));
-        c = Field<UClass*>(c, Sdk::Field_SuperField);
+        c = eb.SuperClassOf(c, &gone);
     }
+    if (gone && p == Policy::Unknown) return p;   // v0.21.336 (E4681-1): its parents couldn't be asked, so not remembered
     if (s_cache.size() > 4096) { s_cache.clear(); s_names.clear(); }
     s_cache[cls] = p;
     s_names[cls] = name;

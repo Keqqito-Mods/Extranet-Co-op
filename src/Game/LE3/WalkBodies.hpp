@@ -42,6 +42,8 @@ public:
 
     // True while bodies are in use (session, setting on, on the Normandy, nobody in a mission).
     bool Active() const { return m_active; }
+    // v0.21.251 (trial): the same in London's forward base, which stays a mission: scenes, events, levels and doors are the host's
+    bool MissionWalk() const { return m_active && EngineBridge::Get().InMission(); }
     AActor* VisibleBodyFor(uint8_t slot) const;    // HUD: the body standing in for a slot, nullptr if none/hidden
     AActor* BodyActor(uint8_t slot) const { return slot < kMaxPlayers ? m_bodies[slot].actor : nullptr; }   // v0.18.69: probes ("body<n>")
     // v0.18.59 (X2 probe matswap): our own squadmate body, hidden or not (our scenes hide it and show Shepard), and a hold
@@ -81,6 +83,9 @@ private:
         bool asShepard = false;                    // v0.8.0: a squadmate shown as a Shepard copy (no _NC level here)
         double bornMs = 0;                         // v0.13.0: Shepard copy spawn time (match its anims/face again later)
         bool matched = false;
+        UObject* madeFrom = nullptr;               // v0.21.262 (E230-1): our Shepard and his look when the copy was made
+        uint32_t madeLook = 0;
+        double lookDiffersMs = 0;
         UObject* slotNode = nullptr;               // v0.14.0 (F2): Shepard copies play walk/run/idle on this AnimNodeSlot
         // Stunt-actor animation (kind == Squad).
         UObject* seqNode = nullptr;
@@ -101,7 +106,11 @@ private:
     bool MakeUnselectable(AActor* actor);
     int m_selectLogs = 0;
 
-    bool ComputeActive() const;
+    bool ComputeActive();
+    bool MissionWalkOk();                          // v0.21.251
+    double m_walkQuietMs = 0, m_walkFarSinceMs = 0;
+    int m_walkLogs = 0;
+    AActor* PackagedSquad(uint8_t squad);          // v0.21.251: the stand-in of BioH_<Name>_00_NC where the map has no such level
     // v0.18.1 (P5.3, user decision 2026-10-18): our own slot gets a body too (a client with a squadmate), driven by our
     // own Shepard, who is hidden while it shows (not during conversations and cutscenes).
     bool SampleFor(uint8_t slot, TransformSample& s) const;
@@ -174,8 +183,8 @@ private:
     static constexpr uint8_t kDoorClosed = 0;      // ESFXDoorState EDS_Closed
     void Want(uint8_t slot, Kind& kind, uint8_t& squad) const;
     void StartBody(uint8_t slot, Body& b, Kind kind, uint8_t squad);
-    void FinishSquadBody(uint8_t slot, Body& b);
-    AActor* SpawnSquadCopy(const char* tag, const FVector& at, const FRotator& rot);
+    void FinishSquadBody(uint8_t slot, Body& b, AActor* src = nullptr);
+    AActor* SpawnSquadCopy(const char* tag, const FVector& at, const FRotator& rot, AActor* src = nullptr);
     AActor* SpawnShepardCopy(const FVector& at, const FRotator& rot);
     void MatchShepardCopy(APawn* copy, const char* when);   // v0.13.0 (stage 9 §6): our AnimSets and face
     void SetupShepardSlotAnims(Body& b);           // v0.14.0 (stage 9 F2): the copy only turned in place
@@ -194,6 +203,7 @@ private:
     bool m_active = false;
     uint64_t m_epoch = 0;
     float m_deckDz = 350.0f;                       // a body more than this above/below us is on another deck
+    double m_walkPlaceMs = 0;                      // v0.21.253: when to step off the host's spot (0 = no need)
     float m_farDist = 8000.0f;                     // or farther than this (another map, a stale position)
     float m_stuntZ = 0.0f, m_shepardZ = 0.0f;      // height offsets per body kind (tuning)
     // bodyfeed (single PC): our Shepard's movement becomes slot m_feedSlot's transforms.

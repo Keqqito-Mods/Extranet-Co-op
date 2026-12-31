@@ -214,14 +214,18 @@ void LobbyUI::RenderChat(const GameSnapshot& s) {
         if (!open && l.ageSeconds > kChatFadeStart) alpha = (kChatFadeEnd - l.ageSeconds) / (kChatFadeEnd - kChatFadeStart);
         const std::string who = l.who.empty() ? std::string() : l.who + ": ";
         const ImVec2 ws = font->CalcTextSizeA(px, FLT_MAX, 0.0f, who.c_str());
-        const ImVec2 ts = font->CalcTextSizeA(px, size.x * 0.4f, size.x * 0.4f, l.text.c_str());
+        float wrap = size.x * 0.4f;
+#if ME_GAME != 3
+        if (KeyNamesDetail::SameNoCase(s.mapName, "EntryMenu")) wrap = std::max(size.x * 0.15f, size.x * 0.38f - x - ws.x);   // v0.21.410: PRESS ANY KEY begins at 40 %
+#endif
+        const ImVec2 ts = font->CalcTextSizeA(px, wrap, wrap, l.text.c_str());
         // v0.18.10 (L1); v0.18.16: the game's row look, a gradient and a cyan stripe at the left
         const ImVec2 r0(x - 6, y - 1), r1(x + ws.x + ts.x + 6, y + std::max(ws.y, ts.y) + 1);
         dl->AddRectFilledMultiColor(r0, r1, GameStyle::Col(GameStyle::kBgEdge, static_cast<int>(190 * alpha)), GameStyle::Col(GameStyle::kBgMid, static_cast<int>(120 * alpha)),
                                     GameStyle::Col(GameStyle::kBgMid, static_cast<int>(120 * alpha)), GameStyle::Col(GameStyle::kBgEdge, static_cast<int>(190 * alpha)));
         dl->AddRectFilled(r0, ImVec2(r0.x + 2.0f, r1.y), GameStyle::Col(GameStyle::kButtonRim, static_cast<int>(220 * alpha)));
         dl->AddText(font, px, ImVec2(x, y), GameStyle::Col(GameStyle::kList, static_cast<int>(255 * alpha)), who.c_str());
-        dl->AddText(font, px, ImVec2(x + ws.x, y), GameStyle::Col(GameStyle::kText, static_cast<int>(255 * alpha)), l.text.c_str(), nullptr, size.x * 0.4f);
+        dl->AddText(font, px, ImVec2(x + ws.x, y), GameStyle::Col(GameStyle::kText, static_cast<int>(255 * alpha)), l.text.c_str(), nullptr, wrap);
         y += std::max(ws.y, ts.y) + 3.0f;
     }
     if (!open) return;
@@ -1102,7 +1106,7 @@ static bool GrabbedBanner(const GameSnapshot& s) {          // v0.8.0 item 27
 
 bool LobbyUI::WantsScreenOverlay() const {
     const GameSnapshot s = GameState::Get().Read();
-    return ClientDownedScreen(s) || HostDownedScreen(s) || ReviveBanner(s) || SpecialSectionBanner(s) || StoryBorrowBanner(s) || GrabbedBanner(s) || !s.storePurchase.empty() || !s.introLine.empty() || s.introCover || !s.hubPrompt.empty() || !s.hubSceneLine.empty() || !s.hubWaitLine.empty() || !s.sceneLoadLine.empty() || !s.hostGalaxy.empty() || !s.downedPlayers.empty() || !s.squadLost.empty() || !s.voteLines.empty() || WantsTags(s) || WantsRows(s) || WantsSelfBar(s) ||
+    return ClientDownedScreen(s) || HostDownedScreen(s) || ReviveBanner(s) || SpecialSectionBanner(s) || StoryBorrowBanner(s) || GrabbedBanner(s) || !s.storePurchase.empty() || !s.introLine.empty() || s.introCover || !s.hubPrompt.empty() || !s.hubSceneLine.empty() || !s.hubWaitLine.empty() || !s.rejoinLine.empty() || !s.sceneLoadLine.empty() || !s.hostGalaxy.empty() || !s.downedPlayers.empty() || !s.squadLost.empty() || !s.voteLines.empty() || WantsTags(s) || WantsRows(s) || WantsSelfBar(s) ||
            !s.noticeText.empty() ||                    // v0.18.34 (WORKLIST_2026-10-31b); v0.21.32: every game
            !s.screenCoverTitle.empty() ||              // v0.21.124 (ME1 H5)
            !s.pings.empty() || ChatLinesVisible(s) || m_chatOpen.load() || WantsNetLine(s) ||
@@ -1184,6 +1188,11 @@ void LobbyUI::RenderDownedScreen(const GameSnapshot& s) {
         StyledPanel(dl, -1.0f, size.y * 0.18f, s.galaxyTitle.empty() ? "HOST ON THE GALAXY MAP" : s.galaxyTitle.c_str(), { s.hostGalaxy }, -1, 1.0f, false, "galaxy");   // v0.19.152: the pilot
     if (ClientDownedScreen(s)) {
         dl->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 0, 0, 150));
+        if (s.selfUpSeconds >= 0.0f) {
+            char up[64];
+            snprintf(up, sizeof(up), "You get up by yourself in %d s", static_cast<int>(std::ceil(s.selfUpSeconds)));
+            CenteredText(dl, up, big, 0.45f, IM_COL32(255, 190, 70, 255));
+        } else
         CenteredText(dl, "Waiting to be revived...", big, 0.45f, IM_COL32(255, 90, 90, 255));
     } else if (HostDownedScreen(s)) {
         char line[160];
@@ -1286,6 +1295,16 @@ void LobbyUI::RenderDownedScreen(const GameSnapshot& s) {
     }
     if (!s.hubSceneLine.empty())    // v0.18.2 (P6): client: the host's hub conversation we don't watch
         StyledPanel(dl, -1.0f, size.y * 0.06f, "HOST", { s.hubSceneLine }, -1, 1.0f, false, "hubscene");
+    if (!s.rejoinLine.empty()) {    // D34 (the user, 27 and 30 Dec): shut out of the host's fight: a key joins the host
+        GamePopup::Spec p;
+        p.id = "rejoin";
+        p.title = "Extranet Co-op";
+        p.kind = GamePopup::Kind::Prompt;
+        p.lines = { s.rejoinLine };
+        p.keys = { { s.rejoinKey, "Join the host" } };
+        p.y = size.y * 0.22f;
+        GamePopup::Draw(dl, p);
+    }
     if (!s.sceneLoadLine.empty()) { // v0.18.15 (L6.2): a card rather than a black screen while the host's scene loads here
         GamePopup::Spec p;
         p.id = "sceneload";
@@ -1305,6 +1324,9 @@ void LobbyUI::RenderDownedScreen(const GameSnapshot& s) {
         p.progress = s.noticeFrac;
         p.scale = 1.05f;
         p.y = size.y * 0.31f;
+#if ME_GAME != 3
+        if (s.noticeFrac <= -2.0f && KeyNamesDetail::SameNoCase(s.mapName, "EntryMenu")) p.y = size.y * 0.72f;   // v0.21.307 (ME2, E213-1), v0.21.408 (ME1): below the menu's entries
+#endif
         GamePopup::Draw(dl, p);
     }
     if (!s.hubWaitLine.empty()) {   // v0.18.15 (the user, 25 Oct): client: our request to the host, open or just answered

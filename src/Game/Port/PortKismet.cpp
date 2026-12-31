@@ -354,6 +354,38 @@ uint32_t PortKismet::ImpulseMask(const Entry& e) const {
     return mask;
 }
 
+#if ME_GAME == 2
+// v0.21.284 (F4485-1, me2-qa Runt 004485: a glass pane shattered only on the screen whose player shot it). One hit fires two events of the pane
+// (BioA_PtyMtL_330RoadB Glass_Asa_01_Prefab_Seq): TakeDamage_3 swaps it for a cracked one through Gate_0, TakeDamage_1 shuts Gate_0 and shatters
+// the cracked one. Actor.TakeDamage runs them in the order of the actor's GeneratedEvents (Engine.txt #645); we sent them in the scan's order,
+// _1 first, so on the other screen the gate was shut before _3 came. The events of one actor stand in the actor's order in our list too.
+void PortKismet::OrderDamage(std::vector<Entry>& events) {
+    EngineBridge& eb = EngineBridge::Get();
+    std::unordered_map<UObject*, std::vector<size_t>> of;
+    for (size_t i = 0; i < events.size(); ++i)
+        if (events[i].isDamage && !events[i].localOnly)
+            if (UObject* o = Field<UObject*>(events[i].evt, SeqEvent_Originator)) of[o].push_back(i);
+    for (auto& g : of) {
+        std::vector<size_t>& at = g.second;
+        if (at.size() < 2 || !eb.IsLiveObject(g.first) || eb.IsPendingKill(g.first) || !eb.IsA(g.first, "Actor")) continue;
+        auto& evs = Field<TArray<UObject*>>(g.first, Actor_GeneratedEvents);
+        if (!evs.Data || evs.Count < 2 || evs.Count > 256) continue;
+        std::vector<std::pair<int, size_t>> want;
+        for (size_t i : at) want.push_back({ static_cast<int>(std::find(evs.Data, evs.Data + evs.Count, events[i].evt) - evs.Data), i });
+        std::stable_sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        bool same = true;
+        for (size_t k = 0; k < at.size(); ++k) same = same && want[k].second == at[k];
+        if (same) continue;
+        std::vector<Entry> moved;
+        std::string names;
+        for (const auto& w : want) { moved.push_back(std::move(events[w.second])); names += (names.empty() ? "" : ", ") + eb.NameWithNumber(moved.back().evt); }
+        for (size_t k = 0; k < at.size(); ++k) events[at[k]] = std::move(moved[k]);
+        static int s_said = 0;
+        if (s_said++ < 40) Log("PortKismet: damage events of " + eb.FullPath(g.first, 12) + " go in the game's order: " + names);
+    }
+}
+#endif
+
 void PortKismet::ScanSlice() {
     EngineBridge& eb = EngineBridge::Get();
     TArray<UObject*>* objs = eb.GObjects();
@@ -367,6 +399,9 @@ void PortKismet::ScanSlice() {
         keep.reserve(m_events.size());
         for (auto& e : m_events) if (e.evt && Alive(e)) keep.push_back(std::move(e));
         m_events.swap(keep);
+#if ME_GAME == 2
+        OrderDamage(m_events);   // before the indexes below
+#endif
         m_byPtr.clear();
         m_byHash.clear();
         for (size_t i = 0; i < m_events.size(); ++i) { m_byPtr[m_events[i].evt] = i; m_byHash.emplace(m_events[i].hash, i); }
@@ -399,6 +434,7 @@ void PortKismet::ScanSlice() {
 #if ME_GAME == 2
         e.leaveWorld = eb.IsA(o, "SFXSeqEvt_LeaveWorld");   // v0.21.54
         e.leaveSeen = e.lastCount;
+        e.isDamage = eb.IsA(o, "SeqEvent_TakeDamage");   // v0.21.284
 #endif
         e.path = eb.FullPath(o, 12);
         // v0.21.32 (ME1, the 17 Nov session's C2: "the Quasar buttons don't work, trapping the client"): Flux's Quasar game takes its
@@ -1091,6 +1127,11 @@ void PortKismet::ClientApplyPending(double now, bool touchesOnly) {
                 // v0.21.340 (me1-qa 003980, END80's combat_SpawnMarauders): the host's spawner attaches its death event to each marauder it wakes, so
                 // no client has that copy; it only starts the host's next spawn (list, teleport, SetActive, AI), and WakeCopy wakes ours
                 if (path.find("SeqEvent_Death_AttachDup_") != std::string::npos) continue;
+                // v0.21.401 (me1-qa 004550): the host's dead body still collides; our copy of its event went with the pawn
+                if (path.find("SeqEvent_RigidBodyCollision_AttachDup_") != std::string::npos) {
+                    UObject* o = ObjectByPath(std::string(pd.pkt.originator));
+                    if (!o || !eb.IsLiveObject(o) || eb.IsPendingKill(o) || (eb.IsA(o, "Pawn") && eb.GetHealth(static_cast<APawn*>(o)) <= 0.0f)) continue;
+                }
 #endif
                 COOP_EXPECT_MSG(path.find("_AttachDup_") == std::string::npos, "D2.attachdup", "host event " + path + " (originator " + std::string(pd.pkt.originator) + ")");
                 continue;

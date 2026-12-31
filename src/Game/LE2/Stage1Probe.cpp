@@ -24,6 +24,10 @@
 #include "HeavyLE2.hpp"
 #include "HammerLE2.hpp"
 #include "ClientDeathLE2.hpp"
+#include "JokerWatchLE2.hpp"
+namespace ME3Coop { namespace PortGame { void AiFireProbe(const std::string& arg); void FlyHostProbe(const std::string& arg); void StormProbe(const std::string& arg); void MeleeProbe(); } }
+namespace ME3Coop { namespace PortGame { void AiFireProbe(const std::string& arg); void FlyHostProbe(const std::string& arg); void StormProbe(const std::string& arg); void MeleeTryProbe(const std::string& arg); } }
+namespace ME3Coop { namespace PortGame { void TurnWatchProbe(const std::string& arg); void TurnViewProbe(const std::string& arg); void PlayedLockProbe(const std::string& arg); } }   // v0.21.325 (EngineBridgeGame.cpp)
 #include "CoverLE2.hpp"
 #include "Network/NetManager.hpp"
 #include "PortRanks.hpp"
@@ -172,7 +176,8 @@ APawn* Stage1Probe::FindPawn(const std::string& tag) {
         return nullptr;
     }
     for (APawn* p : eb.CollectPawns())
-        if (Lower(eb.FNameToString(eb.TagOf(p))) == want || Lower(eb.NameWithNumber(p)) == want) return p;
+        if (want.find('.') != std::string::npos ? Lower(eb.FullPath(p, 6)) == want   // v0.21.288: a full path, as BioD_Nor_CR3.TheWorld.PersistentLevel.BioPawn_4
+                                                 : Lower(eb.FNameToString(eb.TagOf(p))) == want || Lower(eb.NameWithNumber(p)) == want) return p;
     return nullptr;
 }
 
@@ -2203,6 +2208,15 @@ void Stage1Probe::Run(const std::string& line) {
     }
     else if (cmd == "galaxy") Galaxy(arg);         // v0.19.149 (the galaxy map for every player, research)
     else if (cmd == "cover") { const size_t sp = arg.find(' '); CoverLE2::Probe(arg, sp == std::string::npos ? nullptr : FindPawn(arg.substr(sp + 1, arg.find(' ', sp + 1) == std::string::npos ? std::string::npos : arg.find(' ', sp + 1) - sp - 1))); }   // v0.19.175 (the user dd130618: other players' cover)
+    else if (cmd == "storm") PortGame::StormProbe(arg);   // v0.21.329: `<ms>`, with the forward key held
+    else if (cmd == "meleetry") PortGame::MeleeTryProbe(arg);   // v0.21.334: `add | cast [fake] | status`
+    else if (cmd == "melee") PortGame::MeleeProbe();      // v0.21.329
+    else if (cmd == "flyhost") PortGame::FlyHostProbe(arg);   // v0.21.328: `on | off`
+    else if (cmd == "aifire") PortGame::AiFireProbe(arg);   // v0.21.327: `skip | run`
+    else if (cmd == "turnview") PortGame::TurnViewProbe(arg);      // v0.21.326: `<degrees> [ms]`, the view only
+    else if (cmd == "playedlock") PortGame::PlayedLockProbe(arg);   // v0.21.326: `on | off`
+    else if (cmd == "turnwatch") PortGame::TurnWatchProbe(arg);   // v0.21.325: `on | off | status`
+    else if (cmd == "jokerwatch") JokerWatchLE2::Probe(arg);   // v0.21.285 (client): `on | off | status`
     else if (cmd == "selfdie") ClientDeathLE2::ProbeSelfDie(arg);   // v0.19.164 (the user 48da736d: a client's own death, the get-up test)
     else if (cmd == "heavy") Heavy(arg);           // v0.19.138 (heavy weapons for co-op players, research)
     else if (cmd == "pets") PetWatch(arg);         // v0.19.116 (O6 power pets, research)
@@ -2219,6 +2233,13 @@ void Stage1Probe::Run(const std::string& line) {
     else if (cmd == "sethp" || cmd == "setsh") SetPool(arg, cmd == "setsh");
     else if (cmd == "min1") Min1(arg);
     else if (cmd == "invulnerable") Invulnerable(arg);
+    else if (cmd == "joinsquad") {   // v0.21.334: `joinsquad <tag>`: this copy's pawn into this copy's squad (BioBaseSquad.AddMember)
+        APawn* p = arg.empty() ? nullptr : FindPawn(arg);
+        const int idx = p ? PortGame::RejoinSquad(p) : -1;
+        std::string who;
+        for (APawn* m : PortGame::SquadMembers()) who += (who.empty() ? "" : ", ") + EngineBridge::Get().NameWithNumber(m);
+        Log("Probe: joinsquad " + arg + ": " + (p ? EngineBridge::Get().NameWithNumber(p) + " AddMember -> " + std::to_string(idx) : std::string("no pawn with that tag here")) + "; the squad now: " + who);
+    }
     else if (cmd == "fragile") Fragile(arg);   // v0.21.224
     else if (cmd == "state") PawnState(arg);
     else if (cmd == "revive") Revive(arg);

@@ -54,6 +54,7 @@ private:
         bool candidateScene = false;
         double downSinceMs = 0;   // v0.21.274 (F4382-1): down while lent, with the host in no scene, since then
         bool afterScene = false;  // v0.21.272: the last use was a scene or the talk itself, so the return needs no long wait
+        double goneSinceMs = 0;   // v0.21.425 (ME1): lent, with no body to be found and the host in no scene, since then
         int32_t talkResRef = 0;   // v0.21.287: the host's hub talk this lend came from (0 none); kept until that talk ends
     };
     std::string StoryUseOf(APawn* pawn, bool withScene, bool* sceneOnly, bool detailed, std::string* ignored) const;

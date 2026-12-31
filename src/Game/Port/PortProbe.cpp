@@ -36,6 +36,8 @@
 #include "PortCensus.hpp"
 #include "PortRevive.hpp"
 #include "PortSave.hpp"
+#include "PortRejoin.hpp"
+#include "PortSolo.hpp"
 #include "PortSquad.hpp"
 #include "PortTalk.hpp"
 #include "PortWorld.hpp"
@@ -485,6 +487,14 @@ void PortProbe::RunTest(const std::string& arg) {
         PortScenes::Get().ProbeLateScene(std::min(20000.0, std::max(0.0, ms)), ms > 0 ? filter : std::string());
         return;
     }
+    if (what == "latetalk") {   // v0.21.412 (E249-1): client: a host talk's start is applied this much after its word (0 = normal), so our body is taken first
+        double ms = 0;
+        if (!(in >> ms)) ms = 0;
+        ms = std::min(20000.0, std::max(0.0, ms));
+        PortScenes::Get().ProbeLateTalk(ms);
+        Log("PortProbe: cooptest latetalk: " + std::to_string(static_cast<int>(ms)) + " ms (0 = normal)");
+        return;
+    }
     if (what == "settle" || what == "holdlate") {
         const bool settle = what == "settle";
         const double normal = settle ? 60.0 : 0.0;
@@ -694,6 +704,27 @@ void PortProbe::RunTest(const std::string& arg) {
         else PortScenes::Get().ProbeInjectStart(filter, input);
         return;
     }   // what the story does with each squad member now
+    if (what == "talkskip") {   // v0.21.396 (ME2 v0.21.318): n lines of our own running talk skipped in one tick; stops at a wheel with no reply queued ('reply <n>' first), a refusal or the end
+        int n = 1;
+        in >> n;
+        n = std::clamp(n, 1, 30);
+        std::string how;
+        int done = 0;
+        for (; done < n; ++done) {
+            PortGame::ConvState c;
+            if (!PortGame::ReadConversation(c) || !c.active || c.ended || !c.conv) { how += " no talk runs"; break; }
+            if (c.replies.size() >= 2 && c.selected < 0 && Field<int32_t>(c.conv, Sdk::Conversation_DelayedReplyChoice) < 0) { how += " a wheel at entry " + std::to_string(c.entry); break; }
+            Sdk::Parms::BoolReturn sk{ 0 };
+            const bool called = EngineBridge::Get().Call(c.conv, "SkipNode", "BioConversation", &sk);
+            how += " " + std::to_string(c.entry) + (!called ? " FAILED" : sk.ReturnValue ? " ok" : " refused");
+            if (!called || !sk.ReturnValue) break;
+        }
+        PortGame::ConvState c;
+        const bool runs = PortGame::ReadConversation(c) && c.active && !c.ended;
+        Log("Probe: cooptest talkskip " + std::to_string(n) + ": " + std::to_string(done) + " skipped (entry, answer:" + how + "); now " +
+            (runs ? "talk " + std::to_string(c.resRef) + " at entry " + std::to_string(c.entry) : std::string("no talk")));
+        return;
+    }
     if (what == "vote") {   // sim host: Player 2 votes for reply N (1-based, as the keys) on our open wheel
         int reply = 1;
         in >> reply;
@@ -741,6 +772,13 @@ void PortProbe::RunTest(const std::string& arg) {
         Log("PortProbe: cooptest wheel: SelectResponse on " + eb.NameWithNumber(mode) + (called ? " called" : " NOT found"));
         return;
     }
+#if ME_GAME == 1
+    if (what == "opening") {   // v0.21.405, host: "on|off"
+        std::string v; in >> v;
+        PortSave::Get().ProbeOpening(Lower(v) != "off");
+        return;
+    }
+#endif
     if (what == "cantsave") {   // v0.19.9 (D2), host: "on|off": saves for clients are refused as if the game said no
         std::string v; in >> v;
         PortSave::Get().ProbeCantSave(Lower(v) != "off");
@@ -1075,6 +1113,8 @@ void PortProbe::Run(const std::string& line) {
     else if (cmd == "coopwatch") { PortKismet::Get().SetWatch(Lower(arg) != "off"); Log("PortProbe: coopwatch " + std::string(Lower(arg) != "off" ? "on" : "off")); }
     else if (cmd == "coopplot") PortPlot::Get().ProbeInfo(arg);        // "[bool|int <index>]"
     else if (cmd == "cooptest") RunTest(arg);
+    else if (cmd == "rejoin") PortRejoin::Get().Probe(Lower(arg));   // D34: status|offer|press (client)
+    else if (cmd == "solo") PortSolo::Get().Probe(Lower(arg));   // on|off|pause|resume|here|down|getup on|getup off|status (host)
     else if (cmd == "cooptalk" && Lower(arg) == "endstale") PortTalk::Get().ProbeEndStale();   // v0.21.53
     else if (cmd == "help") {
         Log("PortProbe: co-op commands: host [port] [pw], join <ip> [port] [pw], leave, netstatus, sim host [n]|client [slot]|off, "

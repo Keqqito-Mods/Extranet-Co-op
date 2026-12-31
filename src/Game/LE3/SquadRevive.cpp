@@ -31,6 +31,7 @@
 #include "CombatSync.hpp"
 #include "CutsceneWatch.hpp"
 #include "BodyProbe.hpp"
+#include "SoloMode.hpp"
 
 namespace ME3Coop {
 
@@ -87,6 +88,8 @@ void SquadManager::KeepRagdollDown(APawn* shep, const char* who, double now) {
 void SquadManager::ResetReviveWorldPointers() {
     m_ragdollShepard = nullptr;
     m_ragdollPuppet = nullptr;
+    m_puppetFellMs = -1.0e9;
+    m_puppetNoRagdoll = false;
     m_hurtShepardCopy = nullptr;
     m_hurtCopies.clear();                        // v0.9.0
     m_unityPawn = nullptr;
@@ -126,7 +129,8 @@ void SquadManager::HostDownedTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* shep = HostShepardBody();             // v0.21.89: the gun's Driver while the host mans a mounted gun
     const bool armed = GameState::Get().Settings().hostRevive.load() && NetManager::Get().ConnectedClientCount() > 0 &&
-                       eb.InMission() && shep && shep != m_killedPawn;
+                       eb.InMission() && shep && shep != m_killedPawn &&
+                       !strstr(eb.Name(eb.ClassOf(shep)), "NonCombat");   // v0.21.224: Earth's opening is a mission without a fight
     if (m_min1Pawn && (m_min1Pawn != shep || !armed)) {
         if (std::find(m_pawns.begin(), m_pawns.end(), m_min1Pawn) != m_pawns.end()) eb.SetMin1Health(m_min1Pawn, false);
         m_min1Pawn = nullptr;
@@ -177,11 +181,11 @@ void SquadManager::HostDownedTick(double now) {
         if (h < 0.0f || (h > kDownedHealth && !m_forceDown)) return;
         // v0.21.134 (me3-qa 003559): under probe testgod a burst reached the 1-health floor before testgod's 250 ms refill,
         // so Shepard went down and bled out mid-recipe; testgod means no down (downhost still forces one)
-        if (!m_forceDown && BodyProbe::Get().TestGodOn()) {
+        if (!m_forceDown && (BodyProbe::Get().TestGodOn() || SoloMode::Get().On())) {
             const float maxH = eb.GetMaxHealth(shep);
             if (maxH > 0.0f) eb.SetHealth(shep, maxH);
             static int s_testGodLogs = 0;
-            if (s_testGodLogs++ < 10) Log("SquadManager: Shepard reached the 1-health floor under probe testgod; refilled, not downed");
+            if (s_testGodLogs++ < 10) Log("SquadManager: Shepard reached the 1-health floor under probe testgod or the solo test mode; refilled, not downed");
             return;
         }
         if (m_forceDown) { m_forceDown = false; eb.SetHealth(shep, 1.0f); Log("SquadManager: downhost probe: Shepard forced down"); }
@@ -241,6 +245,8 @@ void SquadManager::HostDownedTick(double now) {
         if (nearest < 0.0f || d < nearest) nearest = d;
     }
     m_reviverDistance = nearest;
+    // v0.21.275 (D35): a player who gets up by itself before the bleed-out ends can still help
+    if (!anyUp && SomebodyUpBefore(bleed > 0 ? m_downedSinceMs + bleed * 1000.0 : 0.0)) anyUp = true;
     // Everyone down: Shepard dies for real (the game reloads; clients follow the reload).
     if (anyUp) { m_allDownSinceMs = 0; return; }
     if (m_allDownSinceMs == 0) { m_allDownSinceMs = now; return; }
@@ -403,6 +409,8 @@ std::vector<APawn*> SquadManager::DownedSquadmates() {
 // Client
 // ---------------------------------------------------------------------------
 
+void SquadManager::NoteShepardCopyFell() { m_puppetFellMs = EngineBridge::NowMs(); }
+
 void SquadManager::ClientReviveTick(double now) {
     APawn* shep = PawnForSlot(0);
     const bool hostDown = m_hostVitals.downed != 0;
@@ -418,7 +426,14 @@ void SquadManager::ClientReviveTick(double now) {
     }
 
     // Downed pose of the host's Shepard on this machine.
-    const bool wantRagdoll = hostDown && shep && shep != m_possessed && GameState::Get().Settings().downedRagdoll.load();
+    // v0.21.246 (E4574-1): below the world a ragdoll falls on without end (z -256573 in 24 s, then the game froze); without it the
+    // host's transforms hold the copy, their last one too once they stop
+    const bool fell = now - m_puppetFellMs < 2000.0;
+    if (hostDown && fell && !m_puppetNoRagdoll) {
+        m_puppetNoRagdoll = true;
+        Log("SquadManager: our copy of the host's Shepard fell out of the world while he is down: no ragdoll, held at the host's place");
+    } else if (!hostDown && !fell) m_puppetNoRagdoll = false;
+    const bool wantRagdoll = hostDown && shep && shep != m_possessed && !m_puppetNoRagdoll && GameState::Get().Settings().downedRagdoll.load();
     if (wantRagdoll && m_ragdollPuppet != shep) {
         SetRagdoll(m_ragdollPuppet, nullptr, false, "Shepard's puppet");
         SetRagdoll(m_ragdollPuppet, shep, true, "Shepard's puppet");
@@ -510,13 +525,29 @@ static UObject* FindPowerOfClass(APawn* pawn, UClass* cls) {
     return nullptr;
 }
 
+// v0.21.248 (E173-1): the pawn is still in a Unity cast that is no new request. Taking the power away during it leaves the pawn in the
+// cast for good (RemovePower empties PowerCustomActions, CustomActionEnded finds nothing to stop). 5 s at most, then it is ended here.
+bool SquadManager::UnityOldCastRuns(APawn* pawn, UObject* power, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    const int id = Field<int>(power, PowerAction_PowerCustomActionID);
+    if (id == 0 || RunningPowerOf(pawn) != id) { m_unityOldCastMs = 0; return false; }
+    if (m_unityOldCastMs <= 0) m_unityOldCastMs = now;
+    if (now - m_unityOldCastMs < 5000.0) return true;
+    m_unityOldCastMs = 0;
+    Parms::NoParms np{};
+    const bool called = eb.Call(pawn, "EndCustomAction", "BioPawn", &np);
+    Log("SquadManager: " + eb.NameWithNumber(pawn) + "'s Unity cast still ran after 5 s: ended here (" +
+        (!called ? "EndCustomAction FAILED" : "custom action now " + std::to_string(Field<int>(pawn, BioPawn_CurrentCustomAction))) + ")");
+    return false;
+}
+
 void SquadManager::UpdateMedigel(double now) {
     EngineBridge& eb = EngineBridge::Get();
     // v0.9.0 (5.1): Unity also revives other players' downed squadmates (medi-gel only, as the base game).
-    if (HostShepardDead()) { DropMedigel("the host's Shepard died"); return; }   // v0.21.61: the host refuses every revive now
+    if (HostShepardDead()) { DropMedigel("the host's Shepard died", true); return; }   // v0.21.61: the host refuses every revive now
     const bool someoneDown = m_hostVitals.downed || OtherPlayerDown();
     const bool want = someoneDown && m_possessed && !m_myVitals.downed && GameState::Get().Settings().medigelRevive.load();
-    if (!want) { DropMedigel(someoneDown ? "can't revive now" : "nobody is down"); return; }
+    if (!want) { DropMedigel(someoneDown ? "can't revive now" : "nobody is down", true); return; }
     if (m_unityPawn && m_unityPawn != m_possessed) DropMedigel("pawn changed");
     // v0.18.4 (WORKLIST_2026-10-20d S1.1): a cached power object can be freed with its pawn's power list
     if (m_unityPower && !eb.IsLiveObject(m_unityPower)) DropMedigel("the Unity power is gone");
@@ -550,10 +581,22 @@ void SquadManager::UpdateMedigel(double now) {
         m_unityLastCooldown = 0.0f;
         m_unityLastFinished = Field<float>(power, CustomAction_LastFinishedTime);
         m_unityLastAction = RunningPowerOf(m_possessed);
+        m_unityOldCastMs = m_unityLastAction != 0 && m_unityLastAction == Field<int>(power, PowerAction_PowerCustomActionID) ? now : 0;   // v0.21.248
         Log("SquadManager: Unity (medi-gel) is on " + eb.NameWithNumber(m_possessed) + "'s power wheel" +
             (added ? " (added)" : " (it already had it)") + ", action id " + std::to_string(Field<int>(power, PowerAction_PowerCustomActionID)));
         GameState::Get().SetStatus(m_hostVitals.downed ? "Shepard is down! Use Unity (medi-gel) from your power wheel to revive him."
                                                        : "A squadmate is down! Use Unity (medi-gel) from your power wheel.");
+        return;
+    }
+
+    // v0.21.248 (E173-1): someone went down again during the last cast: its end is no new cast; afterwards Unity is ready as when given
+    if (m_unityOldCastMs > 0) {
+        if (UnityOldCastRuns(m_possessed, m_unityPower, now)) return;
+        Field<float>(m_unityPower, PowerAction_CurrentCooldownTime) = 0.0f;
+        m_unityLastCooldown = 0.0f;
+        m_unityLastFinished = Field<float>(m_unityPower, CustomAction_LastFinishedTime);
+        m_unityLastAction = RunningPowerOf(m_possessed);
+        Log("SquadManager: the last Unity cast is over and someone is down again: Unity is ready");
         return;
     }
 
@@ -587,12 +630,21 @@ void SquadManager::MirrorMedigel() {
     }
 }
 
-void SquadManager::DropMedigel(const char* why) {
+void SquadManager::DropMedigel(const char* why, bool letCastEnd) {
     if (!m_unityPower && !m_unityPawn) return;
     EngineBridge& eb = EngineBridge::Get();
     APawn* pawn = m_unityPawn;
     UObject* power = m_unityPower;
     const bool remove = m_unityAddedByUs;
+    if (remove && pawn && power && IsLivePawn(pawn) && eb.IsLiveObject(power) &&
+        std::find(m_pawns.begin(), m_pawns.end(), pawn) != m_pawns.end()) {   // v0.21.248 (E173-1)
+        if (letCastEnd) { if (UnityOldCastRuns(pawn, power, EngineBridge::NowMs())) return; }
+        else if (Field<int>(power, PowerAction_PowerCustomActionID) != 0 && RunningPowerOf(pawn) == Field<int>(power, PowerAction_PowerCustomActionID)) {
+            Parms::NoParms np{};
+            eb.Call(pawn, "EndCustomAction", "BioPawn", &np);
+        }
+    }
+    m_unityOldCastMs = 0;
     m_unityPawn = nullptr;
     m_unityPower = nullptr;
     m_unityAddedByUs = false;

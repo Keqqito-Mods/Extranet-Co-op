@@ -215,10 +215,13 @@ int NetManager::ConnectedClientCount() const {
 }
 
 uint32_t NetManager::RoundTripMs() const {
-    if (IsClient()) return m_transport.GetRoundTripTime(kSlotHost);
+    // v0.21.284 (ME2): netsim holds packets back before the transport measures them, so its delay is added: both ways, the other copy set alike
+    const NetTransport::Conditioning c = m_transport.GetConditioning();
+    const uint32_t simulated = 2 * c.latencyMs + c.jitterMs;
+    if (IsClient()) return m_transport.GetRoundTripTime(kSlotHost) + simulated;
     uint32_t worst = 0;
     for (uint8_t s = 1; s < kMaxPlayers; ++s) worst = std::max(worst, m_transport.GetRoundTripTime(s));
-    return worst;
+    return worst + simulated;
 }
 
 void NetManager::Pump() {

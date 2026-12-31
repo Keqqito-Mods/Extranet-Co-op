@@ -47,7 +47,18 @@ private:
     void ReadMap(UObject* table, size_t offset, std::unordered_map<int32_t, int32_t>& out);
     bool Confirm(UObject* table, uint8_t kind, int32_t index, int32_t value);
     void Flush(uint8_t kind, std::vector<PlotEntry>& entries, uint8_t toSlot);
+    // v0.21.249 (E172-1): host: changes found, not sent yet, so that the events and op starts that led to them go out first
+    struct OutChange { uint8_t kind; std::vector<PlotEntry> entries; double foundMs; };
+    std::vector<OutChange> m_outChanges;
+    void SendChanges(double now, bool all);
     void Apply(const PlotDeltaPacket& p);
+    // v0.21.274 (N5): the host's values that wait for our copy of its talk; place: the host's line when they came (-1: not taken yet)
+    struct LineHeld { PlotDeltaPacket pkt; double ms; int64_t place; bool told; };
+    std::vector<LineHeld> m_lineHeld;
+    uint64_t m_lineEpoch = 0;
+    int m_lineLogs = 0;
+    void LineHoldTick(double now, bool all);
+    void ApplyNow(const PlotDeltaPacket& p);
     void ApplyWords(const PlotBoolWordsPacket& p);
 
     // v0.21.150 (me3-qa 003805, Leviathan's dive): the host's run-once gate (REF_Save_Actions) sets its plot bool as it runs; when that
@@ -58,6 +69,14 @@ private:
     bool m_gateHoldOn = true;                      // v0.21.151: PlotSync.cpp kGateHoldDefault
     uint64_t m_gateEpoch = 0;
     bool HoldForGate(int32_t index);
+    // v0.21.247 (E172-1): host bools that came while the host's start of a talk still waited here, in their order
+    struct TalkHeld { int32_t index; int32_t value; double sinceMs; };
+    std::vector<TalkHeld> m_talkHeld;
+    double m_talkWaitSeenMs = 0;                   // such a start last waited then
+    uint64_t m_talkEpoch = 0;
+    int m_talkHoldLogs = 0;
+    bool HoldForTalk(int32_t index, int32_t value);
+    void TalkTick(double now);
     void GateTick(double now);
 
     // Host baseline (re-taken on every new world).

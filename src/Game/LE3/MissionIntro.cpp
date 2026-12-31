@@ -16,6 +16,8 @@
 #include "SaveSync.hpp"
 #include "SquadManager.hpp"
 #include "WorldSync.hpp"
+#include "StateNet.hpp"
+#include "StuckWatch.hpp"
 
 
 namespace ME3Coop {
@@ -93,6 +95,7 @@ void MissionIntro::Tick() {
     ArrivalHoldTick(now);                      // v0.21.203 (S4): after HostIntroTick (it clears the line) and WorldSync's pause release
     ClientIntroTick(now);
     LoadoutTick(now);                          // v0.18.3 (P9): after ClientIntroTick (it resets the cover each tick)
+    InMapTick(now);                            // v0.21.250 (E188-1)
     if (eb.WorldEpoch() != m_epoch) { m_epoch = eb.WorldEpoch(); m_seenGui = nullptr; }
     // Only while a menu is up (GameMode_GUI): a full GObjects pass costs a few ms, too much every 2 s in play.
     if (now < m_nextCheckMs || eb.InMission() || !eb.InGame() || eb.CurrentGameMode() != 9) return;
@@ -375,6 +378,8 @@ void MissionIntro::OnSessionEnded() {
     m_line.clear();
     m_loadoutWatchUntilMs = m_loadoutClosedMs = 0;   // v0.18.3 (P9)
     m_loadoutGui = m_loadoutOp = nullptr;
+    m_inMap = InMap::None;                           // v0.21.250
+    m_inMapGui = nullptr;
 }
 
 // v0.18.2: the henchmen with their in-party and outfit plot labels (the outfit label from the first SelectAppearances
@@ -475,7 +480,7 @@ bool MissionIntro::OnFinalizeParty(UObject* gui, Parms::FinalizeParty& p) {
             "] until every player is at squad selection (" + who + "); the confirm box was answered with Cancel");
         return true;
     }
-    if (net.IsClient() && m_client != ClientState::Idle) {
+    if (net.IsClient() && (m_client != ClientState::Idle || (m_inMap == InMap::Selection && !m_inMapLeft))) {   // v0.21.250: in a map too
         p.bAPressed = 0;
         Log("MissionIntro: our own squad confirm was refused (the host picks the squad for the intro)");
         GameState::Get().SetStatus("The host picks the squad; yours follows it when the host launches.");
@@ -485,7 +490,7 @@ bool MissionIntro::OnFinalizeParty(UObject* gui, Parms::FinalizeParty& p) {
 
 bool MissionIntro::OnSelectAppearance(UObject* gui, const Parms::ExSelectAppearance& p) {
     (void)gui;
-    if (!NetManager::Get().IsClient() || m_client == ClientState::Idle) return true;
+    if (!NetManager::Get().IsClient() || (m_client == ClientState::Idle && (m_inMap != InMap::Selection || m_inMapLeft))) return true;
     const double now = EngineBridge::NowMs();
     if (now - m_refuseNoteMs > 3000.0) {
         m_refuseNoteMs = now;
@@ -899,10 +904,164 @@ void MissionIntro::ArmLoadoutWatch(double now, double forMs, const char* why) {
     Log(std::string("MissionIntro: watching for the weapon loadout screen (") + why + ", " + std::to_string(static_cast<int>(forMs / 1000.0)) + " s)");
 }
 
+// ===========================================================================
+// v0.21.250 (E188-1, me3-qa 000188): a squad selection inside a map. Our own Kismet opens the same three screens as the host's
+// (REF_SelectAndLoadHenchmen: selection, SFXSeqAct_LaunchWeaponSelection, SFXSeqAct_ShowCharacterRecordGUI), each a latent op that waits
+// until its screen closes. The host's picks reach us as plot bools; ours only have to close, not before the host's.
+// ===========================================================================
+UObject* MissionIntro::FindOpenScreen(const char* cls, const char* cls2) {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* a = eb.FindClass(cls);
+    UClass* b = cls2 ? eb.FindClass(cls2) : nullptr;
+    if (!objs || !objs->Data || (!a && !b)) return nullptr;
+    std::vector<UObject*> found;                 // the scripts run after the pass (ClassScan's rule)
+    ClassScan isA(a), isB(b);
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (o && ((a && isA.Is(o)) || (b && isB.Is(o))) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) found.push_back(o);
+    }
+    for (UObject* o : found) {
+        Parms::BoolReturn open{ 0 };
+        if (eb.IsLiveObject(o) && !eb.IsPendingKill(o) && eb.Call(o, "IsOpen", "SFXGUIMovie", &open) && open.ReturnValue) return o;
+    }
+    return nullptr;
+}
+
+void MissionIntro::EndInMap(const char* why) {
+    if (m_inMap == InMap::None) return;
+    Log(std::string("MissionIntro: the squad selection in this map is over here (") + why + ")");
+    m_inMap = InMap::None;
+    m_inMapGui = nullptr;
+    if (m_client == ClientState::Idle) m_line.clear();
+}
+
+// v0.21.252 (E188-1, me3-qa 000191): the sequence's own loading movie stays up when its chain ends early here
+void MissionIntro::InMapMovieTick(double now) {
+    if (now < m_inMapMovieNextMs || m_inMapMovieTries >= 3) return;
+    m_inMapMovieNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* engine = eb.SfxEngine();
+    UObject* lmm = engine ? Field<UObject*>(engine, SFXEngine_LoadMovieManager) : nullptr;
+    Parms::BoolReturn playing{ 0 };
+    if (!lmm || !eb.IsLiveObject(lmm) || !eb.IsA(lmm, "SFXLoadMovieManager") ||
+        !eb.Call(lmm, "IsLoadingMoviePlaying", "SFXLoadMovieManager", &playing) || !playing.ReturnValue) {
+        if (m_inMapMovieMs > 0) Log("MissionIntro: the loading movie ended after " + std::to_string(static_cast<int>(now - m_inMapMovieMs)) + " ms");
+        m_inMapMovieMs = 0;
+        return;
+    }
+    if (m_inMapMovieMs <= 0) { m_inMapMovieMs = now; Log("MissionIntro: a loading movie plays in the squad selection of this map"); }
+    // the chain stops its movie before it opens the loadout (000192: the loadout opened and the picture stayed): past that nothing needs it
+    if (!eb.StreamingPendingLevel().empty()) return;
+    if (m_inMapPastLoad ? now - m_inMapMovieMs < 1500.0 : now - m_inMapMovieMs < 6000.0 || now - m_hostMenuMs < 6000.0) return;
+    ++m_inMapMovieTries;
+    Parms::StopLoadingMovie p{ 0, 0 };
+    const bool called = eb.Call(lmm, "StopLoadingMovie", "SFXLoadMovieManager", &p);
+    Log("MissionIntro: the loading movie still plays " + std::to_string(static_cast<int>((now - m_inMapMovieMs) / 1000.0)) +
+        " s on, " + (m_inMapPastLoad ? "our loadout has opened" : "the host is past his menus") + " and no level of ours is pending; StopLoadingMovie " + (called ? "called" : "FAILED") + " (returned " +
+        std::to_string(p.ReturnValue ? 1 : 0) + ", try " + std::to_string(m_inMapMovieTries) + ")");
+    m_inMapMovieNextMs = now + 2000.0;
+}
+
+void MissionIntro::InMapTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!NetManager::Get().IsClient() || m_client != ClientState::Idle || !eb.InGame() || !eb.InMission() ||
+        (m_inMap != InMap::None && eb.WorldEpoch() != m_inMapEpoch)) {
+        EndInMap("a new world, or no mission");
+        return;
+    }
+    int32_t host[3] = { 0, 0, 0 };
+    if (StateNet::PeerValue(kSlotHost, "mode.player1", StateNet::Field::Mode, host) && (host[0] == static_cast<int32_t>(StuckWatch::Kind::Menu) || host[0] == static_cast<int32_t>(StuckWatch::Kind::Loading))) m_hostMenuMs = now;   // v0.21.252: a load too
+    // v0.21.252 (me3-qa 000192: our loadout closed 4.9 s before the host's): a scene's cinematic flag hides the menu in mode.player1
+    if (StateNet::PeerValue(kSlotHost, "gui.player1", StateNet::Field::Mode, host) && host[0] == 9) m_hostMenuMs = now;
+    const bool gui = eb.CurrentGameMode() == 9;
+    if (m_inMap == InMap::None) {
+        if (!gui || now < m_inMapNextMs) return;
+        m_inMapNextMs = now + 1000.0;
+        UObject* o = FindOpenScreen("SFXGUI_TeamSelect");
+        if (!o) return;
+        m_inMap = InMap::Selection;
+        m_inMapEpoch = eb.WorldEpoch();
+        m_inMapGui = o;
+        m_inMapSinceMs = m_inMapGuiMs = now;
+        m_inMapHostOn = m_inMapLeft = false;
+        m_inMapMovieMs = m_inMapMovieNextMs = 0;     // v0.21.252
+        m_inMapMovieTries = 0;
+        m_inMapPastLoad = false;
+        m_inMapTries = 0;
+        m_inMapTryMs = 0;
+        m_loadoutGui = m_loadoutOp = nullptr;    // LoadoutTick stands back
+        m_loadoutClosedMs = 0;
+        Log("MissionIntro: a squad selection opened in " + eb.MapName() + " (" + eb.NameWithNumber(o) + "); the host picks, ours is covered until his closes");
+    }
+    if (m_inMap == InMap::After) InMapMovieTick(now);   // v0.21.252
+    // The screen we watch: still open?
+    if (m_inMapGui) {
+        Parms::BoolReturn open{ 0 };
+        const bool live = eb.IsLiveObject(m_inMapGui) && !eb.IsPendingKill(m_inMapGui) && eb.IsA(m_inMapGui, "SFXGUIMovie");
+        if (!live || !eb.Call(m_inMapGui, "IsOpen", "SFXGUIMovie", &open) || !open.ReturnValue) {
+            const bool record = live && eb.IsA(m_inMapGui, "SFXGUI_SquadRecord");
+            Log(std::string("MissionIntro: our ") + (m_inMap == InMap::Selection ? "squad selection" : record ? "squad record" : "weapon loadout") + " closed after " +
+                std::to_string(static_cast<int>(now - m_inMapGuiMs)) + " ms" + (m_inMapTries ? "" : " (not by us)"));
+            m_inMapGui = nullptr;
+            m_inMap = InMap::After;
+            m_inMapSinceMs = now;
+            m_inMapNextMs = now + 250.0;
+            m_inMapTries = 0;
+            m_inMapTryMs = 0;
+            m_inMapLeft = false;
+            if (record) { EndInMap("the squad record closed"); return; }
+        }
+    }
+    if (!m_inMapGui) {                           // after the selection: the loadout, then the record
+        m_line.clear();
+        if (now - std::max(m_inMapSinceMs, m_hostMenuMs) > 60000.0) { EndInMap("no other screen in 60 s"); return; }   // v0.21.252: from the host's last menu
+        if (!gui || now < m_inMapNextMs) return;
+        m_inMapNextMs = now + 1000.0;
+        m_inMapGui = FindOpenScreen("SFXGUI_WeaponSelection", "SFXGUI_SquadRecord");
+        if (!m_inMapGui) return;
+        m_inMapPastLoad = true;                  // v0.21.252
+        Log("MissionIntro: our " + eb.NameWithNumber(m_inMapGui) + " opened");
+        m_inMapGuiMs = now;
+    }
+    if (m_inMapLeft) { m_line.clear(); return; }
+    m_cover = true;
+    bool close = false;
+    const char* fn = "ExitScreen";
+    const char* cls = "SFXGUI_TeamSelect";
+    if (m_inMap == InMap::Selection) {
+        const bool on = WorldSync::Get().StreamStateOn("stream_henchselect");
+        m_inMapHostOn = m_inMapHostOn || on;
+        close = !on && (m_inMapHostOn || now - m_inMapGuiMs > 3000.0);
+        m_line = "The host picks the squad...";
+    } else {
+        const bool record = eb.IsA(m_inMapGui, "SFXGUI_SquadRecord");
+        // the host's own screen can open some seconds after ours: a loadout stays 4 s at least; then until he has been in no menu for 1.5 s
+        close = now - m_inMapGuiMs > (record ? 1000.0 : 4000.0) && now - m_hostMenuMs > 1500.0 &&
+                (record || (Field<uint32_t>(m_inMapGui, WeaponSelection_Flags40C) & WeaponSelection_bLoadoutLoaded) != 0);
+        fn = record ? "ExShutdownRecord" : "Exit";
+        cls = record ? "SFXGUI_SquadRecord" : "SFXGUI_WeaponSelection";
+        m_line = "Waiting for the host's menus (your squadmate's gear and points: Squad in the overlay)...";
+    }
+    if (!close || now < m_inMapTryMs) return;
+    if (m_inMapTries >= 4) {
+        m_inMapLeft = true;
+        m_cover = false;
+        m_line.clear();
+        Log(std::string("MissionIntro: ") + cls + " didn't close after 4 calls; left to the player");
+        return;
+    }
+    ++m_inMapTries;
+    m_inMapTryMs = now + 2000.0;
+    const bool called = eb.Call(m_inMapGui, fn, cls, nullptr);
+    Log(std::string("MissionIntro: the host is past it: ") + cls + "." + fn + (called ? " called" : " FAILED") + " (try " + std::to_string(m_inMapTries) + ")");
+}
+
 void MissionIntro::LoadoutTick(double now) {
     NetManager& net = NetManager::Get();
     EngineBridge& eb = EngineBridge::Get();
     if (!net.IsClient()) { m_loadoutWatchUntilMs = 0; m_loadoutGui = m_loadoutOp = nullptr; m_loadoutClosedMs = 0; return; }
+    if (m_inMap != InMap::None) return;          // v0.21.250: InMapTick has the screens
     // v0.18.34 (WORKLIST_2026-10-31 H2, a client crash 0.3 s after arriving on Tuchanka through the launch): the weapon
     // screen closed, and in the 1 s wait below the map changed; m_loadoutOp's address then held another object (its
     // "ParentSequence" read 1.0f). IsLiveObject passes a reused address, so the pointers go with their world, and the op

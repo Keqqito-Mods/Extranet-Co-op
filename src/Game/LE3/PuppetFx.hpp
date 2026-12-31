@@ -37,10 +37,17 @@ public:
     void ProbeLookAt(const std::string& args);         // "<tag> [still|restore]": log (or change) its head look-at module (v0.10.0)
     void ProbeCover(const std::string& args);          // "<tag> <type 0-2|off> [action] [seconds 5]": hold a cover pose, then restore (v0.10.1)
     void ProbeCoverInfo(const std::string& args);      // "<tag> [seconds 10]": log its cover state and cover anim nodes when they change (v0.10.2)
+    double LastOwnShotMs() const { return m_lastSendMs; }   // v0.21.275 (D34)
 
 private:
     PuppetFx() = default;
     void HandleShot(uint8_t fromSlot, const ShotFiredPacket& p);
+    // v0.21.233 (C2): the enemy one of our shots landed at (within 100 units) and where on it; a received shot on our own copy of its target
+    APawn* ShotTarget(const APawn* shooter, const FVector& hit);
+    FVector ShownHit(const ShotFiredPacket& p);
+    uint32_t m_ownTargetId = 0;
+    FVector m_ownRel;
+    int m_shotsMoved = 0, m_shotsNoTarget = 0, m_shotsTooFar = 0;
     bool PlayShot(APawn* pawn, const FVector& hit, const char* why);
     void BeamTo(APawn* pawn, UObject* weapon, const FVector& hit);   // v0.21.11 (A3): a replayed flamethrower/beam reaches the hit
     int m_beamLogs = 0;
@@ -55,6 +62,10 @@ private:
     struct QuietGun { APawn* pawn = nullptr; double lastMs = 0; };
     std::unordered_map<UObject*, QuietGun> m_quietGuns;
     void QuietGunsTick(double now);
+    void HiddenGunFxTick(double now);        // v0.21.230 (E4506-1)
+    double m_gunFxNextMs = 0;
+    UObject* m_gunFxEnded = nullptr;
+    int m_gunFxLogs = 0;
     int m_reloadLogs = 0;
     bool m_guardOff = false;           // probe copyguard off: no QuietWeapon at all
     APawn* m_jamPawn = nullptr;        // probe copyjam
@@ -133,7 +144,7 @@ private:
     uint64_t m_coverSlotsEpoch = ~0ull;
     double m_coverSlotsBuiltMs = 0;
     double m_coverRetryMs[kMaxPlayers] = {};
-    int m_coverLogs = 0;
+    int m_coverLogs = 0, m_coverSpanLogs = 0;    // v0.21.233: between two slots
     int m_unarmedCoverLogs = 0;                  // v0.18.0
     void BuildCoverSlots();
     bool EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const char* why);

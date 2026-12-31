@@ -407,7 +407,7 @@ bool BuildInjectPacket(const std::string& line, InjectSpec& out, std::string& er
         // v0.17.0 (protocol 430): the host started a cutscene matinee or a conversation op (host -> sim client).
         KismetOpStartPacket p{};
         const int kind = a.Int("kind", 1);
-        p.kind = kind == 2 ? KismetOpKind::Conversation : kind == 3 ? KismetOpKind::Op : KismetOpKind::Matinee;
+        p.kind = kind == 2 ? KismetOpKind::Conversation : kind == 3 ? KismetOpKind::Op : kind == 5 ? KismetOpKind::EnemyLoop : KismetOpKind::Matinee;
         p.inputIndex = static_cast<uint8_t>(a.Int("input", kOpInputUnknown));   // v0.18.0 (protocol 431)
         p.hostActivateCount = a.Int("count", 1);
         const std::string path = a.Str("path", "");

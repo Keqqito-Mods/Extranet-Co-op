@@ -12,6 +12,8 @@
 #include "GameState.hpp"
 #include "Gamepad.hpp"
 #include "PortGame.hpp"
+#include "PortSelfUp.hpp"
+#include "PortSolo.hpp"
 #include "PortSquad.hpp"
 
 namespace ME3Coop {
@@ -127,14 +129,18 @@ void PortRevive::HostTick(double now) {
         // The floor holds him at 1 where he would have died: that is down. ME2 regenerates from wherever health is (row
         // C2), so a tick may already read a little above 1: up to 1% of his maximum counts.
         const float maxH = eb.GetMaxHealth(shep);
-        if (h >= 0 && maxH > 1.0f && h <= std::max(1.01f, maxH * 0.01f) && !eb.IsDead(shep)) GoDown("a lethal hit");
+        if (h >= 0 && maxH > 1.0f && h <= std::max(1.01f, maxH * 0.01f) && !eb.IsDead(shep)) {
+            if (PortSolo::Get().On()) eb.SetHealth(shep, maxH);   // the solo test mode: nobody is there to be revived
+            else GoDown("a lethal hit");
+        }
         m_lastHealth = h;
         return;
     }
     if (h > 1.01f) eb.SetHealth(shep, 1.0f);                // no regeneration while down
     const int bleed = GameState::Get().Settings().bleedOutSeconds.load();
     if (bleed > 0 && now >= m_deadlineMs) { Die("nobody revived him in time"); return; }
-    if (!AnyHelperUp()) { Die("every co-op player is down too"); return; }
+    // PortSelfUp (the user, 30 Dec): with the host down too, a player gets up by themselves after 15 s and can still help
+    if (!AnyHelperUp() && !PortSelfUp::Get().SomebodyUpBefore(m_deadlineMs) && now - m_downSinceMs > 250.0) { Die("every co-op player is down too"); return; }
     if (PortGame::SquadMedigel() < 1.0f && PortGame::SquadMedigel() >= 0) {
         if (m_noMedigelSinceMs <= 0) { m_noMedigelSinceMs = now; Log("PortRevive: the squad has no medi-gel left; Shepard can't be revived"); }
         if (now - m_noMedigelSinceMs >= kNoMedigelGraceMs) { Die("the squad has no medi-gel"); return; }

@@ -28,6 +28,9 @@
 #include "PortBorrow.hpp"
 #include "PortPlot.hpp"
 #include "PortProbe.hpp"
+#include "PortRejoin.hpp"
+#include "PortSelfUp.hpp"
+#include "PortSolo.hpp"
 #include "PortRanks.hpp"
 #include "PortRegen.hpp"
 #include "PortHelm.hpp"
@@ -140,7 +143,9 @@ void Tick() {
     s_modulesAt = lap.at;
     PortSquad::Get().Tick(); lap("PortSquad");
     PortBorrow::Get().Tick(); lap("PortBorrow");              // after the squad: lends decided on this frame's claims
+    PortSelfUp::Get().Tick(); lap("PortSelfUp");             // before the revive: a player who goes down while the host is down is known there (E323-1)
     PortRevive::Get().Tick(); lap("PortRevive");
+    PortSolo::Get().Tick(); lap("PortSolo");                 // after the squad, the lends and the revive
     PortRegen::Get().Tick(); lap("PortRegen");               // v0.19.10: after the squad (its claims and possession are this frame's)
     PortWorld::Get().Tick(); lap("PortWorld");
     PortHelm::Get().Tick(); lap("PortHelm");                // v0.19.152
@@ -159,6 +164,7 @@ void Tick() {
     PortReact::Get().Tick(); lap("PortReact");              // v0.20.23
     PortCastFx::Get().Tick(); lap("PortCastFx");             // v0.19.16: other players' casts (fake casts on copies)
     PortFx::Get().Tick(); lap("PortFx");                  // after the combat mirror: the puppets it replays on are indexed
+    PortRejoin::Get().Tick(); lap("PortRejoin");          // D34
     PortKismet::Get().Tick(); lap("PortKismet");
     PortScenes::Get().Tick(); lap("PortScenes");             // after the Kismet mirror: a mirrored event may have run an op already
 #if ME_GAME == 1
@@ -254,6 +260,9 @@ void OnSessionEnded() {
     PortRanks::Get().OnSessionEnded();
     PortScenes::Get().OnSessionEnded();
     PortCensus::Get().OnSessionEnded();
+    PortRejoin::Get().OnSessionEnded();
+    PortSolo::Get().OnSessionEnded();
+    PortSelfUp::Get().OnSessionEnded();
     PortRevive::Get().OnSessionEnded();
     PortRegen::Get().OnSessionEnded();     // before the squad lets its pawns go
     PortHelm::Get().OnSessionEnded();      // v0.19.152: our galaxy uses back
@@ -283,6 +292,9 @@ void FillHandshakeResponse(HandshakeResponsePacket& resp) {
     EngineBridge& eb = EngineBridge::Get();
     if (eb.InGame() && eb.MapName() != "None") CopyToField(resp.currentMissionMap, eb.MapName());
     HostSaveInfo info = PortSave::Get().GetHostSaveInfo();
+#if ME_GAME == 1
+    if (!info.fromEngine && !info.lastKnown) info.valid = false;   // v0.21.422 (RUNT2 000399): the newest file on disk isn't where we are
+#endif
     if (info.valid) {
         CopyToField(resp.saveCareerFolder, info.career);
         CopyToField(resp.saveFileName, info.file);
@@ -367,6 +379,8 @@ void FillSnapshot(GameSnapshot& s) {
     PortBorrow::Get().FillSnapshot(s);
     PortRanks::Get().FillSnapshot(s);
     PortRevive::Get().FillSnapshot(s);
+    PortRejoin::Get().FillSnapshot(s);
+    PortSelfUp::Get().FillSnapshot(s);
     PortKismet::Get().FillSnapshot(s);     // v0.19.12 (Track 3 item 3): the hub-use prompt / request line
     PortIntro::Get().FillSnapshot(s);      // v0.19.13 (Track 3 item 4): the squad selection hold / cover
     if (!PortWorld::Get().HostOnGalaxyMap()) s.hostGalaxy.clear();   // v0.19.147 (the user 11 Nov ~16:25): where the host is on it
@@ -377,6 +391,24 @@ void FillSnapshot(GameSnapshot& s) {
     PortHelm::Get().FillSnapshot(s);       // v0.19.152: a client at the helm: its box (after the host's line above)
     if (!s_noticeText.empty() && EngineBridge::NowMs() < s_noticeUntilMs) { s.noticeTitle = s_noticeTitle; s.noticeText = s_noticeText; s.noticeFrac = -1.0f; }
     else { s.noticeText.clear(); s_noticeText.clear(); }
+#if ME_GAME == 1 || ME_GAME == 2   // ME2 from v0.21.306
+    // v0.21.406 (me1-qa RUNT 004579; ME3's v0.21.146): in the session and waiting for the host's save at the main menu: one box for the whole wait
+    static std::string s_waitLogged;
+    std::string wait;
+    if (NetManager::Get().IsClient() && NetManager::Get().IsHandshaken() && s.noticeText.empty() && PortSave::Get().AwaitingHostSave()) {   // v0.21.407 (E4582-1): not InGame(): ME1's menu has a player pawn; the map says it
+        std::string map = EngineBridge::Get().MapName();
+        for (char& c : map) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        const uint8_t where = PortSave::Get().HostWhere();
+        if (map == "entrymenu")
+            wait = where == HostMenuWhere::MainMenu ? "You're in the session. The host is at the main menu; you join once the host is in a game."
+                 : where == HostMenuWhere::CharacterCreation ? "You're in the session. The host is creating a character; you join once the game starts."
+                 : PortSquad::Get().HostPlaysJoker() ? "You're in the session. The host is playing Joker in the Collectors' attack; you join when that is over."   // ME2 v0.21.316
+                 : where == HostMenuWhere::CantSaveHere ? "You're in the session. The host's game can't save right now (a film, a conversation or a fight); you join as soon as it can."
+                 : "You're in the session. Waiting for the host's save...";
+    }
+    if (!wait.empty()) { s.noticeTitle = "Extranet Co-op"; s.noticeText = wait; s.noticeFrac = -2.0f; }
+    if (wait != s_waitLogged) { s_waitLogged = wait; Log("PortLayer: the main menu's wait box: " + (wait.empty() ? std::string("gone") : wait)); }
+#endif
     s.screenCoverTitle = s_coverTitle; s.screenCoverText = s_coverText;   // v0.21.124 (ME1 H5)
     if (!s.hubPrompt.empty()) s.hostGalaxy.clear();   // v0.20.129 (ME1 QA 001207): the host's prompt (e.g. a pilot's landing) isn't drawn over the galaxy box
 }

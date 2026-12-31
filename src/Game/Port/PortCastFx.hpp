@@ -49,6 +49,8 @@ public:
     // v0.21.237 (ME2): the death power (the mech's explosion) our copy of a host enemy is about to cast as it dies: its impacts are
     // swallowed as any fake's. `power` is the BioPower; the caller sets its no-damage flag, the fake's end takes it off.
     void TrackDeathPower(APawn* copy, UObject* script, UObject* power, const std::string& name, bool swallow) { Track(copy, script, power, name, nullptr, swallow); }
+    // v0.21.335 (ME2): a co-op player's melee shown on a copy here: the swing only, its impact swallowed
+    bool PlayMelee(APawn* copy, const std::string& power, AActor* target, const std::string& who) { return Play(copy, power, target, false, true, who); }
     struct Stats { uint32_t sent = 0, played = 0, refused = 0, impactsSwallowed = 0, unappliesSwallowed = 0; };
     Stats GetStats() const { return m_stats; }
 

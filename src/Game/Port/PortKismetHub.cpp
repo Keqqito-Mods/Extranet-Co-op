@@ -47,6 +47,7 @@
 #include "PortGame.hpp"
 #include "PortTalk.hpp"
 #include "PortScenes.hpp"
+#include "PortSolo.hpp"
 #include "PortSquad.hpp"
 
 namespace ME3Coop {
@@ -1022,6 +1023,7 @@ void PortKismet::HubHostTick(double now) {
     if (!NetManager::Get().IsSlotReady(m_hubPrompt.slot) && !NetManager::Get().IsSimulated()) { HubAnswer(false, "the player left"); return; }
     if (accPressed) { HubAnswer(true, KeyName(c.keyHubAccept.load()).c_str()); return; }
     if (decPressed) { HubAnswer(false, KeyName(c.keyHubDecline.load()).c_str()); return; }
+    if (PortSolo::Get().On() && now - m_hubPrompt.startMs >= 1000.0) { HubAnswer(true, "solo test mode: the request is accepted by itself"); return; }
     if (now - m_hubPrompt.startMs > m_hubPrompt.holdMs) {
         const HubPromptState pr = m_hubPrompt;
         m_hubPrompt = HubPromptState{};

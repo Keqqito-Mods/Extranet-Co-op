@@ -71,6 +71,7 @@ APawn* ExtraEnemies::SpawnCopy(UObject* archetype, UClass* cls, const FVector& o
     if (!pawn) { if (how) *how = "Actor.Spawn returned None at " + tried; return nullptr; }
     if (!eb.ControllerOf(pawn)) eb.Call(pawn, "SpawnDefaultController", "Pawn", nullptr);
     AController* c = eb.ControllerOf(pawn);
+    if (m_noSquad && NetManager::Get().IsClient()) squad = nullptr;   // v0.21.275, probe
     bool joined = false;
     if (squad && !eb.IsPendingKill(squad)) {
         Parms::SquadAddMember m{ pawn, 1u, -1 };
@@ -155,6 +156,11 @@ APawn* ExtraEnemies::SpawnStandIn(const std::string& archetypePath, const FVecto
     UObject* arch = FindArchetype(archetypePath);
     if (!arch) { if (how) *how = "archetype " + archetypePath + " not loaded here"; return nullptr; }
     return SpawnCopy(arch, EngineBridge::Get().ClassOf(arch), at, yaw, squad, how);
+}
+
+void ExtraEnemies::ProbeStandInSquad(const std::string& args) {
+    m_noSquad = args == "off";
+    Log(std::string("ExtraEnemies: standinsquad: stand-ins made from now on ") + (m_noSquad ? "join no squad" : "join their squad as usual"));
 }
 
 void ExtraEnemies::ProbeSpawn(const std::string& args) {

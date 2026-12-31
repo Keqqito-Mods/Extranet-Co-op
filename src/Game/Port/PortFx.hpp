@@ -50,6 +50,8 @@ public:
     void OnSessionEnded();
     // v0.19.115 (O6): the host's vitals show our squadmate lost `drop` (health + shields): its hit feedback here
     void OnOwnHit(APawn* own, float drop);
+    double LastEnemyFireMs() const { return m_enemyFireMs; }   // client: the host's last word of an enemy's shot (PortRejoin)
+    double LastOwnShotMs() const { return m_lastSendMs; }
 
 private:
     PortFx() = default;
@@ -69,6 +71,7 @@ private:
     void NoteOwnTarget(APawn* shooter);   // C2 (ME1 528, ME2 522)
     uint32_t m_ownTargetId = 0;           // who that hit landed at (net id, 0 = nobody)
     FVector m_ownRel{};                   // and where, relative to it
+    double m_enemyFireMs = 0;
     double m_lastSendMs = 0, m_lastEnemyMs = 0;
     uint64_t m_epoch = 0;
     std::unordered_map<uint32_t, int32_t> m_enemyCounts;   // host: enemy id -> ShotCount at the last check

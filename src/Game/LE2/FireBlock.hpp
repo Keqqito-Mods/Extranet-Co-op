@@ -13,9 +13,11 @@ namespace ME3Coop {
 namespace FireBlockLE2 {
 inline std::atomic<UFunction*> g_bioPawnTick{ nullptr };   // BioPawn.Tick
 inline std::atomic<UObject*> g_pawn{ nullptr };            // the pawn whose BioPawn.Tick is dropped (nullptr: none)
+inline std::atomic<UObject*> g_down{ nullptr };            // v0.21.330 (ME3 v0.21.165): our own squadmate while it is down
 inline bool Drop(const UObject* object, const UFunction* function) {
     const UObject* p = g_pawn.load(std::memory_order_relaxed);
-    return p && object == p && function == g_bioPawnTick.load(std::memory_order_relaxed);
+    const UObject* d = g_down.load(std::memory_order_relaxed);
+    return object && (object == p || object == d) && function == g_bioPawnTick.load(std::memory_order_relaxed);
 }
 void Tick();   // PortGameLE2 (game thread): decides the pawn every tick
 } // namespace FireBlockLE2

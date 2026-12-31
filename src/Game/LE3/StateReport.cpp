@@ -135,7 +135,8 @@ void StateReport::ReportOne(const Target& t) {
     // v0.21.24 (me3-qa 001881: player0 weapon host none / client rifle through the arrival scenes and the Grunt talk, converged
     // as the talk ended): scenes and conversations hold or drop weapons on each screen's own Kismet; not compared then, and
     // no weapon is one value (0, "none") on both sides
-    if (WorldSync::Get().LocalCinematic() || WorldSync::Get().LocalConversationRunning() || CutsceneWatch::LocalSceneRunning()) return;
+    // v0.21.235 (U28-1): that was a fault of ours (the client drew Shepard's weapon again in every scene): Shepard's is compared in scenes again
+    if (n != "player0" && (WorldSync::Get().LocalCinematic() || WorldSync::Get().LocalConversationRunning() || CutsceneWatch::LocalSceneRunning())) return;
     const std::string weapon = eb.WeaponClassName(p);
     if (weapon.empty()) StateNet::Report(n, StateNet::Field::Weapon, 0);
     else StateNet::ReportText(n, StateNet::Field::Weapon, weapon);
@@ -145,6 +146,9 @@ void StateReport::ObserveStuck() {
     using StuckWatch::Kind;
     EngineBridge& eb = EngineBridge::Get();
     APawn* me = eb.PlayerPawn();
+    // v0.21.252 (E188-1): the host's plain game mode (9 = a menu, also while a scene's cinematic mode is on); only he reports the name, so
+    // it is never compared. MissionIntro::InMapTick reads it
+    if (NetManager::Get().IsHost() && eb.InGame()) StateNet::Report("gui.player1", StateNet::Field::Mode, eb.CurrentGameMode());
     // v0.21.26 (me3-qa 001902: "STUCK loading for 57 s" through the client's intro: the chapter save's reload, the squad screen,
     // the covered loadout wait): our own mission intro is a screen of the launch, not a stuck player
     // v0.21.27 (me3-qa 001919: "STUCK menu for 20 s (our mission intro ...; host: cinematic)": a menu while the host is in a scene
@@ -158,7 +162,7 @@ void StateReport::ObserveStuck() {
         return;
     }
     if (!eb.InGame() || !me || !eb.WorldSettled()) { StuckWatch::Observe(Kind::Loading, 0, eb.InGame() ? "world settling" : "no world or pawn"); return; }
-    if (eb.IsLiveObject(me) && eb.IsDownOrDead(me)) { StuckWatch::Observe(Kind::Dead, 0, ""); return; }
+    if (eb.IsLiveObject(me) && (eb.IsDownOrDead(me) || SquadManager::Get().DownHere())) { StuckWatch::Observe(Kind::Dead, 0, ""); return; }
     const int mode = eb.CurrentGameMode();   // EGameModes: 0 Default, 3/4/5 wheels, 7 Conversation, 8 Cinematic, 9 GUI, 11-13 galaxy
     if (UObject* conv = WorldSync::Get().LocalTalk()) {
         UObject* data = Field<UObject*>(conv, ConvController_ConvData);

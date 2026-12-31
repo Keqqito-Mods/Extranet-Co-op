@@ -219,6 +219,7 @@ void RecipeSteps::Goto(const std::vector<GoLeg>& legs, float radius, double seco
     if (legs.empty()) { Log("GOTO FAILED: no target"); return; }
     if (!eb.PlayerPawn() || !eb.PC()) { Log("GOTO FAILED " + all + ": no pawn or controller"); return; }
     m_going = true;
+    m_goFollow = false;
     m_goLegs = legs;
     m_goLeg = 0;
     m_goAll = all;
@@ -234,6 +235,173 @@ void RecipeSteps::StopGoto(const char* why) {
     m_going = false;
     ReleaseInput();
     Log("GOTO STOPPED " + m_goAll + " after " + Secs(EngineBridge::NowMs() - m_goStartMs) + " s (" + why + ")");
+}
+
+// ---- goto follow (v0.21.223, me3-qa's Earth plan: the walk behind Anderson, a stunt actor the scenes move) ------------------------
+void RecipeSteps::Follow(UObject* target, const std::string& label, float distance, double seconds, Finder find) {
+    GoLeg leg;
+    leg.target = target;
+    leg.label = label;
+    Goto({leg}, distance >= 60.0f ? distance : 250.0f, seconds > 0 ? seconds : 600.0);
+    if (!m_going) return;
+    m_goFollow = true;
+    m_goViaTried = true;   // the search for a reachable node only once we are stuck
+    m_folNear = m_folHeld = m_folLost = false;
+    m_folFind = find;
+    m_folFindMs = 0;
+    m_folLogs = 0;
+}
+
+bool RecipeSteps::FollowTick(double now, APawn* me) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto note = [&](const std::string& s) { if (++m_folLogs <= 60) Log(s); };
+    if (now >= m_goUntilMs) {
+        m_going = false;
+        ReleaseInput();
+        Log("GOTO TIMEOUT follow " + m_goLabel + " after " + Secs(now - m_goStartMs) + " s at " + Vec(eb.Location(me)));
+        return false;
+    }
+    if (!m_goTarget || !eb.IsLiveObject(m_goTarget) || eb.IsPendingKill(m_goTarget)) {
+        m_goTarget = nullptr;
+        m_goVia = nullptr;
+        m_goRoute.clear();
+        if (!m_folLost) { m_folLost = true; ReleaseInput(); note("RecipeSteps: follow " + m_goLabel + ": the target is gone; looking for it again"); }
+        m_goProgressMs = now;
+        if (now < m_folFindMs) return false;
+        m_folFindMs = now + 2000.0;
+        m_goTarget = m_folFind ? m_folFind(m_goLabel, nullptr) : nullptr;
+        if (!m_goTarget) return false;
+        m_folLost = m_folNear = false;
+        m_goNextPathMs = 0;
+        note("RecipeSteps: follow " + m_goLabel + ": found again: " + eb.FullPath(m_goTarget));
+    }
+    if (WorldSync::Get().LocalCinematic()) {   // a scene has us: no steering, no progress asked
+        if (!m_folHeld) { m_folHeld = true; ReleaseInput(); note("RecipeSteps: follow " + m_goLabel + ": holding (cinematic mode)"); }
+        m_goProgressMs = now;
+        return false;
+    }
+    if (m_folHeld) { m_folHeld = false; m_goNextPathMs = 0; note("RecipeSteps: follow " + m_goLabel + ": walking again"); }
+    const FVector at = eb.Location(me), goal = eb.Location(static_cast<AActor*>(m_goTarget));
+    const float left = (goal - at).Size2D();
+    if (left <= (m_folNear ? m_goRadius * 1.4f : m_goRadius) && std::fabs(goal.Z - at.Z) < 300.0f) {
+        if (!m_folNear) {
+            m_folNear = true;
+            m_goVia = nullptr;
+            m_goRoute.clear();
+            ReleaseInput();
+            char line[200];
+            snprintf(line, sizeof(line), "FOLLOW NEAR %s after %s s: %.0f units from it at %s", m_goLabel.c_str(), Secs(now - m_goStartMs).c_str(), left, Vec(at).c_str());
+            note(line);
+        }
+        m_goProgressMs = now;
+        return false;
+    }
+    if (m_folNear) { m_folNear = false; m_goNextPathMs = 0; m_goProgressAt = at; m_goProgressMs = now; }
+    if ((at - m_goProgressAt).Size() < kBlockedUnits && now - m_goProgressMs > kBlockedMs) {
+        char line[240];
+        snprintf(line, sizeof(line), "FOLLOW STUCK %s after %s s: no progress for %.0f s at %s, %.0f units left; trying on", m_goLabel.c_str(),
+                 Secs(now - m_goStartMs).c_str(), kBlockedMs / 1000.0, Vec(at).c_str(), left);
+        note(line);
+        m_goProgressMs = now;
+        m_goVia = nullptr;
+        m_goRoute.clear();
+        m_goViaTried = false;
+        m_goNextPathMs = 0;
+    }
+    return true;
+}
+
+// ---- newgame, charcreate (v0.21.223) -----------------------------------------------------------------------------------
+// What SFXGUI_MainMenu_RTT.StartNewGameInternal does (SFXGame.txt #30716). The menu asks CheckCareersMaxedOut and CheckLogin before; we don't.
+void RecipeSteps::NewGame(const std::string& args) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    UObject* engine = eb.SfxEngine();
+    if (NetManager::Get().IsClient()) { Log("NEWGAME FAILED: on a client"); return; }
+    if (Lower(eb.MapName()) != "entrymenu" || eb.AtTitleScreen()) { Log("NEWGAME FAILED: not at the main menu (map " + eb.MapName() + (eb.AtTitleScreen() ? ", title screen" : "") + ")"); return; }
+    if (!wi || !engine || !eb.IsA(wi, "BioWorldInfo")) { Log("NEWGAME FAILED: no world or engine"); return; }
+    Field<uint32_t>(engine, SFXEngine_FlagsDEC) &= ~SFXEngine_bNewPlayer;
+    Parms::RequestStartNewGame p{};
+    p.bFemale = Lower(args).rfind("f", 0) == 0 ? 1 : 0;
+    const bool female = p.bFemale != 0;
+    const bool ok = eb.Call(wi, "RequestStartNewGame", "BioWorldInfo", &p);
+    Log(ok ? std::string("NEWGAME ASKED (") + (female ? "female" : "male") + "); character creation (BioP_Char) should load now" : std::string("NEWGAME FAILED: RequestStartNewGame didn't run"));
+}
+
+void RecipeSteps::CharCreate(const std::string& args) {
+    std::istringstream in(args);
+    std::string kind, cls;
+    int type = 1, bonus = 0;
+    in >> kind >> cls >> type >> bonus;
+    if (Lower(kind) != "iconic") { Log("CHARCREATE FAILED: 'charcreate iconic [class] [gametype 0-2] [bonus]' expected"); return; }
+    if (NetManager::Get().IsClient()) { Log("CHARCREATE FAILED: on a client"); return; }
+    if (args.find_last_not_of(" ") != std::string::npos && in.fail() && !in.eof()) { Log("CHARCREATE FAILED: numbers expected after the class"); return; }
+    if (type < 0 || type > 2 || bonus < 0) { Log("CHARCREATE FAILED: gametype 0-2 and a bonus index from 0 expected"); return; }
+    m_ccClass = Lower(cls);
+    m_ccGameType = type;
+    m_ccBonus = bonus;
+    m_ccHandler = nullptr;
+    m_ccSeenMs = m_ccLookMs = 0;
+    m_ccUntilMs = EngineBridge::NowMs() + 90000.0;
+    Log("RecipeSteps: charcreate: waiting for the character screen (90 s at most)");
+}
+
+void RecipeSteps::TickCharCreate(double now) {
+    if (m_ccUntilMs <= 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (now >= m_ccUntilMs) { m_ccUntilMs = 0; Log("CHARCREATE FAILED: no character screen ready after 90 s (map " + eb.MapName() + ")"); return; }
+    if (now < m_ccLookMs) return;
+    m_ccLookMs = now + 1000.0;
+    UObject* found = nullptr;
+    UClass* cls = eb.FindClass("BioSFHandler_NewCharacter");
+    TArray<UObject*>* objs = eb.GObjects();
+    for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (o && eb.IsA(o, cls) && !eb.IsPendingKill(o) && strncmp(eb.Name(o), "Default__", 9) != 0) found = o;
+    }
+    if (found != m_ccHandler) {
+        m_ccHandler = found;
+        m_ccSeenMs = now;
+        if (found) Log("RecipeSteps: charcreate: the screen is " + eb.NameWithNumber(found) + " (map " + eb.MapName() + ")");
+    }
+    if (!found || now - m_ccSeenMs < 5000.0) return;
+    const bool frontEnd = Field<UObject*>(found, NewCharacter_BioMorphFrontEnd) != nullptr;
+    if (!frontEnd && now - m_ccSeenMs < 25000.0) return;   // its face editor still loads
+    m_ccUntilMs = 0;
+    auto& classes = Field<TArray<UObject*>>(found, NewCharacter_lstSpawnableClasses);
+    const int32_t before = Field<int32_t>(found, NewCharacter_nDefaultClass);
+    int32_t pick = m_ccClass.empty() ? before : -1;
+    std::string list;
+    for (int32_t i = 0; classes.Data && i < classes.Count && i < 16; ++i) {
+        UObject* c = classes.Data[i];
+        const std::string name = c && eb.IsLiveObject(c) ? eb.Name(c) : "none";
+        list += (i ? " " : "") + std::to_string(i) + ":" + name;
+        if (pick < 0 && name != "none" && Lower(name).find(m_ccClass) != std::string::npos) pick = i;
+    }
+    if (pick < 0 || pick >= classes.Count || !classes.Data || !classes.Data[pick]) { Log("CHARCREATE FAILED: no class '" + m_ccClass + "' in [" + list + "]"); return; }
+    const int32_t talents = Field<TArrayRaw>(found, NewCharacter_UnlockedBonusTalents).Count;
+    Log("RecipeSteps: charcreate: classes [" + list + "], picking " + std::to_string(pick) + "; " + std::to_string(talents) + " bonus powers unlocked, asking for " +
+        std::to_string(m_ccBonus) + "; game type " + std::to_string(m_ccGameType) + (frontEnd ? "" : "; no face editor object"));
+    // lstArguments as the screen sends them: [1] the bonus power's index, [2] the game type. The strings outlive the call.
+    static wchar_t s_text[3][12];
+    static FStringRaw s_args[3];
+    const int values[3] = { 0, m_ccBonus, m_ccGameType };
+    for (int i = 0; i < 3; ++i) {
+        swprintf(s_text[i], 12, L"%d", values[i]);
+        const int32_t len = static_cast<int32_t>(wcslen(s_text[i])) + 1;
+        s_args[i] = { s_text[i], len, len };
+    }
+    Field<int32_t>(found, NewCharacter_nDefaultClass) = pick;
+    Parms::NewCharacterHandleEvent p{};
+    p.nCommand = 3;
+    p.lstArguments = { s_args, 3, 3 };
+    const bool ok = eb.Call(found, "HandleEvent", "BioSFHandler_NewCharacter", &p);
+    if (eb.IsLiveObject(found) && eb.IsA(found, "BioSFHandler_NewCharacter")) Field<int32_t>(found, NewCharacter_nDefaultClass) = before;
+    if (!ok) { Log("CHARCREATE FAILED: HandleEvent didn't run"); return; }
+    UObject* engine = eb.SfxEngine();
+    UObject* made = engine ? Field<UObject*>(engine, SFXEngine_ProgressPlayer + PlayerInfoEx_CharacterClass) : nullptr;
+    Log("CHARCREATE DONE: the new player's class is " + std::string(made && eb.IsLiveObject(made) ? eb.Name(made) : "none") +
+        "; a new career was asked for (its folder comes with the first save); next the game asks about the comic: No goes straight to Biop_ProEar, Yes to BioP_DHME2");
 }
 
 // v0.21.25 (me3-qa 001886: no path from the KroGru landing to the camp's factory, its level loaded but not visible, so the walk went
@@ -319,6 +487,7 @@ void RecipeSteps::TickGoto(double now) {
     UObject* pc = eb.PC();
     if (eb.WorldEpoch() != m_goEpoch) { m_going = false; Log("GOTO STOPPED " + m_goAll + " (a new world)"); return; }
     if (!me || !pc) { m_going = false; Log("GOTO STOPPED " + m_goAll + " (no pawn or controller)"); return; }
+    if (m_goFollow && !FollowTick(now, me)) return;   // v0.21.223
     if (m_goTarget && !eb.IsLiveObject(m_goTarget)) { m_going = false; ReleaseInput(); Log("GOTO STOPPED " + m_goAll + " (the target " + m_goLabel + " is gone)"); return; }
     if (m_goVia && !eb.IsLiveObject(m_goVia)) m_goVia = nullptr;
     const FVector at = eb.Location(me);
@@ -956,13 +1125,14 @@ void RecipeSteps::TickCover(double now) {
 }
 
 void RecipeSteps::Tick() {
-    if (!m_waiting && !m_going && !m_shooting && !m_wheelStep && !m_coverStep && m_aimUntilMs <= 0) return;   // v0.21.212: aim (004408)
+    if (!m_waiting && !m_going && !m_shooting && !m_wheelStep && !m_coverStep && m_aimUntilMs <= 0 && m_ccUntilMs <= 0) return;   // v0.21.212: aim (004408)
     const double now = EngineBridge::NowMs();
     TickWait(now);
     TickGoto(now);
     TickShoot(now);
     TickWheel(now);
     TickCover(now);
+    TickCharCreate(now);
 }
 
 } // namespace ME3Coop

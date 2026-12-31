@@ -233,13 +233,41 @@ void PuppetFx::NoteShotEnd(ShotEnd kind, const APawn* shooter, const FVector& hi
     else ++c.elsewhere;
 }
 
+APawn* PuppetFx::ShotTarget(const APawn* shooter, const FVector& hit) {
+    if (hit.SizeSquared() < 1.0f) return nullptr;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* best = nullptr;
+    float bestD = 100.0f;
+    for (APawn* t : eb.CollectPawns()) {
+        if (t == shooter || (Field<uint32_t>(t, Actor_Flags25C) & Actor_bHidden) || SquadManager::Get().IsPartyPawn(t) || eb.IsDownOrDead(t)) continue;
+        const FVector d = hit - eb.Location(t);
+        if (std::fabs(d.Z) <= 130.0f && d.Size2D() < bestD) { bestD = d.Size2D(); best = t; }
+    }
+    return best;
+}
+
+FVector PuppetFx::ShownHit(const ShotFiredPacket& p) {
+    const FVector world(p.hitX, p.hitY, p.hitZ);
+    if (!p.targetNetID || std::abs(p.relX) > kShotRelMax || std::abs(p.relY) > kShotRelMax || std::abs(p.relZ) > kShotRelMax) return world;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* t = CombatSync::Get().PawnByNetId(p.targetNetID);
+    if (!t || !eb.IsLiveObject(t) || eb.IsPendingKill(t) || SquadManager::Get().IsPartyPawn(t)) { ++m_shotsNoTarget; return world; }
+    const FVector on = eb.Location(t) + FVector(p.relX, p.relY, p.relZ);
+    if ((on - world).SizeSquared() > 600.0f * 600.0f) { ++m_shotsTooFar; return world; }
+    ++m_shotsMoved;
+    return on;
+}
+
 void PuppetFx::ShotEndTick(double now) {
     static const char* const kNames[ShotEndKinds] = { "enemies' shots as sent", "enemies' shots as shown here", "our shots as sent", "other players' shots as shown here" };
     for (int k = 0; k < ShotEndKinds; ++k) {
         EndCounts& c = m_shotEnds[k];
         if (c.firstMs <= 0 || (now - c.lastMs < 10000.0 && now - c.firstMs < 60000.0)) continue;
         Log(std::string("PuppetFx: shot ends, ") + kNames[k] + ": " + std::to_string(c.at) + " at a target (within 60), " + std::to_string(c.beside) +
-            " beside one (60 to 250), " + std::to_string(c.elsewhere) + " elsewhere");
+            " beside one (60 to 250), " + std::to_string(c.elsewhere) + " elsewhere" +
+            (k != PlayerShown ? std::string() : "; " + std::to_string(m_shotsMoved) + " put on our copy of their target, " + std::to_string(m_shotsNoTarget) +
+             " whose target isn't here, " + std::to_string(m_shotsTooFar) + " whose target stands over 600 units off here"));
+        if (k == PlayerShown) m_shotsMoved = m_shotsNoTarget = m_shotsTooFar = 0;
         c = EndCounts{};
     }
 }
@@ -278,7 +306,7 @@ void PuppetFx::HandleShot(uint8_t fromSlot, const ShotFiredPacket& in) {
     m_lastBurstMs = nowMs;
     Queue& q = m_queue[p.playerIndex];
     q.shots = std::min(q.shots + static_cast<int>(std::min<uint8_t>(p.shots, 32)), 64);
-    q.hit = FVector(p.hitX, p.hitY, p.hitZ);
+    q.hit = EngineBridge::Get().InMission() ? ShownHit(p) : FVector(p.hitX, p.hitY, p.hitZ);   // v0.21.233 (C2)
     if (EngineBridge::Get().InMission()) NoteShotEnd(PlayerShown, SquadManager::Get().PawnForSlot(p.playerIndex), q.hit);   // v0.21.206
 }
 
@@ -301,6 +329,7 @@ void PuppetFx::Tick() {
         m_quietGuns.clear();                    // v0.21.215: the old world's weapons are gone
         m_quietLogs = 0;
         m_reloadLogs = 0;
+        m_gunFxEnded = nullptr;                 // v0.21.230
         m_jamPawn = nullptr;
         m_replayMs.clear();
         m_shepWatch = nullptr;
@@ -310,6 +339,7 @@ void PuppetFx::Tick() {
     }
     const double now = EngineBridge::NowMs();
     SuppressTick(now, false);
+    HiddenGunFxTick(now);
     QuietGunsTick(now);
     JamTick(now);
     ShotEndTick(now);   // v0.21.206
@@ -325,6 +355,9 @@ void PuppetFx::Tick() {
             const int delta = count - m_lastShotCount;
             m_pendingShots += delta;
             m_lastHit = Field<FVector>(me, Pawn_FlashLocation);
+            APawn* t = net.IsActive() && eb.InMission() ? ShotTarget(me, m_lastHit) : nullptr;   // v0.21.233 (C2)
+            m_ownTargetId = t ? CombatSync::Get().NetIdOf(t) : 0;
+            m_ownRel = t ? m_lastHit - eb.Location(t) : FVector();
             if (m_shotWatch) {
                 char line[160];
                 snprintf(line, sizeof(line), "PuppetFx: shotwatch +%d (ShotCount %d, FlashLocation %.0f, %.0f, %.0f, FlashCount %u)", delta, count,
@@ -341,6 +374,8 @@ void PuppetFx::Tick() {
             p.playerIndex = net.MySlot();
             p.shots = static_cast<uint8_t>(std::min(m_pendingShots, 32));
             p.hitX = m_lastHit.X; p.hitY = m_lastHit.Y; p.hitZ = m_lastHit.Z;
+            p.targetNetID = m_ownTargetId;
+            p.relX = static_cast<int16_t>(m_ownRel.X); p.relY = static_cast<int16_t>(m_ownRel.Y); p.relZ = static_cast<int16_t>(m_ownRel.Z);
             if (net.IsHost()) net.Broadcast(CH_COMBAT, p, false);
             else net.SendToHost(CH_COMBAT, p, false);
             if (net.ConnectedClientCount() > 0 || net.IsClient()) NoteShotEnd(PlayerSent, me, m_lastHit);   // v0.21.206
@@ -669,6 +704,25 @@ void PuppetFx::QuietWeapon(APawn* pawn) {
     }
 }
 
+// v0.21.230 (E4506-1): the Adas rifle's electric effect ran on at the hand of our copy of Shepard while a talk hid the rifle itself
+void PuppetFx::HiddenGunFxTick(double now) {
+    if (now < m_gunFxNextMs || !NetManager::Get().IsClient()) return;
+    m_gunFxNextMs = now + 500.0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* shep = SquadManager::Get().HostShepardPuppet();
+    if (!shep || !eb.IsLiveObject(shep) || eb.IsPendingKill(shep) || !eb.IsA(shep, "SFXPawn")) return;
+    UObject* w = Field<UObject*>(shep, Pawn_Weapon);
+    if (!w || !eb.IsLiveObject(w) || eb.IsPendingKill(w) || eb.Name(eb.ClassOf(w)) != std::string("SFXWeapon_AssaultRifle_Quarian")) return;
+    UObject* mesh = Field<UObject*>(w, Weapon_Mesh);
+    const bool hidden = (Field<uint32_t>(w, Actor_Flags25C) & Actor_bHidden) != 0 ||
+                        (mesh && eb.IsLiveObject(mesh) && (Field<uint32_t>(mesh, PrimComp_HiddenFlags) & PrimComp_bHidden));
+    if (!hidden) { m_gunFxEnded = nullptr; return; }
+    const bool ok = eb.Call(w, "EndWeaponCrust", "SFXWeapon_AssaultRifle_Quarian", nullptr);   // does nothing when it isn't on
+    if (m_gunFxEnded == w) return;
+    m_gunFxEnded = w;
+    if (m_gunFxLogs++ < 20) Log("PuppetFx: " + eb.NameWithNumber(w) + " of the host's Shepard is hidden: its electric effect " + (ok ? "is off too" : "could not be ended"));
+}
+
 void PuppetFx::QuietGunsTick(double now) {
     if (m_quietGuns.empty()) return;
     EngineBridge& eb = EngineBridge::Get();
@@ -961,6 +1015,7 @@ void PuppetFx::ProbeLookAt(const std::string& args) {
 // Cover through a CoverLink slot (v0.10.3)
 // ---------------------------------------------------------------------------
 static constexpr float kCoverSlotReach = 150.0f;   // a slot this close to the copy is "where the player is in cover"
+static constexpr float kCoverSpanReach = 100.0f;   // v0.21.233: with none, the wall between two slots, this far beside their line
 
 // Every slot of every CoverLink in this world (WorldInfo.CoverList), rebuilt per world and at most every
 // 10 s (streaming levels add links).
@@ -1025,6 +1080,22 @@ const PuppetFx::CoverSlotRef* PuppetFx::NearestCoverSlot(APawn* pawn, uint8_t ty
         if (d2 >= dist || (type && CoverTypeAt(i, at) != type)) continue;
         dist = d2; best = &r;
     }
+    if (best) return best;
+    // v0.21.233 (E4517-1): the middle of a long wall. The left slot stands for the span (SetCoverInfoFromLocation goes from it to the next)
+    dist = kCoverSpanReach;
+    for (size_t i = 0; i + 1 < m_coverSlots.size(); ++i) {
+        const CoverSlotRef& l = m_coverSlots[i];
+        const CoverSlotRef& r = m_coverSlots[i + 1];
+        if (l.link != r.link || r.slot != l.slot + 1) continue;
+        const FVector span = r.at - l.at, to = at - l.at;
+        const float len2 = span.X * span.X + span.Y * span.Y;
+        if (len2 < 1.0f) continue;
+        const float pct = (to.X * span.X + to.Y * span.Y) / len2;
+        if (pct <= 0.0f || pct >= 1.0f || std::fabs(to.Z - span.Z * pct) > 120.0f) continue;
+        const float side = std::fabs(to.X * span.Y - to.Y * span.X) / std::sqrt(len2);
+        if (side >= dist || (type && CoverTypeAt(i, at) != type)) continue;
+        dist = side; best = &l;
+    }
     return best;
 }
 
@@ -1038,7 +1109,7 @@ bool PuppetFx::EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const cha
         SetCover(pawn, type, action);   // the v0.10.0 fallback: the bytes only (the pose may not change)
         if (m_coverLogs < 12) {
             ++m_coverLogs;
-            Log("PuppetFx: " + eb.NameWithNumber(pawn) + " (" + why + "): no cover slot within " + std::to_string(static_cast<int>(kCoverSlotReach)) +
+            Log("PuppetFx: " + eb.NameWithNumber(pawn) + " (" + why + "): no cover slot or wall between two within " + std::to_string(static_cast<int>(kCoverSlotReach)) +
                 " units; set CoverType " + std::to_string(type) + " only");
         }
         return false;
@@ -1051,9 +1122,10 @@ bool PuppetFx::EnterCoverAt(APawn* pawn, uint8_t type, uint8_t action, const cha
     eb.Call(best->link, "Claim", "CoverLink", &c);
     Parms::BoolReturn in{};
     eb.Call(pawn, "IsInCover", "BioPawn", &in);
-    if (m_coverLogs < 12) {
+    const bool between = (best->at - eb.Location(pawn)).Size2D() >= kCoverSlotReach;   // v0.21.233
+    if (m_coverLogs < 12 || (between && m_coverSpanLogs++ < 12)) {
         ++m_coverLogs;
-        Log("PuppetFx: " + eb.NameWithNumber(pawn) + " (" + why + ") enters cover at " + eb.NameWithNumber(best->link) + " slot " +
+        Log("PuppetFx: " + eb.NameWithNumber(pawn) + " (" + why + ") enters cover " + (between ? "between two slots, from " : "at ") + eb.NameWithNumber(best->link) + " slot " +
             std::to_string(best->slot) + " (" + std::to_string(static_cast<int>(bestD)) + " units away, the slot's type " + std::to_string(best->type) +
             ", asked " + std::to_string(type) + "): CoverType " +
             std::to_string(Field<uint8_t>(pawn, BioPawn_CoverType)) + ", Claim " + (c.ReturnValue ? "ok" : "refused") +

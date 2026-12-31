@@ -4,7 +4,8 @@
 //   holds them (SFXInventoryManager.GetResource; on a client its own hidden Shepard, never the squadmate it plays: 001858 read
 //   minerals 0 off the helm from the squadmate's inventory; in a Hammerhead its driver's, v0.21.55/56). Every 2 s.
 // * "stream.<package>" (Custom, a = should load + 2 * should show, b = shown): each streaming level of the world, lower case. The
-//   henchmen's own levels (BioH_*) are left out: a client keeps its squadmate's level loaded for itself (PortGame::HoldLevelLE2).
+//   henchmen's own levels (BioH_*) are left out: a client keeps its squadmate's level loaded for itself (PortGame::HoldLevelLE2);
+//   v0.21.293: only by a client, the host tells its own (a client that watches Joker shows them as the host does).
 //   Every 3 s, at most 200 levels.
 // * "obj.<package>.<name>" (v0.21.69, D2: a barrel shot on one screen, destroyed on every screen?): each destructible placeable
 //   (a BioArtPlaceable whose type has a destroyed state; barrels, crates, consoles that break), lower case: Present a = 1 while
@@ -122,7 +123,7 @@ void ReportStreaming() {
         if (!ls || !eb.IsLiveObject(ls)) continue;
         std::string pkg = eb.FNameToString(Field<FNameRaw>(ls, LevelStreaming_PackageName));
         for (char& c : pkg) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-        if (pkg.empty() || pkg.rfind("bioh_", 0) == 0) continue;
+        if (pkg.empty() || (pkg.rfind("bioh_", 0) == 0 && NetManager::Get().IsClient())) continue;   // v0.21.293: the host tells its own (JokerWatchLE2)
         const uint32_t f = Field<uint32_t>(ls, LevelStreaming_Flags);
         const int32_t should = ((f & LevelStreaming_bShouldBeLoaded) ? 1 : 0) + ((f & LevelStreaming_bShouldBeVisible) ? 2 : 0);
         StateNet::Report("stream." + pkg, StateNet::Field::Custom, should, (f & LevelStreaming_bIsVisible) ? 1 : 0);

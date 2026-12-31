@@ -280,6 +280,12 @@ void HostFootOut(uint8_t slot) {
     Field<FVector>(t, Actor_Velocity) = FVector(0, 0, 0);
     Parms::SetPhysics ph{ Physics_Walking, {} };
     eb.Call(t, "SetPhysics", "Actor", &ph);
+    // v0.21.419 (E4687-1, RUNT 004687: Wrex on foot beside the host's Mako took no damage): getting in switched his damage and the enemies' aim at
+    // him off (BioVehicleBase.AttachDriver, SFXGame.txt #24673); on again as its DetachDriver does. The count never goes below 0 (exe 0xbab930), and
+    // SquadEnter detaches everybody before it attaches them (0xb4e4a0), so the way back in and the host's own exit stay right.
+    if (UObject* tb = Field<UObject*>(t, BioPawn_Behavior); tb && eb.IsLiveObject(tb) && eb.IsA(tb, "BioActorBehavior"))
+        Field<uint32_t>(tb, Behavior_Flags274) &= ~(Behavior_bTargetable | Behavior_bTargetableOverride);
+    PortGame::SetNoDamage(t, false);
     Note("Player " + std::to_string(slot + 1) + " stays on foot: " + eb.NameWithNumber(t) + " out of the Mako" + (sl.ReturnValue ? "" : " (SetLocation refused)"));
 }
 // v0.21.41: the squad back into our Mako (BioVehicleBehaviorBase.SquadEnter with the driver's squad, QA's Q4)

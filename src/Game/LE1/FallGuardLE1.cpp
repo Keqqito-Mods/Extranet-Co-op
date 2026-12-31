@@ -1,6 +1,7 @@
 // v0.20.133: see FallGuardLE1.hpp. Dump references (E:\ME LE 1 Dump): SFXGame.txt BioVehicleBase.SetExitingSquadLocation #24671 and
 // BioVehicleBehaviorBase.SquadExit #24511 (native: the host's own unload), Engine.txt Pawn.FellOutOfWorld #17997; SDK LE1
 // Engine_classes.h AActor bCollideWorld (0x274, 0x20000000), AZoneInfo.KillZ (0x28C).
+#include "PortRevive.hpp"
 #include "PortScenes.hpp"
 #include "FallGuardLE1.hpp"
 
@@ -678,6 +679,7 @@ static void NoteGameExit() {
          " (its Kismet exit): kept for the way back, freed from the seat" + at + (view != p ? ", the view moved to it (was " + (view ? eb.NameWithNumber(view) : std::string("none")) + ")" : std::string()));
 }
 
+static void TakeOutOfHostMako(APawn* v, double now, const std::string& why);
 static void OutOfHostMako(double now) {
     EngineBridge& eb = EngineBridge::Get();
     NoteGameExit();
@@ -691,6 +693,10 @@ static void OutOfHostMako(double now) {
     if (s_outSinceMs <= 0) { s_outSinceMs = now; return; }
     if (now - s_outSinceMs < 3000.0 || s_outTries >= 3) return;
     s_outSinceMs = now;
+    TakeOutOfHostMako(v, now, "");
+}
+static void TakeOutOfHostMako(APawn* v, double now, const std::string& why) {
+    EngineBridge& eb = EngineBridge::Get();
     ++s_outTries;
     APawn* d = OwnShepardLE1(v);
     if (!d || d == v) { FLog("the host left the Mako and we play no squadmate, but our copy of it (" + eb.NameWithNumber(v) + ") has no driver to walk: we stay in it"); return; }
@@ -700,8 +706,20 @@ static void OutOfHostMako(double now) {
     if (ok) eb.SetViewTarget(d);
     FLog("the host left the Mako and we play no squadmate: our PC takes our Shepard " + eb.NameWithNumber(d) + " out of our copy of it (" +
          eb.NameWithNumber(v) + "): " + (ok ? "OK" : "Possess FAILED") + at +
-         " (try " + std::to_string(s_outTries) + ")");
+         " (try " + std::to_string(s_outTries) + ")" + why);
     if (ok) { PortGame::ShowNotice("ON FOOT", "The host got out of the Mako. You are on foot.", 5000.0); s_checkPawn = d; s_checkVeh = v; s_checkAtMs = now + 2000.0; }
+}
+int OutOfHostMakoForTalk() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* v = eb.PlayerPawn();
+    if (!NetManager::Get().IsClient() || PortSquad::Get().PossessedPawn() || !v || !eb.IsLiveObject(v) || eb.IsPendingKill(v) || !eb.IsA(v, "BioVehicleBase") ||
+        PortGame::IsOwnVehicle(v) || PortSquad::Get().HostSpecialMode() != 0) return 0;
+    if (MakoGunnerLE1::MsSinceHostInMako() < 1500.0 || !eb.WorldSettled()) return 1;
+    if (s_outEpoch != eb.WorldEpoch()) { s_outEpoch = eb.WorldEpoch(); s_outTries = 0; }
+    if (s_outTries >= 3) return 0;
+    TakeOutOfHostMako(v, EngineBridge::NowMs(), ", before the host's talk starts here");
+    s_outSinceMs = 0;
+    return eb.PlayerPawn() == v ? 1 : 0;
 }
 
 // v0.21.254 (me1-qa 003110: the hold of .253 noted a spot the Mako copy had already been dragged to): between the host's exit and
@@ -765,6 +783,31 @@ static void ClientEndGameTick() {
             Parms::BoolParm on2{ 1 };
             const bool p2 = eb.Call(beh, "SetVehicleFunctionState", "BioVehicleBehaviorBase", &on2);
             fix += std::string("; our copy of the host's vehicle set alive again (powertrain ") + (p1 ? "on" : "FAILED") + ", functions " + (p2 ? "on" : "FAILED") + ")";
+        }
+    }
+    // v0.21.392 (E2066-1): our copy of the host's Shepard, driven while our squadmate is lent, died as Saren's scene ended, stayed dead, and his talk was over
+    // 10.7 s later. The host's Shepard lives, so ours does; health and place say something about what killed it
+    if (me && !eb.IsA(me, "BioVehicleBase") && eb.IsA(me, "SFXPawn_Player") && BehaviorDead(me)) {
+        const FVector at = eb.Location(me);
+        const FVector v = Field<FVector>(me, Actor_Velocity);
+        char line[200];
+        snprintf(line, sizeof line, "; it died at (%.0f, %.0f, %.0f), health %.1f, velocity (%.0f, %.0f, %.0f), physics %u", at.X, at.Y, at.Z, eb.GetHealth(me), v.X, v.Y, v.Z,
+                 static_cast<unsigned>(Field<uint8_t>(me, Actor_Physics)));
+        fix += line;
+        if (PortRevive::Get().HostDownSeen()) fix += "; left as it is: the host's Shepard is down";
+        else {
+            Parms::Resurrect rr{ 1.0f, 1, 0 };
+            const bool called = eb.Call(me, "Resurrect", "BioPawn", &rr);
+            if (!BehaviorDead(me)) {   // v0.21.393 (RUNT2 000097: alive but not to be seen): what OutsideWorldBounds and FellOutOfWorld set
+                Field<float>(me, Actor_LifeSpan) = 0.0f;
+                if (Field<uint32_t>(me, Actor_HiddenFlags) & Actor_bHidden) {
+                    Parms::SetHidden h{ 0 };
+                    eb.Call(me, "SetHidden", "Actor", &h);
+                    fix += "; shown again";
+                }
+            }
+            fix += std::string("; set alive again, the host's lives (Resurrect ") + (!called ? "NOT called" : rr.ReturnValue ? "took" : "refused") + ", now " +
+                   (BehaviorDead(me) ? "still dead" : "alive") + ", health " + std::to_string(static_cast<int>(eb.GetHealth(me))) + ")";
         }
     }
     Field<uint32_t>(wi, BioWorldInfo_FlagsC88) &= ~BioWorldInfo_bTriggeredGameOver;

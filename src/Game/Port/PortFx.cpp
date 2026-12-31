@@ -191,6 +191,7 @@ void PortFx::Initialize() {
         EnemyFirePacket p; memcpy(&p, d, sizeof(p));
         ++s_efc.packets;
         s_efc.lastPacketMs = EngineBridge::NowMs();
+        m_enemyFireMs = s_efc.lastPacketMs;
         EnemyFireCountTick(false);
         const std::vector<APawn*> landTargets = LandTargets(true);   // v0.21.374
         for (uint8_t i = 0; i < p.count && i < kMaxEnemyFire; ++i) {
@@ -244,6 +245,18 @@ void PortFx::Replay(APawn* pawn, int shots, const FVector& hit, bool vehicle) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* weapon = Field<UObject*>(pawn, Pawn_Weapon);
     if (!weapon || !eb.IsLiveObject(weapon) || shots <= 0) return;
+#if ME_GAME == 2
+    if (eb.IsA(pawn, "SFXPawn_Gunship")) {   // v0.21.328 (E305-1, row 2): the 6 lines below are used up before it fires; its own count every 5 s
+        static int s_shots = 0, s_lines = 0;
+        static double s_logMs = 0;
+        s_shots += shots;
+        const double now = EngineBridge::NowMs();
+        if (now - s_logMs >= 5000.0 && s_lines < 100) {
+            s_logMs = now; ++s_lines;
+            Log("PortFx: the host's shots for " + eb.NameWithNumber(pawn) + " so far: " + std::to_string(s_shots) + " (" + eb.Name(eb.ClassOf(weapon)) + ")");
+        }
+    }
+#endif
     if (const PortGame::WeaponSupport* ws = PortGame::GetWeaponSupport(); !vehicle && ws && ws->replayable && !ws->replayable(weapon)) {   // v0.19.140
         static int s_logs = 0;
         if (s_logs < 6 && ++s_logs) Log("PortFx: " + std::to_string(shots) + " shot(s) of " + eb.Name(eb.ClassOf(weapon)) + " on " + eb.NameWithNumber(pawn) +

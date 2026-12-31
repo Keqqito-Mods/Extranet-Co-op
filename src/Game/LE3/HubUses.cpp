@@ -40,6 +40,7 @@
 #include "PadCombos.hpp"
 #include "LootSync.hpp"
 #include "PlotSync.hpp"
+#include "SoloMode.hpp"
 #include "SquadManager.hpp"
 #include "WalkBodies.hpp"
 #include "WorldSync.hpp"
@@ -310,19 +311,7 @@ void KismetSync::SortHubUse(Entry& e) {
     // from the use's own sequence ("...Garrus.SeqEvent_Used_0", its name or its tag), and the block holds in any group
     // but movement.
     if (e.hubGroup != -1 || e.hubWhy.rfind("movement", 0) != 0) {
-        const SquadmateID mine = SquadManager::Get().ClaimOf(NetManager::Get().MySlot());
-        const SquadmateInfo* info = GetSquadmateInfo(mine);
-        bool self = mine != SquadmateID::None && orig && eb.IsA(orig, "Actor") &&
-                    SquadmateFromActorTag(eb.FNameToString(eb.TagOf(static_cast<AActor*>(orig)))) == mine;
-        if (!self && info) {
-            const std::string path = LowerHub(e.path);
-            std::string first = LowerHub(info->name);
-            first = first.substr(0, first.find(' '));
-            std::vector<std::string> keys{ first };
-            for (const char* t : info->tags) if (t) { std::string k = LowerHub(t); if (k.rfind("hench_", 0) == 0) keys.push_back(k.substr(6)); }
-            for (const std::string& k : keys) if (!k.empty() && (path.find("." + k + ".") != std::string::npos || path.find("." + k + "_") != std::string::npos)) self = true;
-        }
-        if (self) {
+        if (OwnSquadmateUse(e.path, orig)) {
             e.hubGroup = 2;
             e.selfTalk = true;
             e.hubWhy = "the squadmate you play (no self-talk)";
@@ -479,6 +468,24 @@ void KismetSync::TalkEndHudCheck(double now) {
     Log("KismetSync: 3 s after ending the talk here: " + before + "; ended it with SetCinematicMode(false): " + (ok ? "called" : "FAILED") +
         "; cinematic mode now " + (cineOn() ? "ON" : "off") + ", the game's HUD now " + hudState() + (rehid ? "; our pawn hidden again (as before)" : ""));
     COOP_EXPECT_MSG(std::string(hudState()) != "HIDDEN", "V2165.hud", "the game's HUD still hidden after SetCinematicMode(false)");
+}
+
+// v0.21.264: taken out of the hub sorting above, unchanged
+bool KismetSync::OwnSquadmateUse(const std::string& eventPath, UObject* orig) {
+    EngineBridge& eb = EngineBridge::Get();
+    const SquadmateID mine = SquadManager::Get().ClaimOf(NetManager::Get().MySlot());
+    const SquadmateInfo* info = GetSquadmateInfo(mine);
+    bool self = mine != SquadmateID::None && orig && eb.IsA(orig, "Actor") &&
+                SquadmateFromActorTag(eb.FNameToString(eb.TagOf(static_cast<AActor*>(orig)))) == mine;
+    if (!self && info) {
+        const std::string path = LowerHub(eventPath);
+        std::string first = LowerHub(info->name);
+        first = first.substr(0, first.find(' '));
+        std::vector<std::string> keys{ first };
+        for (const char* t : info->tags) if (t) { std::string k = LowerHub(t); if (k.rfind("hench_", 0) == 0) keys.push_back(k.substr(6)); }
+        for (const std::string& k : keys) if (!k.empty() && (path.find("." + k + ".") != std::string::npos || path.find("." + k + "_") != std::string::npos)) self = true;
+    }
+    return self;
 }
 
 // v0.18.28 (WORKLIST_2026-10-27 A4): `forced` = the probe's `use <actor>`, a press on that actor instead of the selection.
@@ -753,6 +760,11 @@ void KismetSync::HostHubTick(double now) {
     m_declineWasDown = dec;
     if (accPressed) { AnswerHubPrompt(true); return; }
     if (decPressed) { AnswerHubPrompt(false); return; }
+    if (SoloMode::Get().On() && now - m_prompt.sinceMs >= 1000.0) {   // v0.21.266
+        Log("SoloMode: the request is accepted by itself: " + m_prompt.what);
+        AnswerHubPrompt(true);
+        return;
+    }
     if (now - m_prompt.sinceMs > m_prompt.lengthMs) {
         const HubPrompt pr = m_prompt;
         m_prompt = HubPrompt{};

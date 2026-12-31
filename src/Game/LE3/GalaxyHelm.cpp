@@ -1207,6 +1207,21 @@ int GalaxyHelm::PendingStreamingLoads() {
     return n;
 }
 
+// v0.21.276: a map's name by the game's own routine: any spelling, made if it isn't there yet
+static bool GameName(const std::string& text, FNameRaw& out) {
+    static const uint8_t kStart[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x8B, 0xD9, 0x45, 0x8B, 0xC8, 0x45, 0x33, 0xC0, 0xE8 };
+    const auto at = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + RVA_FNameFromText;
+    if (text.empty() || text.size() > 120 || IsBadReadPtr(at, sizeof(kStart)) || std::memcmp(at, kStart, sizeof(kStart)) != 0) return false;
+    for (char c : text) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;   // a map's name
+    const std::wstring wide(text.begin(), text.end());
+    FNameRaw n{};
+    using Fn = FNameRaw* (*)(FNameRaw*, const wchar_t*, int32_t, int32_t);
+    reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(at))(&n, wide.c_str(), 1, 1);
+    if (_stricmp(EngineBridge::Get().FNameToString(n).c_str(), text.c_str()) != 0) return false;
+    out = n;
+    return true;
+}
+
 bool GalaxyHelm::HostLandNow(std::string& how) {
     EngineBridge& eb = EngineBridge::Get();
     PendingLand& L = m_pendingLand;
@@ -1222,8 +1237,9 @@ bool GalaxyHelm::HostLandNow(std::string& how) {
     tries.push_back(low);
     FNameRaw name{};
     std::string used;
-    for (const std::string& t : tries)
-        if (eb.FindName(t.c_str(), name)) { used = t; break; }
+    if (GameName(L.map, name)) used = eb.FNameToString(name);   // v0.21.276
+    for (size_t i = 0; used.empty() && i < tries.size(); ++i)
+        if (eb.FindName(tries[i].c_str(), name)) used = tries[i];
     if (used.empty()) { how = "the map's name '" + L.map + "' isn't in our game's name table"; return false; }
     std::string trans = "no transition";
     if (L.transition >= 0) {

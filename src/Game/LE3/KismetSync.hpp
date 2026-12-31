@@ -31,6 +31,8 @@ namespace ME3Coop {
 class KismetSync {
 public:
     static KismetSync& Get();
+    struct LiftSpot { std::string path; UObject* platform = nullptr; FVector lo, hi; bool box = false; };   // v0.21.280: a one-way lift loaded here
+    void LiftSpotsHere(std::vector<LiftSpot>& out);
     void ProbeAwardUse();              // v0.18.0 (X16b, sim host): fire a Used event that awards items as a client award request
     void Initialize();                  // registers packet handlers
     void Tick();                        // game thread, every frame
@@ -198,6 +200,10 @@ private:
     // squadmate; the host's mirrored events still fire them (Activate restores WhoTriggers for that call).
     void PlayerTouchBlock(bool on);
     Entry* FindAttachDup(const std::string& path, const std::string& originatorPath);   // v0.11.0
+    Entry* FindEvent(uint32_t hash, const std::string& path, const std::string& originator, int32_t hostCount);   // v0.21.234 (E4519-2)
+    void IndexNormalized();
+    static std::string OriginatorName(const std::string& path, UObject* orig);
+    std::unordered_set<std::string> m_dupNotOurs;   // v0.21.234: host events whose number is another pawn's copy here, said once
     int m_touchBlocked = 0;
     double m_touchBlockNextMs = 0;
     // v0.17.0 (P2.1, two-PC 22:04 airlock and 22:52 door cutscene ran on the client first): a client's non-personal
@@ -221,6 +227,8 @@ private:
     int m_useGated = 0;
     bool m_useWasDown = false;
     double m_lastPressMs = 0, m_useGateNextMs = 0;
+    bool LiftWaitsForShepard(uint8_t slot, const std::string& path);   // v0.21.275 (E657-1), host
+    double m_liftToldMs[kMaxPlayers] = {};
     std::unordered_map<std::string, double> m_lastPressFrom;   // host: "slot|path" -> time (one fire per press)
     bool m_shipBlockLogged = false;
     void ClientApplyPending(double now);
@@ -275,6 +283,7 @@ private:
     int m_regateLogs = 0;          // v0.18.79
     double m_hubWhyMs = 0;         // v0.18.79: the last 'no request' reason line
     bool HubClientUsePress(double now, UObject* forced = nullptr);
+    static bool OwnSquadmateUse(const std::string& path, UObject* orig);   // v0.21.264: this use is the squadmate we play
     void HubGuardTick(double now);
     void HostHubTick(double now);
     void HandleHubUse(uint8_t slot, const KismetUseRequestPacket& p);
@@ -315,7 +324,7 @@ private:
     uint64_t m_epoch = 0;
     UClass* m_seqEventClass = nullptr;
 
-    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; double activeSinceMs = 0; uint32_t order = 0; };
+    struct Pending { KismetEventPacket pkt; double firstMs; double nextTryMs; int tries; bool waitLogged = false; double activeSinceMs = 0; uint32_t ourHash = 0; std::string ourPath; uint32_t order = 0; };
     double m_hubFightDropped = 0;       // v0.21.178 (E4117-1): client: the hub fight whose held events were dropped
     std::vector<Pending> m_pending;     // client: events not found / world not ready yet
     std::vector<UObject*> m_waitingEvts;   // v0.21.95: found here, still waiting to run (not touches); see WaitingHostEvents

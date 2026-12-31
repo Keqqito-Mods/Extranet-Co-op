@@ -131,7 +131,13 @@ public:
     void FuncTraceTick();
 
     // ---- Per-frame context (game thread) -----------------------------------------
+#if ME_GAME == 1
+    // v0.21.423 (E4733-1, ME2 RUNT 004733: a level trigger's event during a load read the controller the load had freed): m_pc is set by
+    // the tick only, so between a load and the next tick it can name a freed one. Only the GObjects array is read, never the object
+    UObject* PC() const { return IsLiveAt(m_pc, m_pcIndex) ? m_pc : nullptr; }
+#else
     UObject* PC() const { return m_pc; }
+#endif
     APawn* PlayerPawn() const;                  // pc->Pawn
     UObject* WorldInfo() const { return m_worldInfo; }
     uint64_t WorldEpoch() const { return m_worldEpoch; }   // increments on every new world
@@ -162,6 +168,11 @@ public:
     bool IsLiveObject(const UObject* obj) const;
     // v0.18.13 (J1): reads only GObjects: true while slot `index` still holds `obj` (for pointers kept with their index)
     bool IsLiveAt(const UObject* obj, int32_t index) const;
+    // v0.21.336 (E4681-1): c's memory may be read. Cheap: normally one table look and one read of GObjects (the class's slot is
+    // remembered), the full IsLiveObject only when that slot no longer holds it.
+    bool IsLiveClass(const UClass* c) const;
+    // v0.21.336: the parent of a live class; none when it has none or when it is already freed (`gone` says which)
+    UClass* SuperClassOf(const UClass* c, bool* gone = nullptr) const;
     UClass* FindClass(const char* className);                      // cached
     UFunction* FindFunction(const char* functionName, const char* ownerClass); // cached
     bool FNameEquals(const Sdk::FNameRaw& a, const Sdk::FNameRaw& b) const { return a.Index == b.Index && a.Number == b.Number; }
@@ -323,6 +334,7 @@ private:
     bool m_menuTravelQueued = false;                  // v0.18.6 (ME3): ReturnToMainMenu runs after the tick
 
     UObject* m_pc = nullptr;
+    int32_t m_pcIndex = -1;                           // v0.21.423: its GObjects slot
     UObject* m_worldInfo = nullptr;
     uint64_t m_worldEpoch = 0;
     int32_t m_worldInfoIndex = -1;    // v0.18.14 (K1): the WorldInfo's GObjects slot, its last GRI and clock (RefreshContext)

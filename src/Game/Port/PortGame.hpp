@@ -207,6 +207,27 @@ struct SpecialSupport {
 };
 const SpecialSupport* GetSpecialSupport();
 void RegisterSpecialSupport(const SpecialSupport* support);
+// The solo test mode (PortSolo, the user 30 Dec 2026): what differs per game. A game that registers none doesn't offer the mode. All on
+// the host's own Shepard, on foot, game thread; halfHeight, passiveState and setPassive are needed, the rest may stay nullptr.
+struct SoloSupport {
+    bool (*passiveState)(APawn* shep, uint32_t& old) = nullptr;          // the game's own state of what setPassive changes; false = can't now
+    void (*setPassive)(APawn* shep, bool on, uint32_t old) = nullptr;    // enemies' AI doesn't pick him (called every tick); off = `old` back
+    bool (*leaveCover)(APawn* shep) = nullptr;                           // in cover: asked to leave it, true
+    float (*halfHeight)(APawn* shep) = nullptr;                          // his origin above the floor
+    bool (*busy)(APawn* shep, std::string& why) = nullptr;               // the mode must not move him now ("a menu is open here")
+    bool (*acting)(APawn* shep) = nullptr;                               // a short action of his own runs (waited for up to 5 s)
+    // PortSelfUp (30 Dec): can the host's Shepard, up and on foot, get a downed squadmate up now or soon? nullptr = ME2: 1 medi-gel; ME1: yes
+    bool (*hostCanRaise)(APawn* shep, std::string& whyNot) = nullptr;
+    bool (*raise)(APawn* squadmate) = nullptr;                           // a player's downed squadmate gets up (host); true = accepted
+};
+const SoloSupport* GetSoloSupport();
+void RegisterSoloSupport(const SoloSupport* support);
+#if ME_GAME == 1
+// The melee trial (E312-1): the power for the weapon in hand; the host's start of it on its copy of a player's squadmate
+std::string MeleePowerLE1(APawn* pawn);
+bool IsMeleePowerLE1(const std::string& power);
+bool MeleeLE1(APawn* pawn, const Sdk::FNameRaw& power, APawn* target, std::string& how);
+#endif
 // v0.20.67 (ME1 QA's 000863: a stand-in geth with the enemy's AI still showed "Talk"): a game whose sides live on squads (ME1:
 // BioBaseSquad.SquadFaction) names a pawn's side for EnemyInfo, and puts a client's stand-in on that side (a squad of ours of it).
 struct StandInSupport {

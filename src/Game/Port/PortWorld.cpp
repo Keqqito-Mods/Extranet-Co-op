@@ -1,4 +1,7 @@
 #include "PortWorld.hpp"
+#if ME_GAME == 2
+#include "JokerWatchLE2.hpp"  // v0.21.286 (src/Game/LE2)
+#endif
 
 #include <map>
 #include <algorithm>
@@ -18,6 +21,7 @@
 #include "PortScenes.hpp"
 #include "PortSave.hpp"
 #include "PortSquad.hpp"
+#include "PortIntro.hpp"
 #include "ClassScan.hpp"
 
 namespace ME3Coop {
@@ -260,7 +264,12 @@ void PortWorld::HostTick(double now) {
     // Cutscenes.
     // v0.19.11 (Track 3 item 8, ME3's WorldSync::SendCinematic): while it plays, also 20 times a second with our camera
     // and whether our black screen is up (unreliable; the change and every 2 s stay reliable).
+#if ME_GAME == 2
+    // v0.21.307 (E209-2): the host's talks as Joker count as its scenes: its camera goes to the players
+    const bool cine = LocalCinematic() || (PortSquad::Get().HostPlaysJoker() && PortGame::IsConversationMode(EngineBridge::Get().CurrentGameMode()));
+#else
     const bool cine = LocalCinematic();
+#endif
     const bool change = cine != m_sentCinematic;
     const bool reliable = change || now - m_lastCinematicSendMs > 2000.0;
     if (clients && cine) SceneTimeLog(now);   // v0.21.214: beside the client's
@@ -511,7 +520,22 @@ void PortWorld::ClientTick(double now) {
     MirrorTick(now);                 // v0.19.11 (Track 3 item 8)
     if (m_sceneHere) BlackScreenTick(now);
     else PlayBlackScreenTick(now);   // v0.21.53 (ME1); ME2 v0.21.32 too (me2-qa 001915)
-    if (eb.WorldEpoch() != m_doorEpoch) { m_doorEpoch = eb.WorldEpoch(); m_appliedDoors.clear(); m_localDoors.clear(); m_doorPressUntil.clear(); m_loadWaitLogged.clear(); }
+#if ME_GAME == 2
+    // v0.21.323 (E291-1, 000291: 7.5 minutes of black): a client that waits out the Collector attack in its own CIC (jokerwatch off) got a black screen as
+    // the launch talk ended. What lifts it is the host's, and the host counts as in a scene all the while, so neither rule above does. Up for 2 s of
+    // plain play: lifted. Not while JokerWatchLE2 is at work: black until its levels are in is right there, and BlackScreenTick lifts it as it watches
+    static double s_jokerBlackMs = 0;
+    static int s_jokerLifts = 0;
+    if (PortSquad::Get().HostPlaysJoker() && !JokerWatchLE2::Active() && !m_sceneHere && static_cast<int>(eb.CurrentGameMode()) == 0 && eb.WorldSettled() && SameMapAsHost() && BlackScreenUp()) {
+        if (s_jokerBlackMs <= 0) s_jokerBlackMs = now;
+        else if (now - s_jokerBlackMs >= 2000.0) {
+            s_jokerBlackMs = 0;
+            const bool ok = PortGame::SetBlackScreen(m_blackScreen, false);
+            if (s_jokerLifts++ < 20) Log(std::string("PortWorld: the host plays Joker and we wait: our black screen was up for 2 s of play: ") + (ok ? "lifted" : "Hide FAILED"));
+        }
+    } else s_jokerBlackMs = 0;
+#endif
+    if (eb.WorldEpoch() != m_doorEpoch) { m_doorEpoch = eb.WorldEpoch(); m_appliedDoors.clear(); m_localDoors.clear(); m_lendDoors.clear(); m_localShut.clear(); m_doorPressUntil.clear(); m_loadWaitLogged.clear(); }
     if (!GameState::Get().Settings().doorSync.load() || !eb.WorldSettled() || !SameMapAsHost() || now - m_lastApplyMs < 500.0) return;
     m_lastApplyMs = now;
     ApplyDoors();
@@ -529,6 +553,24 @@ void PortWorld::ApplyDoors() {
     for (const auto& d : PortGame::Doors()) {
         const uint32_t id = Fnv1a32(eb.FullPath(d.door, 16).c_str());
         auto it = m_hostDoors.find(id);
+#if ME_GAME == 1
+        // v0.21.399 (RUNT2 000124): in the lend the game shut this door itself (our PlayerController's pawn, the host's Shepard, is far from it)
+        if (auto ld = m_lendDoors.find(id); ld != m_lendDoors.end() && PortSquad::Get().PossessedPawn()) {
+            const float off = (eb.Location(me) - eb.Location(d.door)).Size();
+            if (now - ld->second > 15000.0 || off >= 600.0f) m_lendDoors.erase(ld);
+            else if (d.state == 0) {
+                const bool ok = PortGame::SetDoorState(d.door, 1);
+                m_localDoors[id] = 1;   // ours to open here: not a new press for the host
+                static uint32_t s_refusedDoor = 0;
+                if (ok || s_refusedDoor != id)
+                    Log("PortWorld: door " + eb.NameWithNumber(d.door) + " had shut while the scene had our squadmate, " + std::to_string(static_cast<int>(off)) +
+                        " units from it: " + (ok ? "opened again" : "it doesn't take 'open' now (perhaps it is opening already); tried again while we stand here"));
+                s_refusedDoor = ok ? 0 : id;
+                if (ok) m_lendDoors.erase(ld);
+                continue;
+            }
+        }
+#endif
         // R1.6 (ME3 X8): our game opened or closed a door the host's hasn't, with us right there: that was our press. The
         // host does the same to its door (and so to everyone's); meanwhile ours isn't put back.
         auto prev = m_localDoors.find(id);
@@ -536,8 +578,16 @@ void PortWorld::ApplyDoors() {
         // door each time): ME1/ME2 doors close by themselves when nobody is near (ours does when the host's copy of us isn't
         // there), so only an open is a press of ours; a close of ours is never sent.
         const bool moved = prev != m_localDoors.end() && prev->second != d.state && d.state == 1;
+#if ME_GAME == 1
+        if (prev != m_localDoors.end() && prev->second == 1 && d.state == 0) m_localShut[id] = now;
+#endif
         m_localDoors[id] = d.state;
-        if (moved && it != m_hostDoors.end() && it->second != d.state && me &&
+#if ME_GAME == 2
+        const bool ours = !JokerWatchLE2::Watching();   // v0.21.294 (000156): only the host's Joker walks there
+#else
+        constexpr bool ours = true;
+#endif
+        if (moved && ours && it != m_hostDoors.end() && it->second != d.state && me &&
             (eb.Location(me) - eb.Location(d.door)).Size() < 600.0f && NetManager::Get().IsClient()) {
             KismetUseRequestPacket r{};
             r.flags = kUseFlagPress;
@@ -568,10 +618,32 @@ void PortWorld::ApplyDoors() {
         // host's copy of a door we walk through shuts again with nobody at it on the host's screen, and its "closed" shut
         // ours in front of us every few seconds. A plain close (state 0) isn't applied to our open door while we stand
         // within 600 units of it; a lock or an open from the host still is.
-        if (it->second == 0 && d.state == 1 && me && NetManager::Get().IsClient() && (eb.Location(me) - eb.Location(d.door)).Size() < 600.0f) continue;
+        if (ours && it->second == 0 && d.state == 1 && me && NetManager::Get().IsClient() && (eb.Location(me) - eb.Location(d.door)).Size() < 600.0f) continue;
+#if ME_GAME == 1
+        // v0.21.397 (RUNT2 000051, the clinic's door): in a lend 'me' is the host's Shepard, far away; our squadmate still stands at the door
+        FVector stood;
+        if (it->second == 0 && d.state == 1 && NetManager::Get().IsClient() && PortSquad::Get().StoodBeforeLend(stood) && (stood - eb.Location(d.door)).Size() < 600.0f) {
+            m_lendDoors[id] = now;
+            static int s_lendDoorLogs = 0;
+            static uint32_t s_lendDoorLast = 0;
+            if (s_lendDoorLast != id && s_lendDoorLogs < 20 && ++s_lendDoorLogs) {
+                s_lendDoorLast = id;
+                Log("PortWorld: door " + eb.NameWithNumber(d.door) + " stays open here though the host's is shut: our squadmate stood at it when the scene began");
+            }
+            continue;
+        }
+#endif
         // Once per host state, then at most every 3 s (a door here may close itself again with nobody near it).
         auto found = m_appliedDoors.find(id);
         const bool firstTry = found == m_appliedDoors.end() || found->second.first != it->second;
+#if ME_GAME == 1
+        if (it->second == 1 && d.state == 0) {   // v0.21.400
+            // E2128-1: ours has just shut (the host's use replayed here); his state says 'open' until his door has closed
+            if (auto sh = m_localShut.find(id); sh != m_localShut.end() && now - sh->second < 3000.0) continue;
+            // E2129-1: far from it the game shuts it again by range (BioDoor, 1000 units): not again before we are near
+            if (!firstTry && me && (eb.Location(me) - eb.Location(d.door)).Size() > 1000.0f) continue;
+        }
+#endif
         if (!firstTry && now - found->second.second < 3000.0) continue;
         m_appliedDoors[id] = { it->second, now };
         const bool ok = PortGame::SetDoorState(d.door, it->second);
@@ -761,7 +833,12 @@ bool PortWorld::OwnCameraFits(const FVector& loc, const FRotator& rot, double no
 
 void PortWorld::MirrorTick(double now) {
     EngineBridge& eb = EngineBridge::Get();
-    const bool here = m_hostCinematic && eb.WorldSettled() && SameMapAsHost() && (eb.InMission() || PortScenes::Get().HubWatching());
+#if ME_GAME == 2
+    const bool watchJoker = JokerWatchLE2::Watching();   // v0.21.286
+#else
+    const bool watchJoker = false;
+#endif
+    const bool here = m_hostCinematic && eb.WorldSettled() && SameMapAsHost() && (eb.InMission() || PortScenes::Get().HubWatching() || watchJoker);
     if (here != m_sceneHere) {
         m_sceneHere = here;
         m_blackSinceMs = 0;
@@ -926,6 +1003,19 @@ void PortWorld::BlackScreenTick(double now) {
     const bool up = BlackScreenUp(&alpha, &mode);
     if (!up || m_hostBlack) { m_blackSinceMs = 0; return; }
     if (m_blackSinceMs <= 0) { m_blackSinceMs = now; return; }
+#if ME_GAME == 2
+    // v0.21.300 (E171-1, 000164 to 000171: 1.5 s black and a 2 s fade at CollectArrive_1_3's start): the attack's own BlackScreen steps don't run while we
+    // watch; that one is TurnBlackOff, without a fade, right before the scene
+    if (JokerWatchLE2::Watching() && now - m_blackSinceMs >= 100.0) {
+        Parms::BlackScreenHide h{ 0u };
+        const bool off = EngineBridge::Get().Call(m_blackScreen, "Hide", "BioSFHandler_BlackScreen", &h);
+        m_liftedThisScene = true;
+        Log(std::string("PortWorld: we watch: our black screen was still up while the host's was down: ") + (off ? "off, without a fade" : "Hide FAILED") + " after " +
+            std::to_string(static_cast<int>(now - m_blackSinceMs)) + " ms");
+        m_blackSinceMs = 0;
+        return;
+    }
+#endif
     if (now - m_blackSinceMs < 1500.0) return;
     m_blackSinceMs = 0;
     m_liftedThisScene = true;
@@ -981,6 +1071,14 @@ void PortWorld::PlayBlackScreenTick(double now) {
     int mode = -1;
     if (!BlackScreenUp(&alpha, &mode)) { if (m_playBlackSinceMs > 0) m_playBlackSinceMs = -1; return; }
     if (m_playBlackSinceMs <= 0) { m_playBlackSinceMs = now; return; }
+#if ME_GAME == 1
+    // v0.21.394 (004437): after a squad swap in this map we needn't wait 5 s once we play our squadmate again
+    const bool swapped = now - PortIntro::Get().OwnScreenClosedMs() < 15000.0 && !m_hostBlack && PortSquad::Get().PossessedPawn();
+    if (swapped && now - m_playBlackSinceMs >= 1500.0 && now - m_playBlackSinceMs < 5000.0) {
+        Log("PortWorld: our squad was changed and we play our squadmate again: the black screen needn't wait 5 s (up " + std::to_string(static_cast<int>(now - m_playBlackSinceMs)) + " ms)");
+        m_playBlackSinceMs = now - 5000.0;
+    }
+#endif
     if (now - m_playBlackSinceMs < 5000.0) return;
     m_playBlackSinceMs = -2;
     m_playBlackLiftMs = now;   // v0.21.54

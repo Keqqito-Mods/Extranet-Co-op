@@ -69,12 +69,24 @@ void Describe(AActor* door, float dist) {
     const uint32_t col = Field<uint32_t>(door, Actor_CollideFlags);
     char b[64];
     snprintf(b, sizeof b, "%.0f units", dist);
+    std::string prox;   // v0.21.398: what the game's own closing reads
+    if (eb.IsA(door, "BioDoor")) {
+        UObject* type = Field<UObject*>(beh, BioActorBehavior_ActorType);
+        const bool own = (Field<uint32_t>(beh, ActorBehavior_DeadFlags) & ActorBehavior_bUseRangeOverride) != 0 || !type || !eb.IsLiveObject(type);
+        UObject* kept = Field<UObject*>(door, BioDoor_PlayerWithinProximity);
+        APawn* pcPawn = eb.PlayerPawn();
+        char r[96];
+        snprintf(r, sizeof r, "; closes by range %.0f (%s), far close %.0f", own ? Field<float>(beh, ActorBehavior_UseRange) : Field<float>(type, BioActorType_UseRange),
+                 own ? "its own" : "its type's", Field<float>(door, BioDoor_FarCloseDistance));
+        prox = std::string(r) + ", player within: " + (kept ? (eb.IsLiveObject(kept) ? eb.NameWithNumber(kept) : std::string("?")) : std::string("none")) +
+               ", our PC's pawn " + (pcPawn ? eb.NameWithNumber(pcPawn) + " at " + std::to_string(static_cast<int>((eb.Location(pcPawn) - eb.Location(door)).Size())) : std::string("none"));
+    }
     Log("Probe: doorinfo: " + eb.FullPath(door, 16) + " (tag " + eb.FNameToString(eb.TagOf(door)) + ", " + b + "): state " +
         eb.FNameToString(cur.ReturnValue) + ", last " + eb.FNameToString(Field<FNameRaw>(beh, ArtPlaceableBehavior_LastState)) + ", pending " +
         (haveFsm ? StateNameOf(Field<UObject*>(fsm, FSMComp_PendingState)) + "/" + std::to_string(Field<uint8_t>(fsm, FSMComp_PendingChange)) : std::string("no FSM")) +
         ", transitioning " + (haveMoving ? (moving.ReturnValue ? "1" : "0") : "?") + "; collide " + ((col & Actor_bCollideActors) ? "1" : "0") +
         " block " + ((col & Actor_bBlockActors) ? "1" : "0") + " hidden " + ((Field<uint32_t>(door, Actor_HiddenFlags) & Actor_bHidden) ? "1" : "0") +
-        "; plays: " + MeshAnims(Field<UObject*>(door, ArtPlaceable_PlaceableMesh)));
+        prox + "; plays: " + MeshAnims(Field<UObject*>(door, ArtPlaceable_PlaceableMesh)));
 }
 }  // namespace
 

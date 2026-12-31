@@ -25,6 +25,7 @@
 #include "LogBundle.hpp"
 #include "MissionIntro.hpp"
 #include "SaveSync.hpp"
+#include "SoloMode.hpp"
 #include "SquadLoadout.hpp"
 #include "SquadManager.hpp"
 #include "SquadMenu.hpp"
@@ -64,6 +65,28 @@ void LobbyUI::RenderSquad(const GameSnapshot& s) {
         if (ImGui::Button("Accept")) Queue([] { KismetSync::Get().AnswerHubPrompt(true); });
         ImGui::SameLine();
         if (ImGui::Button("Decline")) Queue([] { KismetSync::Get().AnswerHubPrompt(false); });
+        ImGui::Separator();
+    }
+    if (static_cast<NetRole>(s.role) == NetRole::Host) {   // v0.21.266: the solo test mode (reads atomics only)
+        bool solo = SoloMode::OnAnyThread();
+        if (ImGui::Checkbox("Solo test mode (nobody at the host)", &solo)) Queue([solo] { SoloMode::Get().SetOn(solo, "overlay"); });
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For testing alone as the co-op player: Shepard follows the player, can't be shot dead, is ignored by enemies, and the "
+                              "players' requests are accepted by themselves. Conversations stay yours. Off again when the session ends.");
+        if (SoloMode::OnAnyThread()) {
+            ImGui::TextColored(kAmber, "Solo test mode: %s", SoloMode::StateTextAnyThread());
+            const bool paused = SoloMode::PausedAnyThread();
+            if (ImGui::Button("Bring Shepard to the player")) Queue([] { SoloMode::Get().BringHere(); });
+            ImGui::SameLine();
+            if (ImGui::Button(paused ? "Follow again" : "Pause following")) Queue([paused] { SoloMode::Get().SetFollowPaused(!paused); });
+            bool getUp = SoloMode::GetUpAnyThread();   // v0.21.267
+            if (ImGui::Checkbox("Downed squadmates get up after 15 seconds", &getUp)) Queue([getUp] { SoloMode::Get().SetGetUp(getUp); });
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("A player's downed squadmate gets up by itself. Medi-gel from the host works before that. Switch it off to test being revived.");
+            ImGui::BeginDisabled(!s.inMission);
+            if (ImGui::Button("Shepard down (revive test)")) Queue([] { SoloMode::Get().Probe("down"); });
+            ImGui::EndDisabled();
+        }
         ImGui::Separator();
     }
     ImGui::BulletText("Player 1 (host): Commander Shepard");

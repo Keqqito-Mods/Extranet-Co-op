@@ -114,6 +114,9 @@ private:
         // v0.20.75 (census WORKLIST_2026-11-07 A): ownAsk = a client's own fire is asked of the host too (placeable uses, skill game
         // results, damage); hostOnly = a client's copy is switched off, only the host's fire runs it (input, physics, the host's view)
         bool ownAsk = false, hostOnly = false, hostOnlyBlocked = false;
+#if ME_GAME == 2
+        bool isDamage = false;           // v0.21.284: a SeqEvent_TakeDamage (OrderDamage)
+#endif
 #if ME_GAME == 1
         int8_t awayRow = -2;             // v0.21.385: the kAwayUses row of a use that waits for the host (-2 not looked at yet, -1 none)
         bool awayHeld = false;           // client: off now, the host is too far away
@@ -233,7 +236,9 @@ private:
     std::string HubWhat(Entry& e, bool withTag = false) const;
     // v0.20.2: the live actor in our world the use is about; v0.20.4: allowHidden also takes one whose level is loaded, not shown
     AActor* HubTarget(const Entry& e, std::string* how = nullptr, bool allowHidden = false) const;
+public:
     AActor* HubActorByTag(const std::string& tag, bool allowHidden = false) const;   // v0.20.3: the nearest live actor of our world with that tag
+private:
     bool HubEventShown(const Entry& e, std::string* why) const;           // v0.20.4: false while the event's streaming level isn't shown
     void HubPawnCensus(const std::string& filter);                        // v0.20.4: `cooptest hub pawns`
     std::string m_hubCensusMap;                                           // v0.20.4: the census runs once per map at `hub list`
@@ -274,6 +279,9 @@ private:
     int m_hubBlockedCount = 0, m_hubLogs = 0;
 
     std::vector<Entry> m_events;
+#if ME_GAME == 2
+    static void OrderDamage(std::vector<Entry>& events);
+#endif
     std::unordered_map<UObject*, size_t> m_byPtr;
     std::unordered_multimap<uint32_t, size_t> m_byHash;
     std::vector<PendingEvt> m_pending;

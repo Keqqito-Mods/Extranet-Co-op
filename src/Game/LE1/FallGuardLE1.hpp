@@ -19,5 +19,7 @@ void Tick();
 // host walking) must not move it
 bool HoldsHostSamples(const APawn* p);
 
+// v0.21.400 (E4541-1): before the host's talk starts here: 0 = our PC isn't in our copy of the Mako he left (or is out of it now), 1 = wait
+int OutOfHostMakoForTalk();
 } // namespace FallGuardLE1
 } // namespace ME3Coop

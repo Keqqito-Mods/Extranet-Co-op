@@ -412,13 +412,28 @@ void PortRanks::OnSessionEnded() {
 
 void PortRanks::Tick() {
     NetManager& net = NetManager::Get();
+    static double s_backSinceMs = 0;   // the pad's Back (below); a hold doesn't outlive the connection
+    static bool s_backSpoiled = false;
+    if (!net.IsClient() || !net.IsHandshaken()) s_backSinceMs = 0;
     if (!net.IsClient() || !net.IsHandshaken()) { if (m_points >= 0 || !m_squadName.empty()) { m_rows.clear(); m_points = -1; m_weapons.clear(); m_weapon.clear(); m_squadName.clear(); m_outfits.clear(); m_outfit = -1; m_gear.clear(); } return; }
     const double now = EngineBridge::NowMs();
     // v0.19.72: the host's loadout state for our squadmate while the squad menu is open (every 5 s; at once when it opens)
     if (GameState::Get().squadMenuOpen.load() && PortSquad::Get().PossessedPawn() && (m_gearAskMs <= 0 || now - m_gearAskMs > 5000.0)) AskGearState();
     if (!GameState::Get().squadMenuOpen.load()) m_gearAskMs = 0;
-    // v0.20.66 (D1): Back + Start opens and closes the co-op squad menu on a client, as K does
-    if (NetManager::Get().IsClient() && PortPad::Pressed(PortPad::kStart)) GameState::Get().squadMenuOpen.store(!GameState::Get().squadMenuOpen.load());
+    // D9 (user decision 7 Nov, as ME3 v0.18.84): Back held 0.7 s with no other button opens and closes the co-op squad menu on a client, as K
+    // does, when it is let go; a hold that takes another button at any point (a vote, the host's prompt) doesn't count
+    if (Gamepad::Get().Down(PortPad::kBack)) {
+        if (s_backSinceMs <= 0) { s_backSinceMs = now; s_backSpoiled = false; }
+        if (!PortPad::OnlyBack()) s_backSpoiled = true;
+    } else if (s_backSinceMs > 0) {
+        const double held = now - s_backSinceMs;
+        s_backSinceMs = 0;
+        if (!s_backSpoiled && held >= PortPad::kSquadMenuHoldMs) {
+            const bool open = !GameState::Get().squadMenuOpen.load();
+            GameState::Get().squadMenuOpen.store(open);
+            Log("PortRanks: Back held " + std::to_string(static_cast<int>(held)) + " ms alone and let go: the squad menu " + (open ? "opens" : "closes"));
+        }
+    }
     // v0.21.15 (001493: the first open 0.2 s after a re-claim said "no squadmate"): a new possessed pawn refreshes at once
     static APawn* s_lastPawn = nullptr;
     if (PortSquad::Get().PossessedPawn() != s_lastPawn) { s_lastPawn = PortSquad::Get().PossessedPawn(); m_refreshMs = 0; }

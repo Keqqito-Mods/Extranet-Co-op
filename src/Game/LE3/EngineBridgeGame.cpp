@@ -4,9 +4,12 @@
 // stays in src/Game/Common/EngineBridge.cpp.
 #include "EngineBridge.hpp"
 
+#include <unordered_map>
 #include <unordered_set>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -53,6 +56,7 @@ struct EngineBridge::HookState {
     std::atomic<uint32_t> takeDamageName{ 0xFFFFFFFFu };     // v0.17.0: any TakeDamage (diagnostic for "glass" actors)
     std::atomic<uint32_t> activatedName{ 0xFFFFFFFFu };      // v0.18.0 (P2.2): SequenceOp.Activated (Kismet op inputs)
     std::atomic<uint32_t> onTeleportName{ 0xFFFFFFFFu };     // v0.18.92 (census C4): Actor.OnTeleport (SeqAct_Teleport's handler)
+    std::atomic<uint32_t> onPossessName{ 0xFFFFFFFFu };      // v0.21.256: Controller.OnPossess (SeqAct_Possess's handler)
     std::atomic<UFunction*> elevatorGoFn{ nullptr };          // v0.18.0 (P4.4): SFXGUI_Elevator.ExGo
     std::atomic<UFunction*> galaxyInputFn{ nullptr };         // v0.18.129: BioSFHandler_GalaxyMap.HandleInputEvent (the pad)
     std::atomic<UFunction*> pcGalaxyInputFn{ nullptr };       // v0.18.129: BioSFHandler_PCGalaxyMap.HandleInputEvent (mouse)
@@ -85,6 +89,97 @@ struct EngineBridge::HookState {
 };
 static EngineBridge::HookState g_hook;
 
+// v0.21.236 (E4538-1): the weapons on a pawn's body: "<weapon actor> on <bone>[ (hidden)], ..."
+std::string WeaponsOnBody(UObject* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* mesh = pawn && eb.IsLiveObject(pawn) && eb.IsA(pawn, "Pawn") ? Field<UObject*>(pawn, Pawn_Mesh) : nullptr;
+    if (!mesh || !eb.IsLiveObject(mesh)) return "no body";
+    auto& at = Field<TArray<uint8_t>>(mesh, SkelComp_Attachments);
+    std::string s;
+    for (int i = 0; at.Data && i < std::min(at.Count, 64); ++i) {
+        const uint8_t* a = at.Data + static_cast<size_t>(i) * Attachment_Stride;
+        UObject* c = *reinterpret_cast<UObject* const*>(a);
+        if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "SkeletalMeshComponent")) continue;
+        UObject* owner = Field<UObject*>(c, Object_Outer);
+        if (!owner || !eb.IsLiveObject(owner) || !eb.IsA(owner, "SFXWeapon")) continue;
+        s += (s.empty() ? "" : ", ") + eb.NameWithNumber(owner) + " on " + eb.FNameToString(*reinterpret_cast<const FNameRaw*>(a + Attachment_BoneName)) +
+             ((Field<uint32_t>(c, PrimComp_HiddenFlags) & PrimComp_bHidden) ? " (hidden)" : "");
+    }
+    return s.empty() ? "no weapon" : s;
+}
+
+// v0.21.237 (E4542-1, me3-qa 004542, a client crash at exe+0xAD7DF3): the lines playing now (BioWorldInfo.m_aCurrentFaceOnlyVOs). One whose
+// level was unloaded while it played leaves an empty entry, and the next ambient talk's IsAmbientOKToStart reads through it.
+static void PruneFaceOnlyVOs() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!eb.IsOnGameThread() || !wi || !eb.IsLiveObject(wi) || !eb.IsA(wi, "BioWorldInfo")) return;
+    auto& vos = Field<TArray<UObject*>>(wi, BioWorldInfo_CurrentFaceOnlyVOs);
+    if (!vos.Data || vos.Count <= 0 || vos.Count > 256) return;
+    int kept = 0;
+    const int had = vos.Count;
+    for (int i = 0; i < had; ++i) {
+        UObject* o = vos.Data[i];
+        if (!o || !eb.IsLiveObject(o) || eb.IsPendingKill(o)) continue;
+        vos.Data[kept++] = o;
+    }
+    if (kept == had) return;
+    vos.Count = kept;
+    static int s_logs = 0;
+    if (s_logs++ < 40)
+        Log("EngineBridge: " + std::to_string(had - kept) + " of " + std::to_string(had) + " playing line(s) went with their level; taken off the game's list (it crashes on them)");
+}
+
+// v0.21.236 (E4538-1): what a scene's prop track (BioEvtSysTrackProp) gives Shepard's hand and takes from it. All three are events the
+// engine's native code calls; after the call.
+static std::atomic<UFunction*> g_propFn[3];
+static void NoteSceneProp(int which, const void* parms) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!parms || !eb.IsOnGameThread()) return;
+    UObject* actor = nullptr;
+    std::string what;
+    if (which == 2) {
+        const auto* p = static_cast<const Parms::PropUnequipWeapon*>(parms);
+        actor = static_cast<UObject*>(p->pActor);
+        what = "takes away a weapon (spawned for it: " + std::to_string(p->nSpawned) + ")";
+        UObject* w = static_cast<UObject*>(p->pWeaponIn);        // v0.21.238: which one (004543: not the one that stayed)
+        what += !w ? ": none" : !eb.IsLiveObject(w) ? ": a dead object" : ": " + eb.NameWithNumber(w) + (eb.IsPendingKill(w) ? " (destroyed)" : " (alive)");
+    } else {
+        const auto* p = static_cast<const Parms::PropWeaponForInst*>(parms);
+        UObject* store = static_cast<UObject*>(p->pStore);
+        UObject* cls = static_cast<UObject*>(p->cWeapon);
+        if (!store || !eb.IsLiveObject(store)) return;
+        actor = eb.IsA(store, "BioEvtSysTrackPropInst") ? Field<UObject*>(store, ActorTrackInst_Actor) : store;
+        what = std::string(which == 0 ? "gives " : "takes away ") + (cls && eb.IsLiveObject(cls) ? std::string(eb.Name(cls)) : "(the held one)") +
+               " (" + eb.NameWithNumber(store) + ")";
+    }
+    if (!actor || !eb.IsLiveObject(actor) || !eb.IsA(actor, "SFXPawn_Player")) return;
+    static int s_logs = 0;
+    if (s_logs++ >= 200) return;
+    Log("EngineBridge: a scene's prop track " + what + ", " + eb.NameWithNumber(actor) + "; on the body now: " + WeaponsOnBody(actor));
+}
+
+// v0.21.236 (E4538-2): the clone's armour is made blue when the local player's has red stripes. On a client the local player is the
+// squadmate it plays: the op runs with our copy of the host's Shepard as the controller's pawn, put back right after the call.
+static bool TintCloneAsShepard(UObject* op, UFunction* function, void* parms, void* result) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread() || !NetManager::Get().IsClient() || strcmp(eb.Name(eb.ClassOf(op)), "SFXSeqAct_TintCloneArmor") != 0) return false;
+    UObject* pc = g_hook.observedPC.load();
+    APawn* shep = SquadManager::Get().HostShepardPuppet();
+    if (!pc || !eb.IsLiveObject(pc)) return false;
+    UObject* mine = Field<UObject*>(pc, Controller_Pawn);
+    const bool swap = shep && shep != mine && eb.IsLiveObject(shep) && !eb.IsPendingKill(shep) && eb.IsA(shep, "SFXPawn_Player");
+    static int s_logs = 0;
+    if (s_logs++ < 20)
+        Log("EngineBridge: " + eb.FullPath(op, 10) + " picks the clone's armour colours; the player here is " + (mine ? eb.NameWithNumber(mine) : std::string("None")) +
+            (swap ? " -> the host's Shepard " + eb.NameWithNumber(shep) : std::string(", left as it is")));
+    if (!swap) return false;
+    Field<UObject*>(pc, Controller_Pawn) = shep;
+    EngineHook::g_origProcessEvent(op, function, parms, result);
+    Field<UObject*>(pc, Controller_Pawn) = mine;
+    return true;
+}
+
 // v0.21.171 (E3981-1, me3-qa 003981: CRITICAL MISSION FAILURE on the client in the clone's end scene, 0.7 s after the lend put it into
 // its Shepard): SFXPawn_Player.FellOutOfWorld and OutsideWorldBounds run KillAndFreeze, which calls Died whatever the minimum-health and
 // no-damage flags say, and the player squad's Died is the game over. The dump had that body Dying by SFXDamageType_Suicide with a zero
@@ -94,10 +189,11 @@ static bool RefuseShepardFallDeath(UObject* pawn, bool fell) {
     EngineBridge& eb = EngineBridge::Get();
     if (!eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.IsA(pawn, "SFXPawn_Player")) return false;
     Field<FVector>(pawn, Actor_Velocity) = FVector{ 0.0f, 0.0f, 0.0f };   // no speed gained while it waits for its place
+    SquadManager::Get().NoteShepardCopyFell();   // v0.21.246 (E4574-1): a ragdoll keeps its own speed
     static double s_lastMs = -1.0e9;
     static int s_logs = 0, s_more = 0;
     const double now = EngineBridge::NowMs();
-    if (s_logs >= 60 || now - s_lastMs < 2000.0) { ++s_more; return true; }
+    if (s_logs >= 60 || now - s_lastMs < (s_more > 0 && s_logs > 3 ? 30000.0 : 2000.0)) { ++s_more; return true; }   // v0.21.250: 30 s
     s_lastMs = now;
     ++s_logs;
     const FVector at = Field<FVector>(pawn, Actor_Location);
@@ -139,7 +235,23 @@ static bool KeepLevelsInScene(UObject* trigger, UObject* other, bool leaves) {
     const int mode = eb.CurrentGameMode();
     UObject* pc = eb.PC();
     const bool scene = mode == 7 || mode == 8 || mode == 10 || (pc && (Field<uint32_t>(pc, PC_Flags77C) & PC_bCinematicMode));
-    const bool refuse = leaves && scene;
+    // v0.21.226 (E4477-1, me3-qa 004482, also 004477 and 004478): a scene may park the host's Shepard at the world's origin (Earth's walk from
+    // 16.6 s on; E4469-3's 'was falling' there is the same). BioD_ProEar.BioTriggerStream_0 reaches over it: the copy that follows entered it, the
+    // client's levels changed to a much later part's and the scene's own level went. Nobody walks at the origin: that entry streams nothing.
+    static uint64_t s_parkEpoch = 0;
+    static std::vector<UObject*> s_parked;             // triggers whose entry was refused: their leave is no leave either; compared only
+    if (s_parkEpoch != eb.WorldEpoch()) { s_parkEpoch = eb.WorldEpoch(); s_parked.clear(); }
+    const FVector spot = Field<FVector>(other, Actor_Location);
+    const auto parkedIn = std::find(s_parked.begin(), s_parked.end(), trigger);
+    bool parked = false;
+    if (leaves) {
+        parked = parkedIn != s_parked.end();
+        if (parked) s_parked.erase(parkedIn);
+    } else if (std::fabs(spot.X) < 1.0f && std::fabs(spot.Y) < 1.0f && std::fabs(spot.Z) < 1.0f && (scene || WorldSync::Get().HostInCinematic())) {
+        parked = true;
+        if (parkedIn == s_parked.end()) s_parked.push_back(trigger);
+    } else if (parkedIn != s_parked.end()) s_parked.erase(parkedIn);
+    const bool refuse = parked || (leaves && scene);
     static uint64_t s_epoch = 0;
     static int s_logs = 0;
     if (s_epoch != eb.WorldEpoch()) { s_epoch = eb.WorldEpoch(); s_logs = 0; }
@@ -150,7 +262,7 @@ static bool KeepLevelsInScene(UObject* trigger, UObject* other, bool leaves) {
         snprintf(where, sizeof(where), "(%.0f, %.0f, %.0f)", at.X, at.Y, at.Z);
         Log("EngineBridge: our copy of the host's Shepard " + eb.NameWithNumber(other) + (leaves ? " left " : " entered ") + eb.FullPath(trigger, 12) + " at " + where +
             (other == eb.PlayerPawn() ? ", we are in it" : ", we aren't in it") + (scene ? ", a scene plays here" : ", no scene here") + " (game mode " + std::to_string(mode) + ")" +
-            (refuse ? ": its levels stay" : ": let through"));
+            (parked ? ": a scene's parking spot, streams nothing" : refuse ? ": its levels stay" : ": let through"));
     }
     return refuse;
 }
@@ -187,6 +299,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             const bool runIt = EngineBridge::Get().OnSeqOpActivated(object);   // v0.18.0: the input's impulse is still set
             OpNet::Note(object, !runIt);                                    // v0.18.94 (census #4): counted, skipped or not
             if (!runIt) return;
+            if (TintCloneAsShepard(object, function, parms, result)) return;   // v0.21.236 (E4538-2)
         } else if (fname.Number == 0 && (fname.Index == g_hook.fellOutName.load(std::memory_order_relaxed) ||
                                          fname.Index == g_hook.outOfBoundsName.load(std::memory_order_relaxed))) {
             if (RefuseShepardFallDeath(object, fname.Index == g_hook.fellOutName.load(std::memory_order_relaxed))) return;   // v0.21.171
@@ -196,6 +309,8 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
                                   fname.Index == g_hook.triggerUntouchName.load(std::memory_order_relaxed))) return;   // v0.21.173
         } else if (parms && fname.Number == 0 && fname.Index == g_hook.onTeleportName.load(std::memory_order_relaxed)) {
             if (EngineBridge::Get().IsOnGameThread() && !KismetSync::Get().OnTeleportHandler(object, parms)) return;   // v0.18.92 (C4)
+        } else if (parms && fname.Number == 0 && fname.Index == g_hook.onPossessName.load(std::memory_order_relaxed)) {
+            if (EngineBridge::Get().IsOnGameThread() && SquadManager::Get().SkipOwnGun(object, *static_cast<UObject**>(parms))) return;   // v0.21.256
         } else if (parms && (function == g_hook.galaxyInputFn.load(std::memory_order_relaxed) ||
                              function == g_hook.pcGalaxyInputFn.load(std::memory_order_relaxed))) {
             if (EngineBridge::Get().IsOnGameThread() && !GalaxyHelm::Get().OnMapInput(object, parms)) return;   // v0.18.129: a pilot's landing asks the host
@@ -228,7 +343,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         }
         ObserveForProbes(object, function);
         g_origProcessEvent(object, function, parms, result);
-        if (tick) { EngineBridge::Get().OnAfterPlayerTick(); return; }   // v0.18.6 (T1.1): travel outside every script call
+        if (tick) { PruneFaceOnlyVOs(); EngineBridge::Get().OnAfterPlayerTick(); return; }   // v0.18.6 (T1.1): travel outside every script call
         // Post-call: after Camera.UpdateCamera has produced this frame's POV, a client
         // mirroring the host's cinematic camera overrides it (writing earlier is undone
         // by the engine's own camera update).
@@ -246,6 +361,8 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
             PowerPets::Get().AfterTurretDelayedSpawn(object);             // v0.18.38 (L2)
         } else if (fname.Number == 0 && fname.Index == g_hook.activatedName.load(std::memory_order_relaxed)) {
             if (EngineBridge::Get().IsOnGameThread()) KismetSync::Get().OnResultOpActivated(object);   // v0.18.92 (C2): host, the outputs it fired
+        } else if (parms) {
+            for (int i = 0; i < 3; ++i) if (function == g_propFn[i].load(std::memory_order_relaxed)) { NoteSceneProp(i, parms); break; }   // v0.21.236
         }
         return;
     }
@@ -299,6 +416,11 @@ void EngineBridge::RefreshGameHooks() {
         g_hook.finalizePartyFn.store(FindFunction("FinalizeParty", "SFXGUI_TeamSelect"));
         g_hook.selectAppearanceFn.store(FindFunction("ExSelectAppearance", "SFXGUI_TeamSelect"));
     }
+    if (!g_propFn[0].load()) {   // v0.21.236 (E4538-1)
+        g_propFn[1].store(FindFunction("PropUnequipWeaponForInst", "BioEvtSysTrackProp"));
+        g_propFn[2].store(FindFunction("PropUnequipWeapon", "BioEvtSysTrackProp"));
+        g_propFn[0].store(FindFunction("PropEquipWeapon", "BioEvtSysTrackProp"));
+    }
     if (g_hook.activatedName.load() == 0xFFFFFFFFu)   // v0.18.0 (P2.2)
         if (UFunction* f = FindFunction("Activated", "SequenceOp")) {
             g_hook.activatedName.store(Field<FNameRaw>(f, Object_Name).Index);
@@ -324,6 +446,8 @@ void EngineBridge::RefreshGameHooks() {
     }
     if (g_hook.onTeleportName.load() == 0xFFFFFFFFu)  // v0.18.92 (census C4)
         if (UFunction* f = FindFunction("OnTeleport", "Actor")) g_hook.onTeleportName.store(Field<FNameRaw>(f, Object_Name).Index);
+    if (g_hook.onPossessName.load() == 0xFFFFFFFFu)   // v0.21.256
+        if (UFunction* f = FindFunction("OnPossess", "Controller")) g_hook.onPossessName.store(Field<FNameRaw>(f, Object_Name).Index);
     if (g_hook.exBuyName.load() == 0xFFFFFFFFu)   // v0.14.0 (SFXGUI_Store is in SFXGame: resolvable once the index is built)
         if (UFunction* f = FindFunction("ExBuy", "SFXGUI_Store")) g_hook.exBuyName.store(Field<FNameRaw>(f, Object_Name).Index);
     if (g_hook.henchOrderNames[0].load() == 0xFFFFFFFFu) {
@@ -375,7 +499,7 @@ int32_t EngineBridge::PropertyOffset(UClass* cls, const char* name) {
     static bool s_tried = false;
     UClass* propClass = FindClass("Property");
     auto find = [&](UClass* c, const char* n) -> UObject* {
-        for (int depth = 0; c && depth < 32; ++depth, c = Field<UClass*>(c, Field_SuperField)) {
+        for (int depth = 0; IsLiveClass(c) && depth < 32; ++depth, c = Field<UClass*>(c, Field_SuperField)) {   // v0.21.276 (E4681-1)
             UObject* f = Field<UObject*>(c, Struct_Children);
             for (int k = 0; f && k < 4096; ++k, f = Field<UObject*>(f, Field_Next))
                 if (propClass && IsA(f, propClass) && strcmp(Name(f), n) == 0) return f;
@@ -399,12 +523,17 @@ int32_t EngineBridge::PropertyOffset(UClass* cls, const char* name) {
 
 bool EngineBridge::OnSeqOpActivated(UObject* op) {
     if (!IsOnGameThread() || m_inTick || !op) return true;
+    if (m_pc && !IsLiveObject(m_pc)) {           // v0.21.279: a load freed the last tick's controller; the next tick sets the new one
+        m_pc = nullptr;
+        static int s_gone = 0;
+        if (s_gone++ < 20) Log("EngineBridge: a Kismet op runs while the PlayerController of the last tick is gone (a load): none until the next tick");
+    }
     CutsceneWatch::Get().SettleSceneShepard();   // v0.21.159: the step before this one has written by now
     // v0.21.155 (E3886-1, 003893): by the names along the op's own class chain, not IsA(op, name): FindClass's index is up to 5 s old, and
     // an op class that streams in with its level (SFXGameContentLiveKismet) isn't in it yet when the level's first chain runs.
     auto isOp = [this, op](const char* name) {
         const UClass* c = ClassOf(op);
-        for (int depth = 0; c && depth < 64; ++depth, c = Field<UClass*>(c, Field_SuperField)) if (strcmp(Name(c), name) == 0) return true;
+        for (int depth = 0; IsLiveClass(c) && depth < 64; ++depth, c = Field<UClass*>(c, Field_SuperField)) if (strcmp(Name(c), name) == 0) return true;
         return false;
     };
     // v0.18.10 (WORKLIST_2026-10-23 B3): on every PC the other players' bodies follow the level's flashlight
@@ -479,6 +608,7 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         // bManualHandleOutputs, its script gives output 0 the impulse itself. Skipped, our chain ended there; CutsceneWatch then started
         // the scene at its last ops, without the steps before them (the clone set active, Shepard put into the scene's variable).
         const bool manual = isOp("SFXSeqAct_SetMultipleStreamingStates");
+        if (manual && WorldSync::Get().HoldStreamStateOp(op)) return false;   // v0.21.240 (E4544-1): its next ops start when the host's states are here
         if (manual) {
             auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
             if (outs.Data && outs.Count > 0) Field<uint32_t>(outs.Data, SeqOutputLink_Flags) |= SeqOutputLink_bHasImpulse;
@@ -503,6 +633,14 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         Call(op, "onScreenClosed", "SFXSeqAct_ShowCharacterRecordGUI", nullptr)) {
         static int s_logs = 0;
         if (s_logs++ < 20) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (the arena's squad record is the host's; our chain goes on)");
+        return false;
+    }
+    // v0.21.226 (E4481-1, me3-qa 004481: Earth's rooftops told a watching client to climb the ladder and to aim and fire): the level's control
+    // prompts are for a player who plays a squadmate. By the claim: one lent to a scene gets its prompts. Our chain goes on (Out fires by itself).
+    if (NetManager::Get().IsClient() && (NetManager::Get().IsHandshaken() || NetManager::Get().IsSimulated()) && InMission() && isOp("BioSeqAct_ShowHint") &&
+        !SquadManager::Get().IsPossessing() && SquadManager::Get().ClaimOf(NetManager::Get().MySlot()) == SquadmateID::None) {
+        static int s_logs = 0;
+        if (s_logs++ < 30) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (a control prompt; we play no squadmate and only watch)");
         return false;
     }
     // v0.21.183 (me3-qa 004192: the client stood in an empty arena for 8 minutes while the host had the game's "Challenge Failed: Try
@@ -546,6 +684,15 @@ bool EngineBridge::OnSeqOpActivated(UObject* op) {
         static std::unordered_set<UObject*> s_logged;   // once per op (Cowork 000379: 8 lines in 0.8 s while the game kept asking)
         if (s_logged.size() < 64 && s_logged.insert(op).second)
             Log("EngineBridge: our game wanted a game over (" + FullPath(op, 10) + "); the host's game goes on");
+        return false;
+    }
+    // v0.21.273 (F2-17): the level puts "the player" into cover: here that is the squadmate we play, wherever it stands. The host's Shepard goes
+    // there on the host, our copy follows. The script gives its outputs the impulse itself, so ours gets 'Success'
+    if (NetManager::Get().IsClient() && InMission() && SquadManager::Get().IsPossessing() && isOp("SFXSeqAct_ForcePlayerIntoCover")) {
+        auto& outs = Field<TArray<uint8_t>>(op, SeqOp_OutputLinks);
+        if (outs.Data && outs.Count > 0) Field<uint32_t>(outs.Data, SeqOutputLink_Flags) |= SeqOutputLink_bHasImpulse;
+        static int s_logs = 0;
+        if (s_logs++ < 30) Log("EngineBridge: skipped our own " + FullPath(op, 10) + " (it puts Shepard into cover, not our squadmate; its output fired)");
         return false;
     }
     // v0.18.8b (WORKLIST_2026-10-22c S1): an attach op that kept taking the squadmate we control is skipped here
@@ -592,6 +739,11 @@ bool EngineBridge::DetectInMission() {
     bool combatMap = IsCombatMissionMap(m_mapName);
     APawn* pawn = PlayerPawn();
     const char* pawnClass = pawn ? Name(ClassOf(pawn)) : "";
+    // v0.21.224 (E4472-1, me3-qa 004472): Earth's opening (the walk, the elevator, the trial, the attack) has a NonCombat Shepard up to
+    // BioD_ProEar_140Invasion's SFXSeqAct_ToggleCombatPawn. It is no hub: its scenes, talks and levels are the host's from the start.
+    if (combatMap && pawn && _stricmp(m_mapName.c_str(), "BioP_ProEar") == 0) return true;
+    // v0.21.242 (E4563-1, me3-qa 004563): London's forward base too, between 410LandingPad's switch to that pawn and the fight's back
+    if (combatMap && pawn && _stricmp(m_mapName.c_str(), "BioP_End001") == 0) return true;
     bool nonCombatPawn = strstr(pawnClass, "NonCombat") != nullptr;
     return combatMap && !nonCombatPawn;
 }
@@ -685,8 +837,103 @@ bool EngineBridge::TriggerVocalization(uint8_t id, APawn* instigator, APawn* rec
     return Call(gri, "TriggerVocalizationEvent", "SFXGRI", &p);
 }
 
+// v0.21.269 (me2-code, ME2 v0.21.325): does a copy turn by itself between our turns? v0.21.270 (E654-1, 004654: up to 31.8 degrees, half of all
+// turns of a copy standing still): its AI, though off, turns it to its focal point every tick; that is taken away. puppetmode 256 leaves it
+struct TurnTrack {
+    double yawMs = 0, fromMs = 0, most = 0, sum = 0;
+    int32_t yaw = 0;
+    int applies = 0, turns = 0, flips = 0, lastSign = 0;
+    int taken = 0;                                 // focal points taken away in these 5 s
+};
+static void MeasureOwnTurn(EngineBridge& eb, APawn* pawn, int32_t yaw, const FVector& vel, bool clearFocal) {
+    static std::unordered_map<APawn*, TurnTrack> s_tracks;
+    static uint64_t s_epoch = 0;
+    static int s_turnLogs = 0, s_focalLogs = 0;
+    if (s_epoch != eb.WorldEpoch() || s_tracks.size() > 256) { if (s_epoch != eb.WorldEpoch()) s_turnLogs = s_focalLogs = 0; s_epoch = eb.WorldEpoch(); s_tracks.clear(); }
+    TurnTrack& t = s_tracks[pawn];
+    const double now = EngineBridge::NowMs();
+    if (t.yawMs > 0 && now - t.yawMs < 250.0) {
+        const double own = static_cast<double>(static_cast<int16_t>((eb.Rotation(pawn).Yaw - t.yaw) & 0xFFFF)) * 360.0 / 65536.0;
+        ++t.applies;
+        t.most = std::max(t.most, std::fabs(own));
+        t.sum += std::fabs(own);
+        if (std::fabs(own) > 1.0) {
+            ++t.turns;
+            const int sign = own > 0 ? 1 : -1;
+            if (t.lastSign && sign != t.lastSign) ++t.flips;
+            t.lastSign = sign;
+        }
+    }
+    t.yaw = yaw;
+    t.yawMs = now;
+    if (t.fromMs <= 0) t.fromMs = now;
+    const bool report = now - t.fromMs >= 5000.0;
+    if (!report && !clearFocal) return;
+    AController* ai = eb.ControllerOf(pawn);
+    if (ai && (!eb.IsLiveObject(ai) || !eb.IsA(ai, "SFXAI_NativeBase"))) ai = nullptr;
+    if (report) {
+        if (t.turns > 0 && s_turnLogs++ < 300) {
+            const FVector fp = ai ? Field<FVector>(ai, Controller_FocalPosition) : FVector(0, 0, 0);
+            char b[320];
+            snprintf(b, sizeof b, " turned by itself between our turns: %d of %d times over 1 degree in 5 s, most %.1f, %.1f on average, %d changes of side; "
+                     "speed %.0f, physics %u, AI %s, focal point (%.0f, %.0f, %.0f)%s%s, taken away %d times%s", t.turns, t.applies, t.most, t.applies ? t.sum / t.applies : 0.0,
+                     t.flips, vel.Size2D(), static_cast<unsigned>(Field<uint8_t>(pawn, Actor_Physics)), ai ? "yes" : "none", fp.X, fp.Y, fp.Z,
+                     ai && Field<void*>(ai, Controller_FocalBase) ? ", a base" : "", ai && Field<void*>(ai, Controller_Focus) ? ", a focus" : "",
+                     t.taken, clearFocal ? "" : "; puppetmode 256: left");
+            Log("Puppet: " + eb.NameWithNumber(pawn) + b);
+        }
+        t.fromMs = now; t.most = t.sum = 0; t.applies = t.turns = t.flips = t.lastSign = t.taken = 0;
+    }
+    if (!clearFocal || !ai || !eb.IsA(pawn, "SFXPawn_Henchman")) return;   // enemies never turned by themselves (004655)
+    FVector& point = Field<FVector>(ai, Controller_FocalPosition);
+    void*& base = Field<void*>(ai, Controller_FocalBase);
+    void*& focus = Field<void*>(ai, Controller_Focus);
+    if (point.X == 0.0f && point.Y == 0.0f && point.Z == 0.0f && !base && !focus) return;
+    ++t.taken;
+    if (s_focalLogs++ < 40) {
+        char b[160];
+        snprintf(b, sizeof b, "'s AI is off but had a focal point (%.0f, %.0f, %.0f)%s%s: taken away", point.X, point.Y, point.Z, base ? ", a base" : "", focus ? ", a focus" : "");
+        Log("Puppet: " + eb.NameWithNumber(pawn) + b);
+    }
+    point = FVector(0, 0, 0); base = nullptr; focus = nullptr;
+}
+
+// v0.21.271 (E655-1; RUNT 004655, 004656): the pawn our own PlayerController holds, while the host places it (an enemy holds our squadmate; our
+// Shepard in the host's talk): PlayerMoveCombat (SFXGame.txt #14861) asks for the view's yaw every tick, which a locked pawn ignores
+static APawn* s_facingPawn = nullptr;
+static uint64_t s_facingEpoch = 0;
+static double s_facingMs = 0;
+static int s_facingLogs = 0;
+
+static void LetFacingGo(EngineBridge& eb) {
+    APawn* p = s_facingPawn;
+    s_facingPawn = nullptr;
+    if (!p || s_facingEpoch != eb.WorldEpoch() || !eb.IsLiveObject(p) || !eb.IsA(p, "Pawn")) return;
+    // not LockDesiredRotation(false): it also puts the class's RotationRate back (RVA 0x65eeb0)
+    Field<uint32_t>(p, Pawn_Flags578) &= ~(Pawn_bLockDesiredRotation | Pawn_bDesiredRotationSet);
+    if (s_facingLogs++ < 60) Log("Puppet: our own " + eb.NameWithNumber(p) + " turns with us again");
+}
+
+static void HoldFacing(EngineBridge& eb, APawn* pawn) {
+    if (s_facingPawn != pawn || s_facingEpoch != eb.WorldEpoch()) {
+        LetFacingGo(eb);
+        if (Field<uint32_t>(pawn, Pawn_Flags578) & Pawn_bLockDesiredRotation) return;   // the game's own lock: not ours to end
+        s_facingPawn = pawn;
+        s_facingEpoch = eb.WorldEpoch();
+        if (s_facingLogs++ < 60) Log("Puppet: the host places our own " + eb.NameWithNumber(pawn) + ": it faces as on the host, not where we look");
+    }
+    s_facingMs = EngineBridge::NowMs();
+    Field<uint32_t>(pawn, Pawn_Flags578) |= Pawn_bLockDesiredRotation;
+}
+
+void PuppetFacingTick() {
+    if (s_facingPawn && EngineBridge::NowMs() - s_facingMs > 400.0) LetFacingGo(EngineBridge::Get());
+}
+
 bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& pos, const FRotator& rot, const FVector& vel) {
     if (!pawn) return false;
+    if (NetManager::Get().IsClient() && pawn == PlayerPawn() && IsA(pawn, "BioPawn")) HoldFacing(*this, pawn);   // v0.21.271
+    if (IsA(pawn, "Pawn")) MeasureOwnTurn(*this, pawn, rot.Yaw, vel, (m_puppetMode & 256) == 0);   // v0.21.270: on unless the probe says no
     if (m_puppetMode & 1) Field<uint8_t>(pawn, Actor_Physics) = 1;   // PHYS_Walking
     Parms::SetLocation loc{ { pos.X, pos.Y, pos.Z }, 0, 0 };
     if (m_puppetMode & 4) {
@@ -860,7 +1107,7 @@ int EngineBridge::CurrentGameMode() {
 }
 
 void EngineBridge::SetMin1Health(APawn* p, bool enabled) {
-    if (!p) return;
+    if (!p || !IsA(p, "BioPawn")) return;   // v0.21.244 (E4568-1): a mounted gun is a smaller object, the flag lies past its end
     uint32_t& f = Field<uint32_t>(p, BioPawn_FlagsE1C);
     if (enabled) f |= BioPawn_bMin1Health; else f &= ~BioPawn_bMin1Health;
 }

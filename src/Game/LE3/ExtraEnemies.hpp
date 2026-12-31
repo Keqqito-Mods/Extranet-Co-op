@@ -23,6 +23,7 @@ public:
     void Initialize();
     void Tick();
     void OnFactoryPawn(APawn* pawn);               // CombatSync: a new spawner enemy was seen (host)
+    void ProbeStandInSquad(const std::string& args);   // v0.21.275 (E659-1): client: standinsquad off|on
     void ProbeSpawn(const std::string& args);      // extraenemy [netid]: copy that enemy (or the nearest) now
     // v0.15.0 (EnemyCensus): a stand-in from an archetype path, no squad (its AI is switched off once matched).
     APawn* SpawnStandIn(const std::string& archetypePath, const FVector& at, int32_t yaw, std::string* how, UObject* squad = nullptr);
@@ -36,6 +37,7 @@ private:
 
     std::vector<APawn*> m_queue;                   // host: spawner enemies to roll for (next tick)
     std::vector<ExtraEnemyPacket> m_pending;       // client: stand-ins waiting for our world to settle
+    bool m_noSquad = false;                        // v0.21.275, probe
     uint64_t m_epoch = 0;
     int m_spawnedThisWorld = 0;
     uint32_t m_rng = 0x9E3779B9u;

@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <array>
 #include <vector>
 
 #include "Network/PacketDefs.hpp"
@@ -59,6 +60,7 @@ public:
     const std::vector<SquadmateID>& Available() const { return m_available; }
     bool IsPossessing() const { return m_possessed != nullptr; }
     APawn* PossessedPawn() const { return m_possessed; }
+    static bool PutBeside(APawn* pawn, const FVector& host, int32_t hostYaw, std::string& how, bool floorOnly = false);   // v0.21.230 (E4507-1)
     APawn* HostShepardPuppet() const { return m_hostShepardPuppet; }   // v0.21.70 (WorldSync's streaming keep): client only
     APawn* OriginalShepard() const { return m_originalShepard; }   // client: our own Shepard while possessing
     bool IsLivePawn(const APawn* p) const { return p && std::find(m_pawns.begin(), m_pawns.end(), p) != m_pawns.end(); }
@@ -85,6 +87,7 @@ public:
     }
     // v0.21.89: host: Shepard's own body, the gun's Driver while the host mans a mounted gun (null if neither is a BioPawn)
     APawn* HostShepardBody();
+    void NoteShepardCopyFell();                // v0.21.246 (E4574-1): client: our copy of the host's Shepard is below the world
     APawn* LocalShepard() { return PawnForSlot(0); }   // Shepard in this world (the host's, mirrored on clients)
     SquadmateID IdentifySquadmate(APawn* pawn);
     bool IsPartyPawn(APawn* pawn);                 // Shepard or any henchman
@@ -94,6 +97,9 @@ public:
     bool HostFightEndedHere(double withinMs) const;
     // v0.21.178 (E4117-1): client: when the host's fight on this hub's own map (the arena) began, 0 when there is none
     double HubFightSinceMs() const;
+    bool SkipOwnGun(UObject* controller, UObject* op);   // v0.21.256: client: its Shepard isn't put on London's gun
+    bool GunIsHostsOnly() const;   // v0.21.265 (E643-1): client: the mounted gun of this map is the host's
+    bool HostFootGun() const { return m_footGun; }   // v0.21.254: host: on a mounted gun beside which the players fight on
     std::string HostSpecialSection() const;      // v0.7.0 item 21: "Atlas mech" etc. while the host is in one, else ""
     std::string PossessionStatus() const { return m_possessionStatus; }
     const PlayerVitalsEntry& MyVitals() const { return m_myVitals; }
@@ -112,7 +118,7 @@ public:
     bool HostShepardDead() const { return m_hostVitals.downed && m_hostVitals.health <= 0.01f; }
     // v0.21.60: client: the host's Shepard's vitals as the player list shows them (null before the first packet)
     const PlayerVitalsEntry* HostShepardVitals() const { return m_haveVitals[0] ? &m_allVitals[0] : nullptr; }
-    bool MedigelReady() const { return m_unityPower != nullptr; }   // client: Unity is on our pawn's wheel
+    bool MedigelReady() const { return m_unityPower != nullptr && m_unityOldCastMs <= 0; }   // client: Unity is on our pawn's wheel
     float ReviverDistance() const { return m_reviverDistance; }      // host: nearest co-op player up, units (-1 none)
     // v0.6.0: seconds left before a downed host dies (-1 = no timer); the squad's medi-gel (-1 unknown).
     float BleedOutSeconds() const;
@@ -149,15 +155,31 @@ private:
     void ClientTick(double now);
     void UpdatePossession(double now);
     void HostSpecialTick();                  // v0.7.0 item 21
+    void LondonGunTick(double now);          // v0.21.256: host: the players' squadmates come to London's gun
+    bool ClaimedSquadHere();                 // host: a ready player's claimed squadmate is a pawn here and stays
+    void FootGunDownTick(double now);        // v0.21.254: a player down while the host can't leave the gun; v0.21.275: can't help at all
+    std::string HostCantHelp();              // v0.21.275 (D35), both sides: why the host can't get a downed player up, empty = it can
+    bool SomebodyUpBefore(double deadlineMs) const;   // host: a downed player gets up by itself before then (0 = no limit)
+public:
+    float SelfUpSeconds() const;             // client: until we get up by ourselves, -1 none
+private:
+    double m_mySelfUpMs = 0;                 // client: that wait began
+    bool FreeFromPoint(uint8_t slot, APawn* p, double now);   // v0.21.254 (SquadStoryBorrow.cpp)
     void HostClaimWatch(double now);         // v0.9.0 (5.2): story removed a claimed squadmate
     uint64_t m_claimWatchEpoch = 0;
     double m_claimWatchStartMs = 0;
     double m_claimMissingSince[kMaxPlayers] = {};
+    double m_claimSquadlessMs[kMaxPlayers] = {};   // v0.21.243 (E4565-1): last tick of a section without squadmates
+    bool m_squadlessTold = false;                  // client: said so once per section
+public:
+    static bool SquadlessSection();                // London's forward base: the game sends the whole squad away there
+private:
     bool m_claimSeenThisWorld[kMaxPlayers] = {};
     std::string m_squadLostNotice;           // client: why our claim was released (banner until a new claim)
     void ReleasePossession(const char* why);
     static bool LevelLeaves(APawn* pawn);           // v0.21.180: its streaming level is to be unloaded or hidden
     void ApplyRemoteTransforms(double now);
+    bool m_otherMapLogged = false;   // v0.21.273 (F2-10)
     void SendLocalTransform(double now);
     void BroadcastRoster();
     void BroadcastVitals();
@@ -174,7 +196,7 @@ private:
     void SendReviveRequest(uint8_t method, const char* why);
     void KillDownedShepard(APawn* shep, const char* why);   // host: min-1 off + lethal TakeDamage
     void UpdateMedigel(double now);
-    void DropMedigel(const char* why);
+    void DropMedigel(const char* why, bool letCastEnd = false);
     void ResetReviveWorldPointers();
     void EndReviveSession();
     void SetRagdoll(APawn*& slot, APawn* pawn, bool on, const char* who);
@@ -200,6 +222,16 @@ private:
     double m_fightReturnTryMs = 0;      // FollowHostOutOfFight
     int m_fightReturnTries = 0;
     bool m_fightDroneChecked = false;   // v0.21.178
+    void SwapArenaShepard(double now);  // v0.21.238 (E4539-1)
+    double m_arenaSwapTryMs = 0;
+    int m_arenaSwapTries = 0;
+    bool m_arenaSwapCombat = false;     // what the tries were for
+    void ArmArenaSquad(double now);     // v0.21.238
+    double m_arenaArmMs = 0;
+    int m_arenaArmTries = 0;
+    void DropLeftSceneWeapon(APawn* pawn, bool scene, double now);   // v0.21.238 (E4538-1)
+    double m_noSceneSinceMs = 0;
+    double m_leftWeaponMs = 0;
     void FollowHostOutOfFight(double now);
     void RemoveScoreDrone();
     std::string m_claimWaitWhy;         // v0.18.28 (A3): why our claimed squadmate isn't ours yet (logged on change)
@@ -212,6 +244,24 @@ private:
     double m_remoteRecvMs[kMaxPlayers] = {};                   // v0.7.0: NowMs of the last accepted transform
     uint8_t m_hostSpecialMode = 0;                             // v0.7.0 item 21: EGameModes of a special section, 0 none
     int m_lastHostMode = -1;
+    bool m_footGun = false;                                    // v0.21.254: host
+    uint64_t m_lgEpoch = 0;                                    // v0.21.256: host, London's gun: the world the next ones are about
+    int m_lgPhase = 0;                                         // 0 before, 1 squadmates called, 2 the ending scene began, 3 over
+    bool m_lgOnGun = false;
+    double m_lgSinceMs = 0, m_lgNextMs = 0;
+    std::vector<std::string> m_lgStates;                       // the streaming states we turned on
+    void LondonGunKeep(double now);                            // v0.21.259 (E591-1): every screen
+    uint64_t m_lgKeepEpoch = 0;
+    double m_lgKeepMs = 0;
+    int m_lgAgain = 0;                                         // v0.21.260: host: shown again after the game took them away
+    double m_lgGoneMs = 0;
+    std::vector<std::string> m_lgKept;                         // the claimed squadmates' levels already seen to
+    double m_footGunWaitMs = 0;                                // host: turret mode on such a map, the gun not our pawn yet
+    double m_footDownMs[kMaxPlayers] = {};                     // host: down since, while on the gun (0 = not)
+    double m_footUpTryMs[kMaxPlayers] = {};
+    bool m_footDownSolo[kMaxPlayers] = {};                     // v0.21.267: that down counts because of the solo test mode
+    int m_footFreeTries[kMaxPlayers] = {};
+    double m_footFreeMs[kMaxPlayers] = {};
     bool m_forceDown = false;                                  // v0.7.1 downhost probe
     bool m_grabbed = false;                                    // v0.8.0 item 27
     bool m_traversePuppet[kMaxPlayers] = {};        // v0.18.24 (S11.1): its player climbs; our copy floats with world collision off
@@ -225,6 +275,10 @@ private:
     std::string m_sentWeapon;
     APawn* m_sentWeaponPawn = nullptr;
     double m_lastWeaponCheckMs = 0;
+    double m_unarmedSinceMs = 0;        // v0.21.235 (U28-1): host: Shepard's hands are empty since
+    bool m_hostUnarmed = false;         // v0.21.235: client: the host's Shepard holds nothing
+    double m_weaponDiffersMs = 0;       // v0.21.235: client: our copy of Shepard holds something else than the host's since
+    int m_unarmedLogs = 0;
     double m_weaponResendMs = 0;        // v0.18.9 (22c N2): host: Shepard's weapon resent every 5 s
     // Stage 3 run 1: squadmates are parked ~2.6 km off the map until the mission script places them.
     static constexpr float kMaxCompanionStartDistance = 3000.0f;   // client: farther -> move next to Shepard first
@@ -270,6 +324,8 @@ private:
     // v0.5.0 downed pose and medi-gel revive (pointers valid within one world)
     APawn* m_ragdollShepard = nullptr;         // host: our Shepard, ragdolled while down
     APawn* m_ragdollPuppet = nullptr;          // client: the host's Shepard puppet, ragdolled while down
+    double m_puppetFellMs = -1.0e9;            // client (v0.21.246): last time it was below the world
+    bool m_puppetNoRagdoll = false;            // client: it fell out of the world in this down; no ragdoll until the host is up
     double m_reRagdollAtMs = 0;                 // v0.11.0: re-ragdoll a copy that got up while still down (v0.21.60: the host too)
     void KeepRagdollDown(APawn* shep, const char* who, double now);
     bool m_stayDownChecked = false;             // host: V2160-1 checked for this down
@@ -283,10 +339,15 @@ private:
     bool m_unityAddedByUs = false;
     float m_unityLastCooldown = 0, m_unityLastFinished = 0;
     int m_unityLastAction = 0;
+    double m_unityOldCastMs = 0;               // client (v0.21.248, E173-1): a cast already answered (or of an earlier down) runs since then, 0 none
+    bool UnityOldCastRuns(APawn* pawn, UObject* power, double now);
     double m_unityRetryMs = 0;
     float m_reviverDistance = -1.0f;           // host
     APawn* m_originalShepard = nullptr;
     AController* m_companionAI = nullptr;
+    int32_t m_companionAISlot = -1;     // v0.21.236: its GObjects slot, class and name: another object can sit at its address later
+    UObject* m_companionAIClass = nullptr;
+    Sdk::FNameRaw m_companionAIName{};
     bool m_compHadPickup = false;                // v0.13.0: bCanPickupInventory before we set it on our squadmate
     uint32_t m_compFlags574 = 0, m_compFlags578 = 0;   // v0.18.6 (T6/T7.7): its traversal flags before we turned Shepard's on
     double m_nextPossessAttemptMs = 0;

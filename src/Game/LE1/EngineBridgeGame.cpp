@@ -173,6 +173,27 @@ std::atomic<uint32_t> s_setupMainMenuName{ 0xFFFFFFFFu };
 // is skipped, EndGame's GUI mode taken off again and bTriggeredGameOver cleared; the line names every squad member and our pawn,
 // dead or not, so the death behind it can be found.
 std::atomic<uint32_t> s_spawnGameOverName{ 0xFFFFFFFFu };
+// v0.21.393 (E2066-1, me1-qa RUNT2 000066, 000069, 000097: Shepard's copy died on a far client as Saren's scene on Virmire ended, health untouched, hidden,
+// physics off): Engine Pawn.OutsideWorldBounds (Engine.txt #17998, native-called) runs KilledBy(Self), SetPhysics(0), SetHidden(TRUE) and LifeSpan 1 on a pawn
+// a PlayerController holds. On a client the host's transforms place that body and only the host's game decides its death (ME3: v0.21.171). True = refused.
+std::atomic<uint32_t> s_outOfBoundsName{ 0xFFFFFFFFu };
+bool RefuseShepardOutOfBounds(UObject* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread() || !NetManager::Get().IsClient() || !eb.IsA(pawn, "SFXPawn_Player")) return false;
+    static int s_logs = 0;
+    static double s_lastMs = -1e9;
+    const double now = EngineBridge::NowMs();
+    if (now - s_lastMs > 1000.0 && s_logs < 40 && ++s_logs) {
+        s_lastMs = now;
+        const FVector at = eb.Location(static_cast<APawn*>(pawn));
+        const FVector v = Field<FVector>(pawn, Actor_Velocity);
+        char line[200];
+        snprintf(line, sizeof line, " is outside the world's bounds here: at (%.0f, %.0f, %.0f), velocity (%.0f, %.0f, %.0f), physics %u; its death is refused on a client",
+                 at.X, at.Y, at.Z, v.X, v.Y, v.Z, static_cast<unsigned>(Field<uint8_t>(pawn, Actor_Physics)));
+        Log("EngineBridge: " + eb.NameWithNumber(pawn) + line);
+    }
+    return true;
+}
 // v0.21.257 (me1-qa 003101: the client's skipped failure screen named our copy of the host's Mako at hp -1, its HUD icon red after;
 // bCanBeDamaged off doesn't stop it: BioSiegePulseScript.OnImpact, SFXGameContent_Powers.txt #1189, calls EffectTakeDamage directly,
 // and the replayed pulse's projectile impact matched no fake cast, so PortCastFx let it through): on a client a power script's
@@ -458,6 +479,23 @@ void ConvEndGuardRestore(const char* when) {
     }
     s_convGuard = ConvEndGuard{};
 }
+// v0.21.411 (RUNT 004606: +0xc856f6 again, 'BioPawn_5 has no live AI of its own to show the squad walk'): a squadmate taken while its AI was the
+// parked BioAI_Inactive has no AI left a while later (the game frees it), so there was nothing to show. The virtual the walk calls is
+// BioAiController.PushFollowSquadLeader (+0xae8, exe 0xc5ff40), which returns at once for an AI that follows already, and every other squad member's AI gets
+// that call from the same walk: one of theirs stands in. With none in the squad, any other pawn's AI: that one may be told to follow, but the game doesn't crash.
+UObject* StandInAI(APawn* notThis, UObject* pc, bool& mate) {
+    EngineBridge& eb = EngineBridge::Get();
+    auto aiOf = [&](APawn* p) -> UObject* {
+        if (!p || p == notThis || !eb.IsLiveObject(p) || eb.IsPendingKill(p)) return nullptr;
+        UObject* c = Field<UObject*>(p, Pawn_Controller);
+        return c && c != pc && eb.IsLiveObject(c) && !eb.IsPendingKill(c) && eb.IsA(c, "BioAiController") ? c : nullptr;
+    };
+    mate = true;
+    for (APawn* p : PortGame::SquadMembers()) if (UObject* c = aiOf(p)) return c;
+    mate = false;
+    for (APawn* p : eb.CollectPawns()) if (UObject* c = aiOf(p)) return c;
+    return nullptr;
+}
 void ConvEndGuardArm(UObject* squad) {
     ConvEndGuardRestore("a second squad walk");
     EngineBridge& eb = EngineBridge::Get();
@@ -474,7 +512,16 @@ void ConvEndGuardArm(UObject* squad) {
     }
     if (!p || !pc || !eb.IsLiveObject(p) || Field<UObject*>(p, Pawn_Controller) != pc) return;
     UObject* ai = PortSquad::Get().CompanionAI();
-    if (!ai || !eb.IsLiveObject(ai) || !eb.IsA(ai, "AIController")) {
+    if (!ai || !eb.IsLiveObject(ai) || !eb.IsA(ai, "BioAiController")) {   // v0.21.411: the class the walk casts to
+        bool mate = false;
+        ai = StandInAI(p, pc, mate);
+        if (ai && s_convGuardLogs < 40) {
+            ++s_convGuardLogs;
+            Log("EngineBridge: conversation-end guard: " + eb.NameWithNumber(p) + "'s own AI is gone; " + eb.NameWithNumber(ai) +
+                (mate ? ", another squad member's," : ", of a pawn outside the squad,") + " stands in for the squad walk");
+        }
+    }
+    if (!ai) {
         if (s_convGuardLogs < 40) { ++s_convGuardLogs; Log("EngineBridge: conversation-end guard: " + eb.NameWithNumber(p) + " has no live AI of its own to show the squad walk (" + eb.NameWithNumber(squad) + "); left as it is"); }
         return;
     }
@@ -870,6 +917,7 @@ void GameDetour(UObject* object, UFunction* function, void* parms, void* result)
         ObserveForProbes(object, function);
         if (fname.Number == 0 && (fname.Index == s_setupMainMenuName.load(std::memory_order_relaxed) || fname.Index == s_profileLoadedName.load(std::memory_order_relaxed)))
             NoteProfileEvent(object, fname.Index == s_setupMainMenuName.load(std::memory_order_relaxed));   // v0.21.165
+        if (fname.Number == 0 && fname.Index == s_outOfBoundsName.load(std::memory_order_relaxed) && RefuseShepardOutOfBounds(object)) return;   // v0.21.393
         if (fname.Number == 0 && fname.Index == s_spawnGameOverName.load(std::memory_order_relaxed) && NetManager::Get().IsClient() &&
             EngineBridge::Get().IsA(object, "BioSPGame")) { ClientGameOverSkipped(object); return; }   // v0.21.251
         if (fname.Number == 0 && fname.Index == s_spawnGameOverName.load(std::memory_order_relaxed) && NetManager::Get().IsHost() &&
@@ -1056,7 +1104,7 @@ void EngineBridge::RefreshGameHooks() {
         PortHooks::g_sfUpdateName.load() != 0xFFFFFFFFu && s_fadeHolsterName.load() != 0xFFFFFFFFu && s_showMenuGuiName.load() != 0xFFFFFFFFu && s_showShopGuiName.load() != 0xFFFFFFFFu && s_beginAnimName.load() != 0xFFFFFFFFu && s_sellAllJunkName.load() != 0xFFFFFFFFu && s_pawnTickName.load() != 0xFFFFFFFFu && s_possessName.load() != 0xFFFFFFFFu &&
         GalaxyLE1::g_travelConfirmName.load() != 0xFFFFFFFFu && s_clearPathName.load() != 0xFFFFFFFFu && s_touchName.load() != 0xFFFFFFFFu && s_isMin1Name.load() != 0xFFFFFFFFu && s_resurrectName.load() != 0xFFFFFFFFu &&
         s_triggerStreamClass.load() != nullptr && s_setupMainMenuName.load() != 0xFFFFFFFFu && s_profileLoadedName.load() != 0xFFFFFFFFu &&
-        s_spawnGameOverName.load() != 0xFFFFFFFFu) return;
+        s_spawnGameOverName.load() != 0xFFFFFFFFu && s_outOfBoundsName.load() != 0xFFFFFFFFu) return;
     if (NowMs() < s_nextTryMs) return;   // a name not in the pools yet costs a whole walk: once every 2 s
     s_nextTryMs = NowMs() + 2000.0;
     if (PortHooks::g_selectResponseName.load() == 0xFFFFFFFFu) {
@@ -1099,6 +1147,13 @@ void EngineBridge::RefreshGameHooks() {
     if (s_profileLoadedName.load() == 0xFFFFFFFFu) {
         FNameRaw n{};
         if (FindName("NotifyProfileLoaded", n)) s_profileLoadedName.store(n.Index);
+    }
+    if (s_outOfBoundsName.load() == 0xFFFFFFFFu) {   // v0.21.393
+        FNameRaw n{};
+        if (FindName("OutsideWorldBounds", n)) {
+            s_outOfBoundsName.store(n.Index);
+            Log("EngineBridge: watching OutsideWorldBounds (a client's copy of the host's Shepard doesn't die of it)");
+        }
     }
     if (s_spawnGameOverName.load() == 0xFFFFFFFFu) {   // v0.21.251
         FNameRaw n{};
@@ -1180,14 +1235,14 @@ bool EngineBridge::DetectInMission() {
 
 // BioPlayerController.GameModeManager -> SFXGameModeManager.CurrentMode (LE1 numbering; SdkLayout.hpp).
 int EngineBridge::CurrentGameMode() {
-    if (!m_pc || !IsA(m_pc, "BioPlayerController")) return -1;
+    if (!PC() || !IsA(m_pc, "BioPlayerController")) return -1;
     UObject* mgr = Field<UObject*>(m_pc, BioPC_GameModeManager);
     return mgr ? Field<uint8_t>(mgr, GameModeManager_CurrentMode) : -1;
 }
 
 void EngineBridge::ReturnToMainMenu(const std::string& why, bool force) {
     if (!force && !GameState::Get().Settings().menuOnSessionEnd.load()) return;
-    if (!m_pc || !m_worldInfo || m_mapName == "None") return;
+    if (!PC() || !m_worldInfo || m_mapName == "None") return;
     std::string lower = m_mapName;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
     if (lower == "entrymenu") return;
@@ -1217,7 +1272,7 @@ namespace {
 struct PuppetSample { FVector pos; double ms; };
 struct PuppetTrack { std::vector<PuppetSample> hist; FVector vel; double movingSinceMs = 0, lastMovingMs = 0, seenLogMs = 0; FVector setVel; int seenLogs = 0; bool weSetNone = false; double stepMovedMs = 0; bool stopLogged = false;
                      bool haveYaw = false; int32_t yaw = 0;
-                     double yawLogMs = 0; int32_t lastRecvYaw = 0; bool haveRecv = false; };   // v0.21.47: the L3 yaw log   // v0.21.33: the yaw we last set (the idle dead band)   // v0.20.97: the move times; v0.20.100: what we set
+                     double yawLogMs = 0; int32_t lastRecvYaw = 0; bool haveRecv = false; int yawLogs = 0, yawJumpLogs = 0; };   // v0.21.47: the L3 yaw log   // v0.21.33: the yaw we last set (the idle dead band)   // v0.20.97: the move times; v0.20.100: what we set
 std::unordered_map<APawn*, PuppetTrack> s_puppetTrack;
 } // namespace
 FVector g_vehLastPlace, g_vehLastPlaceAt;   // v0.21.28 (me1-qa 001459): our last vehicle placement, its target and where it stood right after
@@ -1225,6 +1280,9 @@ double g_vehLastPlaceMs = 0;
 APawn* g_vehLastPlaced = nullptr;
 namespace {
 uint64_t s_puppetTrackEpoch = 0;
+// N1 (30 Dec): the switched-off AIs of copies we hold on a yaw (AController.ForcedRotation), by address and object index
+struct ForcedTurn { int32_t index; double ms; };
+std::unordered_map<UObject*, ForcedTurn> s_forced;
 int s_derivedLogs = 0;
 }
 // v0.20.48 (ME1 QA's 000723, F2): in PHYS_Walking the body's NonCombatSpeed (BioAnimNodeBlendSpeed, native) read speed 0 at velocity
@@ -1245,13 +1303,13 @@ int s_derivedLogs = 0;
 // v0.20.101 (QA 001055: with 512 the found velocity = the set one, MoveStart Default at once, NonCombatSpeed = velocity, Walk):
 // 512 is on by default; it only takes a body out of PHYS_Walking and gives back only the PHYS_Walking it took (falls, ragdolls
 // and the game's own PHYS_None are left alone).
-int g_le1BodyMoveBits = 1 | 512 | 4096 | 8192 | 16384 | 32768 | 65536;   // v0.21.97: 65536 (J2, CoverLE1: a copy's AmbientTwitches held still); v0.21.47: 4096 (L3); v0.21.48: 8192 (the aim direction); v0.21.50: 16384 (CoverLE1: a copy's combat twitches held on idle); v0.21.51: 32768 (its aim nodes on yaw 0)
+int g_le1BodyMoveBits = 1 | 512 | 4096 | 8192 | 16384 | 32768 | 65536 | 262144;   // v0.21.97: 65536 (J2, CoverLE1: a copy's AmbientTwitches held still); v0.21.47: 4096 (L3); v0.21.48: 8192 (the aim direction); v0.21.50: 16384 (CoverLE1: a copy's combat twitches held on idle); v0.21.51: 32768 (its aim nodes on yaw 0)
 
 bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& posIn, const FRotator& rot, const FVector& velIn) {
     if (!pawn) return false;
     const FVector pos = posIn;
     FVector vel = velIn;
-    if (s_puppetTrackEpoch != m_worldEpoch) { s_puppetTrackEpoch = m_worldEpoch; s_puppetTrack.clear(); }
+    if (s_puppetTrackEpoch != m_worldEpoch) { s_puppetTrackEpoch = m_worldEpoch; s_puppetTrack.clear(); s_forced.clear(); }
     {
         const double now = NowMs();
         PuppetTrack& t = s_puppetTrack[pawn];
@@ -1442,9 +1500,10 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& posIn, const
             Log("Puppet: " + NameWithNumber(pawn) + yb);
         };
         static int s_yawLogs = 0, s_yawJumpLogs = 0;
-        if (standing && tnow - yt.yawLogMs >= 1000.0 && s_yawLogs < 1500) { ++s_yawLogs; yt.yawLogMs = tnow; yawLine("1/s"); }
-        else if ((std::abs(recvStep) > 3641 || std::abs(own) > 3641) && s_yawJumpLogs < 120) {   // 3641 = 20 degrees
-            ++s_yawJumpLogs; yawLine(std::abs(recvStep) > 3641 ? "received turn" : "own turn");
+        // v0.21.418 (me1-qa): counted per pawn and world too, so that one that turns a lot leaves lines for the others
+        if (standing && tnow - yt.yawLogMs >= 1000.0 && yt.yawLogs < 300 && s_yawLogs < 6000) { ++yt.yawLogs; ++s_yawLogs; yt.yawLogMs = tnow; yawLine("1/s"); }
+        else if ((std::abs(recvStep) > 3641 || std::abs(own) > 3641) && yt.yawJumpLogs < 60 && s_yawJumpLogs < 1200) {   // 3641 = 20 degrees
+            ++yt.yawJumpLogs; ++s_yawJumpLogs; yawLine(std::abs(recvStep) > 3641 ? "received turn" : "own turn");
         }
         yt.lastRecvYaw = rot.Yaw; yt.haveRecv = true;
         yt.yaw = yawSet; yt.haveYaw = true;
@@ -1457,6 +1516,22 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& posIn, const
         Field<FRotator>(pawn, Actor_DesiredRotation) = FRotator(rot.Pitch, yawSet, rot.Roll);
         UObject* ctrl = Field<UObject*>(pawn, Pawn_Controller);
         if (ctrl && IsLiveObject(ctrl) && !IsA(ctrl, "PlayerController")) Field<FRotator>(ctrl, Actor_Rotation).Yaw = yawSet;
+    }
+    // N1 (30 Dec, me1-qa: a standing copy found 20 to 35 degrees off at each of our sets, for up to 42 s): the AI's own turn (AController's
+    // UpdatePawnRotation, +0x339f40) goes by its ForcedRotation first, and with one it writes just that into its own and the pawn's
+    // DesiredRotation; without, a leftover Focus or the AI's own DesiredRotation (often 0) wins over what we wrote. Only for a switched-off
+    // AI (BioAI_Inactive) and out of cover, as the game does; taken back when we stop moving the copy (LE1BodyPhysicsSweep). bodymove 262144
+    if (bioPawn && (g_le1BodyMoveBits & 262144)) {
+        UObject* ctrl = Field<UObject*>(pawn, Pawn_Controller);
+        if (ctrl && IsLiveObject(ctrl) && IsA(ctrl, "BioAI_Inactive") && Field<APawn*>(ctrl, Controller_Pawn) == pawn) {
+            if (Field<uint8_t>(pawn, BioPawn_CoverState) == 0) {
+                const int32_t y = yawSet & 0xFFFF;
+                const FRotator f(0, y ? y : 1, 0);   // all zero means none
+                Field<FRotator>(ctrl, Controller_ForcedRotation) = f;
+                Field<FRotator>(ctrl, Actor_DesiredRotation) = f;
+                s_forced[ctrl] = { Field<int32_t>(ctrl, Object_Index), NowMs() };
+            } else if (s_forced.erase(ctrl)) Field<FRotator>(ctrl, Controller_ForcedRotation) = FRotator(0, 0, 0);
+        }
     }
     // v0.21.48 (L3, me1-qa 001534): a copy's aim direction follows the yaw we set, as the game's PlayerMoveCombat does for the player's
     // own pawn (Vector(Rotation)); left alone it kept (1, 0, 0), world yaw 0, and the body's aim layer looked there (bodymove bit 8192,
@@ -1555,6 +1630,7 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& posIn, const
             if (g_le1BodyMoveBits & 2) Field<float>(beh, PawnBehavior_StartSpeedSnapshot) = 0.0f;
             if (g_le1BodyMoveBits & 32) Field<float>(beh, PawnBehavior_MoveStartElapsed) = 0.0f;
         }
+        if (beh && (g_le1BodyMoveBits & 131072)) Field<float>(beh, PawnBehavior_StartSpeedSnapshot) = 0.0f;   // v0.21.394 (L8's test, off by default)
     }
     Field<uint32_t>(pawn, Actor_TeleportFlags) &= ~Actor_bJustTeleported;
     return loc.ReturnValue != 0;
@@ -1565,11 +1641,17 @@ bool EngineBridge::ApplyPuppetTransform(APawn* pawn, const FVector& posIn, const
 void LE1BodyPhysicsSweep() {
     EngineBridge& eb = EngineBridge::Get();
     const double now = EngineBridge::NowMs();
+    if (s_puppetTrackEpoch != eb.WorldEpoch()) s_forced.clear();
+    for (auto it = s_forced.begin(); it != s_forced.end();) {   // N1: a talk, a scene or its own AI turns it from here on
+        if (now - it->second.ms <= 250.0 && (g_le1BodyMoveBits & 262144)) { ++it; continue; }
+        if (eb.IsLiveAt(it->first, it->second.index) && eb.IsLiveObject(it->first)) Field<FRotator>(it->first, Controller_ForcedRotation) = FRotator(0, 0, 0);
+        it = s_forced.erase(it);
+    }
     for (auto& [pawn, t] : s_puppetTrack) {
         if (!t.weSetNone) continue;
         if (!eb.IsLiveObject(pawn) || eb.IsPendingKill(pawn)) { t.weSetNone = false; continue; }
         const bool idle = t.hist.empty() || now - t.hist.back().ms > 250.0;
-        const bool ours = eb.PC() && eb.ControllerOf(pawn) == static_cast<AController*>(eb.PC());
+        const bool ours = pawn == eb.PlayerPawn();   // v0.21.396 (L8, RUNT2 000106): not its Controller field, which on the host's Shepard copy still names our PC
         if (!idle && !ours) continue;
         uint8_t& phys = Field<uint8_t>(pawn, Actor_Physics);
         if (phys == 0) phys = Physics_Walking;
@@ -1602,6 +1684,7 @@ bool EngineBridge::SetAIEnabled(APawn* pawn, bool enabled) {
         return ok;
     }
     if (!inactive || !s_frozen.count(pawn)) return !inactive;
+    if (s_forced.erase(c)) Field<FRotator>(c, Controller_ForcedRotation) = FRotator(0, 0, 0);   // N1
     Parms::NoParms n{};
     const bool ok = Call(c, "RestoreAI", "BioAiController", &n);
     s_frozen.erase(pawn);
@@ -1752,7 +1835,7 @@ bool EngineBridge::CanSave(std::string* reason) {
 
 // The game's own quick save: "quicksavegame <character>_QuickSave" through the console, next frame.
 bool EngineBridge::QuickSave() {
-    if (!m_pc || !IsA(m_pc, "BioBasePlayerController")) return false;
+    if (!PC() || !IsA(m_pc, "BioBasePlayerController")) return false;
     Parms::NoParms p{};
     Log("EngineBridge: (ME1) BioBasePlayerController.QuickSave");
     return Call(m_pc, "QuickSave", "BioBasePlayerController", &p);

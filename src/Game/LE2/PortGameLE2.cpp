@@ -38,6 +38,7 @@
 #include "HudWatchLE2.hpp"
 #include "MissionComputerLE2.hpp"
 #include "ClientDeathLE2.hpp"
+#include "JokerWatchLE2.hpp"
 #include "CoverLE2.hpp"
 #include "ClassScan.hpp"
 
@@ -310,6 +311,7 @@ void BeforePossess(APawn* pawn) { EngineBridge::Get().SetAIEnabled(pawn, false);
 // BioPlayerController, checked it once to set m_bIsStoppedForConv (+0xB7C bit 0x4000), then called an event on it anyway
 // (image from 003184, UBioConversation at the function's this: +0x2C0 owner, +0x2C8 player, +0x300 MatineeSequence). Each live
 // conversation still naming the pawn we hand back as its player takes the pawn our PlayerController has now.
+void FixTalkSeats(UObject* conv, APawn* from, APawn* to);   // TalkStageLE2.cpp (v0.21.337, E4675-1)
 static void RetargetConversationPlayer(APawn* from) {
     EngineBridge& eb = EngineBridge::Get();
     APawn* to = eb.PlayerPawn();
@@ -324,6 +326,7 @@ static void RetargetConversationPlayer(APawn* from) {
         player = to;
         Log("PortGame (ME2): conversation " + eb.NameWithNumber(o) + " named " + eb.NameWithNumber(from) + " as its player; it has " +
             eb.NameWithNumber(to) + " now (the pawn our PlayerController plays after the hand-back)");
+        FixTalkSeats(o, from, to);
     }
 }
 
@@ -887,6 +890,8 @@ bool OrderPower(APawn* caster, const FNameRaw& power, AActor* target, std::strin
 // runs on the SFXPower's old BioPower and its BioPowerScript. The game's own cinematic fake cast (the native
 // BioSeqAct_FakeUsePowerOn) marks that BioPower with m_bDisableDamageAndEffects; BioPowerScriptDesign's script helpers
 // return early on it. PortCastFx also swallows the script's OnImpact / EffectUnapply events in case a native path doesn't.
+bool IsMeleePowerLE2(const std::string& power);   // MeleeLE2.cpp
+bool MeleeFakeLE2(APawn* copy, const FNameRaw& power, AActor* target, UObject*& scriptOut, UObject*& powerOut, std::string* why);
 static UObject* PowerNamed(APawn* pawn, const FNameRaw& name) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* pm = pawn && eb.IsA(pawn, "BioPawn") ? Field<UObject*>(pawn, BioPawn_PowerManager) : nullptr;
@@ -1005,6 +1010,15 @@ static bool FakeCastLE2(APawn* copy,const FNameRaw& power, AActor* target, bool 
     scriptOut = powerOut = nullptr;
     auto fail = [&](const char* w) { if (why) *why = w; return false; };
     UObject* pw = PowerNamed(copy, power);
+    if (!noFlag && IsMeleePowerLE2(eb.FNameToString(power))) {   // v0.21.335; v0.21.338 (E356-1, RUNT2 000356): the host's Shepard's copy too, whose
+        // UsePowerOnTarget reported a melee nobody saw. Its Controller field names our PC, for which the melee's script lunges: its own one first
+        AController* c = eb.ControllerOf(copy);
+        std::string own;
+        if ((!c || c == eb.PC()) && !CastControllerForLE2(copy, own)) { if (why) *why = "the copy has no AI and none could be given (" + own + ")"; return false; }
+        const bool ok = MeleeFakeLE2(copy, power, target, scriptOut, powerOut, why);
+        if (why && !own.empty()) *why += "; controller: " + own;
+        return ok;
+    }
     if (!pw) return fail("the copy has no such power");
     UObject* old = Field<UObject*>(pw, Power_OldPower);
     UObject* script = old && eb.IsLiveObject(old) ? Field<UObject*>(old, BioPower_Script) : nullptr;
@@ -1082,7 +1096,7 @@ static bool ImpactActorsLE2(const void* parms, AActor*& caster, AActor*& impacte
 // copy nearest it (within 4000 units), as ME1's v0.20.20.
 static AActor* AimTargetlessLE2(APawn* copy, const FNameRaw& powerName) {
     EngineBridge& eb = EngineBridge::Get();
-    if (!copy || IsSelfBuffLE2(eb.FNameToString(powerName))) return nullptr;
+    if (!copy || IsSelfBuffLE2(eb.FNameToString(powerName)) || IsMeleePowerLE2(eb.FNameToString(powerName))) return nullptr;   // a swing at nobody stays so
     APawn* best = nullptr;
     float bestD2 = 4000.0f * 4000.0f;
     const FVector c = eb.Location(copy);
@@ -2322,7 +2336,9 @@ bool SetBlackScreen(UObject* handler, bool show) {
 // can take the controller out of it with our bit still set; nothing brought it back. Once a second, every such controller
 // outside Disabled/Dying is switched off again the game's way (our bit cleared and set: PopState + GotoState('Disabled')).
 // Pushed states (our casts' UsingPower on top of Disabled, custom actions, reactions) get 6 s to end first.
-static void AIOffWatchTick() {
+bool AiFireSkipOn();     // v0.21.327 (EngineBridgeGame.cpp)
+void AiFireNameTick();
+static void AIOffWatchTick() {   // v0.21.327: a FiringWeapon left on top of Disabled ends the game's way first (CancelAction, as SFXSeqAct_FireWeaponAt.CancelFire)
     static double s_lastMs = 0;
     static uint64_t s_epoch = 0;
     static std::unordered_map<AController*, double> s_since;   // first seen out of Disabled
@@ -2332,6 +2348,7 @@ static void AIOffWatchTick() {
     const double now = EngineBridge::NowMs();
     if (now - s_lastMs < 1000.0) return;
     s_lastMs = now;
+    AiFireNameTick();
     if (!NetManager::Get().IsActive() || !eb.InGame()) { s_since.clear(); return; }
     std::unordered_map<AController*, double> seen;
     for (APawn* pawn : eb.CollectPawns()) {
@@ -2357,6 +2374,10 @@ static void AIOffWatchTick() {
         const double since = it != s_since.end() ? it->second : now;
         seen[ctrl] = since;
         if (waits && now - since < 6000.0) continue;
+        if (state == "FiringWeapon" && AiFireSkipOn() && NetManager::Get().IsClient() && eb.IsA(ctrl, "SFXAI_Core")) {   // the EnableAI pair below does nothing while Kismet's own bit is set (0x44)
+            struct { int32_t nReason; } c{ 0 };
+            eb.Call(ctrl, "CancelAction", "SFXAI_Core", &c);
+        }
         Parms::EnableAI on{ 1u, AIRequester_Coop, 0 }, off{ 0u, AIRequester_Coop, 0 };
         eb.Call(ctrl, "EnableAI", "SFXAI_NativeBase", &on);
         eb.Call(ctrl, "EnableAI", "SFXAI_NativeBase", &off);
@@ -2537,6 +2558,9 @@ static std::string NotShownHere(UObject* trigger) {
 bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
     if (!parms || Field<void*>(object, Object_Class) != g_triggerClass.load(std::memory_order_relaxed)) return false;
     if (!NetManager::Get().IsClient()) return false;
+    // v0.21.340 (E4733-1, RUNT 004733): a load destroys our PlayerController and frees it before our next tick; a trigger event in between read it here
+    // (EngineBridge::PlayerPawn) and crashed. Without one there is nothing of ours to hold
+    if (UObject* pc = EngineBridge::Get().PC(); !pc || !EngineBridge::Get().IsLiveObject(pc) || !EngineBridge::Get().IsA(pc, "PlayerController")) return false;
     // v0.21.216 (me2-qa 003914): our copy of the host's Shepard, moved by our own scene: the scene's places aren't a player's walk. Not
     // run later: a trigger he left stays its tier's current one until another's DoTouch replaces it (v0.21.198)
     // Any other scene on our screen (me2-qa 003915, Exp1Lvl4's opening: BioD_Exp1Lvl4_Stage1_1 went 0-4 s after our mirror took his
@@ -2544,13 +2568,14 @@ bool HoldTriggerEvent(UObject* object, const FNameRaw& fname, void* parms) {
     if (APawn* shep = PortSquad::Get().LocalShepard(); shep && *static_cast<UObject**>(parms) == shep) {
         const bool leaves = fname.Index == g_untouchName.load(std::memory_order_relaxed);
         const bool part = PortScenes::Get().ShepardCopyInOurScene();
-        if (part || (leaves && PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()))) {
+        const bool watch = JokerWatchLE2::NoStreaming();   // v0.21.309
+        if (part || watch || (leaves && PortGame::IsCinematicMode(EngineBridge::Get().CurrentGameMode()))) {
             static int s_copyLogs = 0;
             static uint64_t s_copyEpoch = 0;
             if (s_copyEpoch != EngineBridge::Get().WorldEpoch()) { s_copyEpoch = EngineBridge::Get().WorldEpoch(); s_copyLogs = 0; }
             if (s_copyLogs++ < 20)
                 Log("PortGame (ME2): our copy of the host's Shepard " + std::string(leaves ? "left " : "entered ") + EngineBridge::Get().NameWithNumber(object) +
-                    (part ? " in our own scene" : " while a scene plays here") + ": no streaming for it");
+                    (part ? " in our own scene" : watch ? " while we watch the host's scene" : " while a scene plays here") + ": no streaming for it");
             return true;
         }
         // v0.21.220 (me2-qa 003924/003935: the levels under Exp1Lvl4's start went within 0.3 s of the scene's end, by nothing we log)
@@ -3347,6 +3372,8 @@ void MissionFailClear(const char* why) {
 }
 } // namespace
 
+namespace PortGame { bool HostFailedLE2() { return s_mfClientShown; } }   // v0.21.304: the host's mission-failed screen is up (JokerWatchLE2)
+
 void ClientEndGameLE2::MissionFailTick() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
@@ -3471,7 +3498,7 @@ void FireBlockLE2::Tick() {
     static int s_logs = 0;
     static uint64_t s_epoch = 0;
     EngineBridge& eb = EngineBridge::Get();
-    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_was = nullptr; s_logs = 0; g_pawn.store(nullptr); }
+    if (eb.WorldEpoch() != s_epoch) { s_epoch = eb.WorldEpoch(); s_was = nullptr; s_logs = 0; g_pawn.store(nullptr); g_down.store(nullptr); }
     if (!g_bioPawnTick.load()) {
         static double s_nextTryMs = 0;
         if (EngineBridge::NowMs() >= s_nextTryMs) {
@@ -3504,6 +3531,18 @@ void FireBlockLE2::Tick() {
         s_was = want;
     }
     g_pawn.store(want);
+    // v0.21.330 (ME3 v0.21.165, E3955-1): the input lock of a downed player covers moving and looking only; a trigger held or pressed still fired
+    APawn* down = NetManager::Get().IsClient() && mine && sq.MyDownSeen() && eb.InGame() && eb.IsLiveObject(mine) && !eb.IsPendingKill(mine) && eb.IsA(mine, "BioPawn") ? mine : nullptr;
+    if (down != g_down.load()) {
+        if (down) {
+            Parms::PawnStopFire sf{ 0 };
+            eb.Call(down, "StopFire", "Pawn", &sf);
+        }
+        static int s_downLogs = 0;
+        if (s_downLogs < 40 && ++s_downLogs)
+            Log(down ? "PortGame (ME2): we are down: our " + eb.NameWithNumber(down) + " doesn't fire until it is up again" : std::string("PortGame (ME2): our fire input is back on"));
+        g_down.store(down);
+    }
 }
 
 namespace PortGame {
@@ -3537,7 +3576,108 @@ bool SetNoDamage(APawn* pawn, bool on) {
     }
     return true;
 }
-void ProbeTick() { NoDamageTick(); Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
+void TurnWatchTick();   // v0.21.325 (EngineBridgeGame.cpp)
+// v0.21.326 (T1b, RUNT2 000300: the client's own Kasumi stood with DesiredRotation -86.9 for minutes; BioPlayerController.PlayerMoveCombatOrExplore sets it
+// every tick, SFXGame.txt:78416): an AI's custom action locks its pawn's facing until the action's state is popped (SFXAI_Core.CustomAction, :70466/:70490),
+// and we take the pawn over in between. Locked for 1 s of play with the same wanted yaw, out of cover: unlocked, as PoppedState does. Every change is logged
+static bool s_playedUnlock = true;   // probe `playedlock on|off`
+static double s_viewLeft = 0, s_viewPerMs = 0, s_viewMs = 0;   // probe `turnview <degrees> <ms>`: only the view turns, as by the mouse (PlayerWalking.UpdateRotation)
+static void TurnViewTick() {
+    if (s_viewLeft == 0) return;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    const double now = EngineBridge::NowMs();
+    if (!pc || !eb.InGame()) { s_viewLeft = 0; return; }
+    double step = s_viewPerMs * std::min(100.0, now - s_viewMs);
+    s_viewMs = now;
+    if (std::fabs(step) >= std::fabs(s_viewLeft)) step = s_viewLeft;
+    s_viewLeft -= step;
+    if (std::fabs(s_viewLeft) < 0.001) s_viewLeft = 0;
+    Field<FRotator>(pc, Actor_Rotation).Yaw += static_cast<int32_t>(std::lround(step * 65536.0 / 360.0));
+    if (s_viewLeft == 0) Log("Probe: turnview: done, view yaw " + std::to_string(Field<FRotator>(pc, Actor_Rotation).Yaw & 0xFFFF));
+}
+void TurnViewProbe(const std::string& arg) {
+    double deg = 0, ms = 0;
+    if (std::sscanf(arg.c_str(), "%lf %lf", &deg, &ms) < 1 || deg == 0 || std::fabs(deg) > 360.0) { Log("Probe: turnview <degrees, + right, at most 360> [ms 1000]"); return; }
+    if (!(ms >= 50.0 && ms <= 20000.0)) ms = 1000.0;
+    s_viewLeft = deg; s_viewPerMs = deg / ms; s_viewMs = EngineBridge::NowMs();
+    char b[120];
+    snprintf(b, sizeof b, "Probe: turnview %.0f degrees in %.0f ms, the view only", deg, ms);
+    Log(b);
+}
+void PlayedLockProbe(const std::string& arg) {
+    if (arg.rfind("on", 0) == 0) s_playedUnlock = true; else if (arg.rfind("off", 0) == 0) s_playedUnlock = false;
+    Log(std::string("Probe: playedlock ") + (s_playedUnlock ? "on: a facing left locked is unlocked after 1 s of play" : "off: only logged"));
+}
+static double s_stormUntilMs = 0;   // v0.21.329: probe `storm <ms>` (with the forward key held), and a line when our storm starts or ends
+static void StormTick() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    if (!pc || !eb.InGame() || !eb.IsA(pc, "BioPlayerController")) { s_stormUntilMs = 0; return; }
+    if (s_stormUntilMs > 0) {
+        const bool on = EngineBridge::NowMs() < s_stormUntilMs;
+        Field<uint8_t>(pc, BioPC_bWantsToStorm) = on ? 1 : 0;
+        if (!on) { s_stormUntilMs = 0; Log("Probe: storm: over"); }
+    }
+    static bool s_was = false;
+    static int s_lines = 0;
+    const bool storming = (Field<uint32_t>(pc, BioPC_Flags0B7C) & BioPC_bStorming) != 0;
+    if (storming == s_was) return;
+    s_was = storming;
+    APawn* me = eb.PlayerPawn();
+    if (me && s_lines < 40) { ++s_lines; Log("PortGame (ME2): our " + eb.NameWithNumber(me) + (storming ? " starts to storm" : " stops storming") + ", speed " + std::to_string(static_cast<int>(Field<FVector>(me, Actor_Velocity).Size2D()))); }
+}
+void StormProbe(const std::string& arg) {
+    double ms = std::atof(arg.c_str());
+    if (!(ms >= 100.0 && ms <= 20000.0)) ms = 3000.0;
+    s_stormUntilMs = EngineBridge::NowMs() + ms;
+    Log("Probe: storm: wanted for " + std::to_string(static_cast<int>(ms)) + " ms (hold the forward key)");
+}
+void MeleeProbe() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    APawn* me = eb.PlayerPawn();
+    const bool ok = pc && me && eb.IsA(pc, "BioPlayerController") && Field<UObject*>(me, Pawn_Weapon) && eb.Call(pc, "ActivateMelee", "BioPlayerController", nullptr);
+    std::string has;   // v0.21.332 (E312-1): does the pawn have the weapon's melee power at all?
+    UObject* w = me ? Field<UObject*>(me, Pawn_Weapon) : nullptr;
+    UObject* beh = me && eb.IsA(me, "BioPawn") ? Field<UObject*>(me, BioPawn_Behavior) : nullptr;
+    if (w && beh && eb.IsLiveObject(w) && eb.IsLiveObject(beh) && eb.IsA(w, "SFXWeapon")) {
+        struct { FNameRaw nm; UObject* ReturnValue; } fp{ Field<FNameRaw>(w, Weapon_MeleePowerName), nullptr };
+        const bool asked = eb.Call(beh, "FindPower", "BioEpicPawnBehavior", &fp);
+        has = "; its power " + eb.FNameToString(fp.nm) + ": " + (!asked ? "FindPower not called" : fp.ReturnValue ? "it has it" : "it does NOT have it");
+    }
+    Log("Probe: melee: " + (me ? eb.NameWithNumber(me) : std::string("no pawn")) + has + (ok ? ": ActivateMelee called" : ": NOT called (no pawn, no weapon or no function)"));
+}
+static void PlayedLockTick() {
+    static APawn* s_pawn = nullptr;
+    static int s_was = -1, s_lines = 0;
+    static int32_t s_yaw = 0;
+    static double s_sinceMs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = NetManager::Get().IsClient() ? PortSquad::Get().PossessedPawn() : nullptr;
+    if (!me || !eb.IsLiveObject(me) || !eb.IsA(me, "BioPawn")) { s_pawn = nullptr; return; }
+    const double now = EngineBridge::NowMs();
+    const bool locked = (Field<uint32_t>(me, Pawn_Flags5E0) & Pawn_bLockDesiredRotation) != 0;
+    const int32_t wanted = Field<FRotator>(me, Pawn_DesiredRotation).Yaw;
+    if (me != s_pawn) { s_pawn = me; s_was = -1; s_sinceMs = now; s_yaw = wanted; }
+    if (static_cast<int>(locked) != s_was) {
+        if (s_lines < 40 && (locked || s_was == 1)) {
+            ++s_lines;
+            Log("PortGame (ME2): the facing of our " + eb.NameWithNumber(me) + " is " + (locked ? "LOCKED" : "free") + ", wanted yaw " + std::to_string(wanted & 0xFFFF) + ", body " + std::to_string(eb.Rotation(me).Yaw & 0xFFFF));
+        }
+        s_was = locked; s_sinceMs = now; s_yaw = wanted;
+    }
+    if (!locked) return;
+    if (wanted != s_yaw || Field<UObject*>(me, BioPawn_CurrentLink) || static_cast<int>(eb.CurrentGameMode()) != 0 || Field<uint8_t>(me, Actor_Physics) != Physics_Walking) { s_yaw = wanted; s_sinceMs = now; return; }
+    if (!s_playedUnlock || now - s_sinceMs < 1000.0) return;
+    s_sinceMs = now;
+    struct { uint32_t Lock, InUnlockWhenReached; } u{ 0, 0 };   // APawn_execLockDesiredRotation_Parms (Engine_f_structs.h:22248)
+    const bool ok = eb.Call(me, "LockDesiredRotation", "Pawn", &u);
+    if (s_lines < 40) { ++s_lines; Log("PortGame (ME2): locked for 1 s of play, left over from its AI: LockDesiredRotation(false) " + std::string(ok ? "called" : "FAILED")); }
+}
+void MeleeTryTick();   // MeleeLE2.cpp
+void TalkSeatTick();   // TalkStageLE2.cpp (v0.21.338)
+void ProbeTick() { MeleeTryTick(); TalkSeatTick(); TurnWatchTick(); TurnViewTick(); StormTick(); PlayedLockTick(); NoDamageTick(); Stage1Probe::Get().Tick(); PowerWheelRoute::Tick(); AIOffWatchTick(); PossessWatchTick(); PortGame::KeepHeldLevel("the tick"); LevelKeepLE2::ReplayTick(); OwnCastCheckTick(); StoreCredits::Tick(); FireBlockLE2::Tick(); PhysicsWatchTick(); SceneEndTick(); GestureModeTick(); ClientEndGameLE2::Tick(); HeavyLE2::Tick(); GalaxyLE2::Tick(); HammerLE2::Tick(); ClientDeathLE2::Tick(); CoverLE2::Tick(); WheelLE2::Tick(); RankHelperLE2::Tick(); MedigelLE2::Tick(); ClientLoadoutCloseTick(); LateChainTick(EngineBridge::NowMs()); StrandedCinematicTick(EngineBridge::NowMs()); StartupCapTick(EngineBridge::NowMs()); HudWatchLE2::Tick(); MissionComputerLE2::Tick(); JokerWatchLE2::Tick(); }   // v0.19.25: item 7, the game's wheel for a client
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

@@ -1185,7 +1185,7 @@ void LookNote(const std::string& why) {
 
 // our inventory holds an armour with that key, made if missing (the client's inventory is the host's save's; the next host save load
 // replaces it)
-bool EnsureArmor(APawn* pawn, const std::string& key) {
+bool EnsureArmor(APawn* pawn, const std::string& key, const char* what = "armour") {
     EngineBridge& eb = EngineBridge::Get();
     UObject* inv = Inventory(pawn);
     if (!inv) return false;
@@ -1204,7 +1204,7 @@ bool EnsureArmor(APawn* pawn, const std::string& key) {
     if (!imp || !eb.Call(imp, "LoadGameItem", "BioItemImporter", &m) || !m.ReturnValue) return false;
     Parms::InventoryAdd a{ m.ReturnValue, -1 };
     eb.Call(inv, "Add", "BioInventory", &a);
-    Log("PortGame (ME1): the host's look: made armour " + key + " in our inventory (it had none)");
+    Log(std::string("PortGame (ME1): the host's look: made ") + what + " " + key + " in our inventory (it had none)");
     return true;
 }
 
@@ -1234,6 +1234,30 @@ void ReadyHubBody(APawn* body, APawn* shepard) {
             LookNote("the host's body lacks equip flags, and " + std::string(f ? "no attributes to put ours in" : "our Shepard has none either"));
         }
     }
+}
+
+// v0.21.408 (me1-qa RUNT 004577): the host's body is made without weapons. It gets copies of what our own Shepard carries (the host's save's), in
+// its own inventory, holstered; hidden while the crew outfit is on. Once per body: a weapon the host swaps later isn't followed
+void BodyWeapons(APawn* body, APawn* shepard) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!body || !shepard || body == shepard || !eb.IsLiveObject(body) || !eb.IsLiveObject(shepard)) return;
+    UObject* inv = Inventory(body);
+    if (!inv || inv == Inventory(shepard)) { LookNote("the host's body has no inventory of its own; no weapons for it"); return; }
+    std::string done;
+    for (uint8_t g : { uint8_t{4}, uint8_t{0}, uint8_t{1}, uint8_t{2} }) {
+        std::vector<UObject*> eq;
+        EquippedIn(shepard, g, eq);
+        if (eq.empty()) continue;
+        const std::string key = ItemKey(eq.front());
+        const std::string why = EnsureArmor(body, key, "weapon") ? SetGearLE1(body, g, key) : std::string("couldn't be made");
+        done += (done.empty() ? "" : ", ") + key + (why.empty() ? "" : " NOT (" + why + ")");
+    }
+    Log("PortGame (ME1): the host's body " + eb.NameWithNumber(body) + " carries our Shepard's weapons: " + (done.empty() ? std::string("none") : done));
+}
+void HideBodyWeapons(APawn* body, bool hide) {
+    UObject* e = Equipment(body);
+    Parms::BoolParm h{ hide ? 1u : 0u };
+    if (e) EngineBridge::Get().Call(e, "SetHiddenForAllWeapons", "BioEquipment", &h);
 }
 
 void ApplyLook(APawn* pawn, const char* what) {
@@ -1335,6 +1359,7 @@ void ShepLookTick() {
         if (has >= 0 && (has == 1) != s_lookCrew && s_ownTries < 20) {
             ++s_ownTries;
             Parms::BoolParm on{ s_lookCrew ? 1u : 0u };
+            HideBodyWeapons(own, s_lookCrew);   // v0.21.409: the game hides the weapons with the outfit and shows them with the armour (BioSeqAct_HideAllWeapons)
             const bool ok = eb.Call(Behavior(own), "ForceArmorOverride", "BioPawnBehavior", &on);
             Log("PortGame (ME1): our own Shepard " + eb.NameWithNumber(own) + (s_lookCrew ? " into" : " out of") + " the crew outfit, as the host's" +
                 (ok ? "" : " (call FAILED)") + ", now " + std::to_string(CrewOutfitOf(own)));
@@ -1343,13 +1368,20 @@ void ShepLookTick() {
     if (APawn* hb = PortGame::HostBody()) {
         static APawn* s_armoured = nullptr;
         static uint64_t s_armouredEpoch = 0;
-        if (s_armouredEpoch != eb.WorldEpoch()) { s_armouredEpoch = eb.WorldEpoch(); s_armoured = nullptr; }
+        static APawn* s_armed = nullptr;   // v0.21.408
+        if (s_armouredEpoch != eb.WorldEpoch()) { s_armouredEpoch = eb.WorldEpoch(); s_armoured = nullptr; s_armed = nullptr; }
         if (!s_lookCrew) {
-            if (s_armoured != hb) { ReadyHubBody(hb, PortSquad::Get().LocalShepard()); s_armoured = hb; }
+            if (s_armoured != hb) { ReadyHubBody(hb, PortSquad::Get().LocalShepard()); s_armoured = hb; if (s_armed == hb) HideBodyWeapons(hb, false); }
             ApplyLook(hb, "the host's body");
+            if (s_armed != hb && eb.WorldSettled() && PortSquad::Get().LocalShepard()) {
+                s_armed = hb;
+                BodyWeapons(hb, PortSquad::Get().LocalShepard());
+                HideBodyWeapons(hb, false);
+            }
         } else if (s_armoured == hb) {
             s_armoured = nullptr;
             s_lookDone.erase(hb);
+            HideBodyWeapons(hb, true);
             Parms::BoolParm on{ 1u };
             const bool ok = Behavior(hb) && eb.Call(Behavior(hb), "ForceArmorOverride", "BioPawnBehavior", &on);
             Log("PortGame (ME1): the host's body " + eb.NameWithNumber(hb) + " back in the crew outfit, as the host's Shepard" + (ok ? "" : " (call FAILED)"));
@@ -1361,6 +1393,14 @@ void ShepLookTick() {
 void ProbeGearLE1(APawn* pawn, const std::string& args) {
     EngineBridge& eb = EngineBridge::Get();
     const std::string who = eb.NameWithNumber(pawn);
+    if (args == "outfit crew" || args == "outfit armour") {   // v0.21.409: what the levels do on the way into and out of the Normandy: the weapons, then the outfit
+        const bool crew = args == "outfit crew";
+        HideBodyWeapons(pawn, crew);
+        Parms::BoolParm on{ crew ? 1u : 0u };
+        const bool ok = Behavior(pawn) && eb.Call(Behavior(pawn), "ForceArmorOverride", "BioPawnBehavior", &on);
+        Log("Probe: gear " + who + " " + args + (ok ? "" : ": the call FAILED") + ", crew outfit now " + std::to_string(CrewOutfitOf(pawn)));
+        return;
+    }
     if (args.rfind("set ", 0) == 0) {
         const std::string rest = args.substr(4);
         const size_t sp = rest.find(' ');

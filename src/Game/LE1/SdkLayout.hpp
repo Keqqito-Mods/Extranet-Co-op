@@ -91,6 +91,8 @@ constexpr size_t BioWorldInfo_PlayerSquad = 0x0ADC;         // ABioPlayerSquad* 
 constexpr size_t BioWorldInfo_CurrentGame = 0x0AE4;         // UBioSaveGame* (ME1's save/load object)
 constexpr size_t BioSaveGame_CharacterID = 0x00E8;          // v0.21.182: FString m_sCharacterID (the career folder; SDK LE1 SFXGame_classes.h UBioSaveGame)
 static_assert(BioSaveGame_CharacterID == 0xE8, "LE1 UBioSaveGame.m_sCharacterID");
+constexpr size_t BioSaveGame_Flags = 0x0290;              // v0.21.402: the bitfield that holds m_bLastSaveSuccess (SDK LE1 SFXGame_classes.h)
+constexpr uint32_t BioSaveGame_LastSaveSuccess = 0x00000800;
 constexpr size_t BioGamerProfile_LastSaveGame = 0x0140;     // v0.21.203: FString m_sLastSaveGame (SDK LE1 SFXGame_classes.h UBioGamerProfile; read at exe 0xadb5dd)
 static_assert(BioGamerProfile_LastSaveGame == 0x140, "LE1 UBioGamerProfile.m_sLastSaveGame");
 constexpr size_t BioWorldInfo_GlobalVariables = 0x0AFC;     // UBioGlobalVariableTable*
@@ -212,6 +214,9 @@ constexpr size_t Behavior_LeaveActionStation = 0x0240;      // int m_nLeaveActio
                                                             // the station's latent action reads (ProxyTakeDamage sets 2 = combat exit)
 constexpr uint32_t Behavior_bTargetable         = 0x00004000;
 constexpr uint32_t Behavior_bTargetableOverride = 0x00008000;   // the Mako entry sets both (override TRUE, targetable FALSE)
+constexpr uint32_t Behavior_bCombatTargetable         = 0x00010000;   // the solo test mode (SoloLE1); SFXGame_classes.h LE1: 0x0274
+constexpr uint32_t Behavior_bCombatTargetableOverride = 0x00020000;
+static_assert(Behavior_bTargetableOverride << 2 == Behavior_bCombatTargetableOverride, "m_bTargetable, ..Override, m_bCombatTargetable, ..Override");
 constexpr uint32_t Behavior_bMin1HealthOverride = 0x00000010;   // same word (0x274)
 constexpr uint32_t Behavior_bMin1Health         = 0x00000020;
 constexpr size_t Conversation_DialogMode = 0x0274;          // int m_nDialogMode (UBioConversation)
@@ -513,10 +518,17 @@ static_assert(Cover2Actions_BlendTimes == 0x124 && Cover2Transition_Flags == 0x1
 // SFXGame_classes.h, 0x568), the camera mode the player's camera runs now
 constexpr size_t SFXCamera_CurrentCameraMode = 0x0568;
 static_assert(SFXCamera_CurrentCameraMode == 0x568, "SDK LE1 ASFXCameraNativeBase");
+constexpr size_t SFXCamera_Flags58C = 0x058C;               // v0.21.410 (E2155-1): bDisabled, the view stays on its last picture
+constexpr uint32_t SFXCamera_bDisabled = 0x00000001;
+static_assert(SFXCamera_Flags58C == 0x58C && SFXCamera_bDisabled == 0x1, "SDK LE1 ASFXCameraNativeBase bDisabled");
 constexpr size_t PawnBehavior_BackupAnimSets = 0x034C;      // TArray<UAnimSet*>
 constexpr size_t PawnBehavior_MatineeFlags = 0x0578;
 constexpr uint32_t PawnBehavior_bInMatinee = 0x00000080;
 constexpr uint32_t PawnBehavior_bIsFeigningDeath = 0x04000000;   // v0.21.224: m_bIsFeigningDeath, same dword (SDK LE1 SFXGame_classes.h)
+constexpr uint32_t PawnBehavior_bCanUseDeathCapabilities = 0x08000000;   // v0.21.389: same dword (UBioPawnBehavior.m_bCanUseDeathCapabilities)
+constexpr size_t PawnBehavior_DeathCapabilityTime = 0x056C;     // v0.21.389: float m_fDeathCapabilityActivationTime (2 s)
+static_assert(PawnBehavior_bCanUseDeathCapabilities == (PawnBehavior_bIsFeigningDeath << 1) && PawnBehavior_DeathCapabilityTime + 0xC == PawnBehavior_MatineeFlags,
+              "SDK LE1 UBioPawnBehavior death capability");
 constexpr size_t PawnBehavior_RemainInRagdoll = 0x0530;         // v0.21.224: int m_nRemainInRagdoll (FeignDeath counts it; >0 keeps a ragdoll down)
 static_assert(PawnBehavior_RemainInRagdoll == 0x530 && PawnBehavior_bIsFeigningDeath == (1u << 26), "SDK LE1 UBioPawnBehavior feign death");
 constexpr size_t SkelMeshComp_AnimSets = 0x031C;            // TArray<UAnimSet*>
@@ -578,6 +590,7 @@ constexpr size_t PawnType_Appearance = 0x0188;             // UBio_Appr_Characte
 constexpr size_t ApprCharacter_ItemRaceType = 0x0189;      // uint8 m_ItemRaceType (UBio_Appr_Character)
 constexpr size_t Equipment_Equipped = 0x006C;              // UBioItemEquippable* m_aEquipped[5] (UBioEquipment): 1 armor, 2 grenade, 3 omni-tool, 4 bio-amp
 constexpr size_t Equipment_QuickSlots = 0x0094;            // ABioWeapon* m_QuickSlotArray[4], by ranged type
+constexpr uint8_t Equipment_SlotPistol = 0;                // EBioItemWeaponRangedType.ITEM_WEAPON_RANGED_PISTOL
 constexpr size_t Equipment_Flags = 0x00B4;                 // m_bIsQuickSlotActive 0x1, m_bAreWeaponsHidden 0x2 (UBioEquipment)
 constexpr uint32_t Equipment_bQuickSlotActive = 0x1;
 constexpr size_t Equipment_QuickSlotCurrent = 0x00B8;      // uint8 m_eQuickSlotCurrent (the ranged type in hand)
@@ -647,6 +660,9 @@ constexpr size_t FSMComp_PendingState = 0x0090;            // UBioState* (UBioFS
 constexpr size_t FSMComp_PendingChange = 0x00A0;           // uint8 PendingStateChange
 constexpr size_t BioState_StateName = 0x0070;              // FName (UBioState)
 constexpr size_t BioDoor_PlayerWithinProximity = 0x0408;  // APawn* m_oPlayerWithinDoorProximity (ABioDoor; v0.20.56)
+constexpr size_t ActorBehavior_UseRange = 0x0250;           // v0.21.398: float m_fUseRange (UBioActorBehavior, SDK LE1 SFXGame_classes.h)
+constexpr uint32_t ActorBehavior_bUseRangeOverride = 0x00040000;   // v0.21.398: of the flags at 0x0274
+constexpr size_t BioActorType_UseRange = 0x00C4;           // v0.21.398: float m_fUseRange (UBioActorType)
 constexpr size_t BioDoor_FarCloseDistance = 0x0410;       // float m_fFarCloseDistance (ABioDoor; default 1000)
 constexpr size_t SeqObj_ParentSequence = 0x0070;           // USequence* (USequenceObject)
 // v0.19.0 story borrowing (ME3's SquadStoryBorrow): what the story is doing with an actor
@@ -663,6 +679,7 @@ constexpr size_t Pawn_CylinderComponent = 0x0488;            // APawn.CylinderCo
 constexpr size_t CylinderComponent_CollisionHeight = 0x0220; // UCylinderComponent.CollisionHeight (float)
 static_assert(Pawn_CylinderComponent == 0x0488 && CylinderComponent_CollisionHeight == 0x0220, "SDK LE1 APawn.CylinderComponent, UCylinderComponent.CollisionHeight");
 constexpr size_t InterpGroup_GroupName = 0x0088;           // FName (LE2 0x78)
+constexpr size_t AreaTransition_AreaName = 0x00F8;         // FName (UBioSeqAct_AreaTransition, LExSDK LE1 SFXGame_classes.h); v0.21.424
 constexpr size_t SeqOp_OutputLinks     = 0x0098;           // TArray<FSeqOpOutputLink> (USequenceOp)
 constexpr size_t SeqOp_ActivateCount   = 0x00CC;           // int, transient
 // v0.19.1 PortScenes (ME3's CutsceneWatch scene ops, WORKLIST_2026-10-20 R1): op inputs and variables, matinee data
@@ -716,7 +733,17 @@ constexpr size_t SeqOutputInputLink_Stride = 0x000C;
 constexpr size_t SeqOutputInputLink_LinkedOp = 0x0000;
 constexpr size_t SeqOutputInputLink_InputLinkIdx = 0x0008;
 constexpr size_t SeqEvent_Originator   = 0x00FC;           // AActor* (USequenceEvent)
+constexpr size_t Sequence_SequenceObjects = 0x00DC;       // v0.21.394: TArray<USequenceObject*> (USequence, LExSDK LE1 Engine_classes.h)
 constexpr size_t SeqEvent_Instigator   = 0x0104;
+// v0.21.398 (LExSDK LE1 SFXGame_classes.h; SFXGame.txt #18869): the node an op member stands for is its index in the stage's array
+constexpr size_t OverrideStage_Stage   = 0x0138;           // AActor* m_aStage (UBioSeqAct_OverrideStagePlacement)
+constexpr size_t BioStage_PlacementOverride = 0x0294;      // AActor* [9] m_oPlacementOverride (ABioStage)
+constexpr int BioStage_PlacementOverrideCount = 9;
+constexpr size_t LeaveStation_ExitMethod = 0x0100;         // byte m_ExitMethod (UBioSeqAct_LeaveActionStation; EBioActionStationExitCondition, 3 = interrupt)
+// v0.21.412: BioStage* m_stage of the running talk (UBioConversation, SFXGame_classes.h LE1). The stage's nine placements are its whole table of who stands
+// where: BioStage.PlaceActors (exe 0xc93b60) writes everybody it places into it, GetActorOnNode (0xc8d900) reads it, EndConversation (0xc8d3f0) clears it
+constexpr size_t Conversation_Stage = 0x0214;
+static_assert(Conversation_Stage == Conversation_KismetStart + 0x10, "SDK LE1 BioConversation m_stage");
 constexpr size_t SeqEvent_ActivationTime = 0x010C;
 constexpr size_t SeqEvent_TriggerCount = 0x0110;
 constexpr size_t SeqEvent_MaxTriggerCount = 0x0114;
@@ -769,6 +796,21 @@ constexpr size_t TalentDebug_ID = 0x0000;
 constexpr size_t TalentContainer_PointsSpent = 0x00AC;     // int m_TalentPointsSpent
 static_assert(TalentContainer_PointsSpent + 4 == TalentContainer_Flags, "m_TalentPointsSpent just before the flags (LE1)");
 static_assert(TalentContainer_Target + 8 + 0x18 == TalentContainer_Flags - 4, "m_Target, six config ints and m_TalentPointsSpent before the flags (LE1)");
+// v0.21.403 (probes newshep / shepsheet; LExSDK LE1 SFXGame_classes.h / SFXGame_structs.h)
+constexpr size_t PlayerAttributes_FaceCode = 0x1290;       // FString m_FaceCode (UBioAttributesPawnPlayer)
+constexpr size_t PlayerAttributes_BonusID = 0x12A0;        // int m_SpecializationBonusID
+constexpr size_t PlayerAttributes_Origin = 0x12B5;         // EBioPlayerCharacterBackgroundOrigin m_BackgroundOrigin (1 spacer, 2 colony, 3 earthborn)
+constexpr size_t PlayerAttributes_Notoriety = 0x12B6;      // m_BackgroundNotoriety (1 survivor, 2 war hero, 3 ruthless)
+constexpr size_t MorphFace_Features = 0x0080;              // TArray<FMorphFeature> m_aMorphFeatures (UBioMorphFace): FName, float
+constexpr size_t MorphFace_Hair = 0x00B0;                  // USkeletalMesh* m_oHairMesh
+constexpr size_t MorphFeature_Stride = 0x000C;
+constexpr size_t Importer_StockBonus = 0x0060 + 0x0038;    // int m_stockPlayerCharacter.nBonusTalentID (UBioCharacterImporter)
+constexpr size_t Importer_Flags = 0x0164;
+constexpr uint32_t Importer_bOverride = 0x00000001;        // m_isPlayerOverrideInitialized
+constexpr size_t BioSaveGame_PlaythroughID = 0x0264;       // int m_nPlaythroughID (UBioSaveGame)
+constexpr size_t BioSaveGame_UpdateStart = 0x0270;         // float m_fUpdateStartTime
+constexpr size_t BioSaveGame_PlayTime = 0x0274;            // float m_fPlaythroughTime
+static_assert(PlayerAttributes_BonusID == PlayerAttributes_FaceCode + 0x10 && BioSaveGame_PlayTime == BioSaveGame_UpdateStart + 4, "SDK LE1 (newshep)");
 constexpr size_t Talent_ID = 0x0080;                       // int m_nID (UBioTalent)
 constexpr size_t Talent_Rank = 0x0084;                     // int m_nRank
 constexpr size_t WorldInfo_Game = 0x0684;                  // AGameInfo* Game (AWorldInfo): ME1's BioSPGame (GetSimpleString)
@@ -798,6 +840,8 @@ constexpr size_t Controller_bFire = 0x04A4;                  // byte bFire (ACon
 // (Engine_classes.h LE1 AActor 0x0180, after RotationRate 0x0174) and AController.Focus (AController 0x0404, AActor*)
 constexpr size_t Actor_DesiredRotation = 0x0180;
 constexpr size_t Controller_Focus      = 0x0404;
+constexpr size_t Controller_ForcedRotation = 0x037C;         // N1: FRotator (AController, Engine_classes.h LE1); all zero = none
+static_assert(Controller_ForcedRotation + 0x88 == Controller_Focus, "SDK LE1 Controller.ForcedRotation");
 // v0.21.48 (L3, me1-qa 001534: the copy's actor yaw held still, yet its body still looked away): BioPawn.m_vAimDirection (SFXGame_classes.h
 // LE1 ABioPawn 0x0760, FVector; default (1, 0, 0) in SFXGame.txt #6348). BioPlayerController.PlayerWalking.PlayerMoveCombat sets it to
 // Vector(Rotation) for the player's pawn only (SFXGame.txt line 153734), so a puppet copy aims wherever it was left
@@ -955,6 +999,16 @@ struct NameReturn { FNameRaw ReturnValue; };                                    
 // UBioSaveGame_execLoadMostRecentSaveRecord_Parms: the newest save of a character (career folder name).
 struct LoadMostRecentSaveRecord { FStringRaw sCharacterID; uint8_t ReturnValue; uint8_t pad[3]; };
 static_assert(offsetof(LoadMostRecentSaveRecord, ReturnValue) == 0x10, "LoadMostRecentSaveRecord layout");
+// v0.21.403: UBioCharacterImporter's calls, as BioSFHandler_NewCharacter makes them (SDK LE1 SFXGame_f_structs.h)
+struct GetCharacterImporter { void* ReturnValue; };   // UBioCharacterImporter*
+struct InitializePlayerOverrideInfo { FStringRaw Label; uint8_t gender; uint8_t p0[3]; FStringRaw PlayerName; uint8_t Origin; uint8_t Notoriety; uint8_t p1[2];
+                                      void* Morph; int32_t nBonusTalentID; FStringRaw FaceCode; };
+static_assert(offsetof(InitializePlayerOverrideInfo, PlayerName) == 0x14 && offsetof(InitializePlayerOverrideInfo, Origin) == 0x24 &&
+              offsetof(InitializePlayerOverrideInfo, Morph) == 0x28 && offsetof(InitializePlayerOverrideInfo, FaceCode) == 0x34, "InitializePlayerOverrideInfo layout (LE1)");
+// v0.21.402: UBioSaveGame_execAutoSave_Parms / execIsAutoSaveComplete_Parms (SDK LE1 SFXGame_f_structs.h)
+struct BioAutoSave { uint32_t bForceSave; uint32_t bShowSavingGui; uint32_t ReturnValue; };
+static_assert(sizeof(BioAutoSave) == 0xC && offsetof(BioAutoSave, ReturnValue) == 0x8, "BioSaveGame.AutoSave layout (LE1)");
+struct IsAutoSaveComplete { uint32_t ReturnValue; };
 // v0.21.248: UBioSaveGame_execNewCharacterProfile_Parms (SDK LE1 SFXGame_f_structs.h): a new career id, as StartNewGameEx takes one
 struct NewCharacterProfile { FStringRaw sCharacterName; FStringRaw ReturnValue; };
 static_assert(offsetof(NewCharacterProfile, ReturnValue) == 0x10 && sizeof(NewCharacterProfile) == 0x20, "NewCharacterProfile layout (LE1)");
@@ -1045,6 +1099,8 @@ struct TakeDamage { float Damage; void* InstigatedBy; FVectorRaw HitLocation; FV
                     void* DamageCauser; void* pDamage; };
 static_assert(offsetof(TakeDamage, InstigatedBy) == 0x04 && offsetof(TakeDamage, DamageType) == 0x24 && offsetof(TakeDamage, HitInfo) == 0x2C &&
               offsetof(TakeDamage, DamageCauser) == 0x54 && offsetof(TakeDamage, pDamage) == 0x5C, "TakeDamage layout (LE1)");
+struct PowerParameter { FNameRaw nmParameter; float ReturnValue; };   // UBioPower_execGetParameter_Parms
+static_assert(offsetof(PowerParameter, ReturnValue) == 0x08, "BioPower.GetParameter layout (LE1)");
 struct Resurrect { float PercentOfHealthRegained; uint32_t bIsInstantaneous; uint32_t ReturnValue; };   // ABioPawn_execResurrect_Parms (native final)
 static_assert(offsetof(Resurrect, ReturnValue) == 0x08, "Resurrect layout (LE1)");
 struct ShieldRegenerate { float fAmount; void* oShieldOwner; };                      // UBioShield_execRegenerate_Parms
@@ -1251,6 +1307,8 @@ static_assert(offsetof(TurretAimPoint, vTargetLocation) == 0x04 && offsetof(Turr
 struct AcquireActive { void* clsActive; uint32_t bAutoStartActive; void* ReturnValue; };
 static_assert(offsetof(AcquireActive, bAutoStartActive) == 0x08 && offsetof(AcquireActive, ReturnValue) == 0x0C && sizeof(AcquireActive) == 0x14,
               "BioActorBehavior.AcquireActive layout (LE1)");
+struct SetCurrentPower { FNameRaw nmPower; float fCooldownRemaining; uint32_t ReturnValue; };   // UBioEpicPawnBehavior_execSetCurrentPower_Parms (SFXGame_f_structs.h LE1)
+static_assert(offsetof(SetCurrentPower, fCooldownRemaining) == 0x08 && offsetof(SetCurrentPower, ReturnValue) == 0x0C, "BioEpicPawnBehavior.SetCurrentPower layout (LE1)");
 struct AtEdgeSlot { float Tolerance; uint32_t bMustLean; uint32_t ReturnValue; };    // v0.21.114: ABioPawn_execIsAtLeftEdgeSlot_Parms (and Right)
 static_assert(offsetof(AtEdgeSlot, ReturnValue) == 0x08, "BioPawn.IsAtLeftEdgeSlot layout (LE1)");
 struct PlayAnim { uint32_t bLoop; float InRate; float StartTime; };                 // v0.21.109: UAnimNodeSequence_execPlayAnim_Parms (Engine_f_structs.h LE1)

@@ -34,6 +34,8 @@
 #include "LogBundle.hpp"
 #include "LootSync.hpp"
 #include "MissionIntro.hpp"
+#include "HostJoin.hpp"
+#include "SoloMode.hpp"
 #include "PlotSync.hpp"
 #include "ProbeConsole.hpp"
 #include "PowerCastFx.hpp"
@@ -131,9 +133,11 @@ void Tick() {
     SaveSync::Get().Tick(); lap("SaveSync");
     ProbeConsole::Get().Tick(); lap("ProbeConsole");               // v0.16.0: the command file (was the first thing in BodyProbe::Tick)
     BodyProbe::Get().Tick(); lap("BodyProbe");
+    SoloMode::Get().Tick(); lap("SoloMode");                    // v0.21.266
     CoopHud::Get().Tick(); lap("CoopHud");
     LogBundle::Get().Tick(); lap("LogBundle");
     PuppetFx::Get().Tick(); lap("PuppetFx");
+    HostJoin::Get().Tick(); lap("HostJoin");                    // v0.21.275 (D34)
     PowerCastFx::Get().Tick(); lap("PowerCastFx");                // v0.18.4 (D1)
     CoopRegen::Get().Tick(); lap("CoopRegen");                  // v0.18.6 (D-b): slower health regen on players' squadmates
     SquadMenu::Get().Tick(); lap("SquadMenu");                  // v0.18.5: holds the squadmate still while the menu is open
@@ -258,6 +262,8 @@ void OnSessionStarted() {
 
 void OnSessionEnded() {
     ExtraPowers::Get().OnSessionEnded();      // v0.18.10 (B4)
+    HostJoin::Get().OnSessionEnded();         // v0.21.275
+    SoloMode::Get().OnSessionEnded();         // v0.21.266: before SquadManager forgets the players
     CoopHud::Get().OnSessionEnded();
     CombatSync::Get().RestoreDamageScale();
     PuppetFx::Get().OnSessionEnded();
@@ -379,6 +385,8 @@ void FillSnapshot(GameSnapshot& s) {
     s.lastPowerResult = combat.LastPowerResult();
     s.myVitals = squad.MyVitals();
     s.myDowned = squad.MyVitals().downed != 0;
+    s.selfUpSeconds = squad.SelfUpSeconds();   // v0.21.275 (D35)
+    HostJoin::Get().FillSnapshot(s);           // D34
     s.hostDowned = squad.HostDowned();
     // v0.21.106 (me3-qa 003298, Kill_Laser's KillPawn on Tuchanka's road): the game's own failure screen came up while the co-op
     // revive ran, and our 'SHEPARD DOWN' banner sat on top of it. Once the mission has failed no revive can help: no banner.

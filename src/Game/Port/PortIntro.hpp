@@ -39,6 +39,7 @@ public:
     void FillSnapshot(GameSnapshot& s) const;
     // v0.21.124 (ME2 host body, me2-qa 003012): a client covered while the host chooses the squad (IntroState SquadScreen)
     bool ClientWaitingForSquad() const { return m_client == ClientState::Watching; }
+    double OwnScreenClosedMs() const { return m_ownScreenClosedMs; }   // v0.21.394: client: our own squad screen closed and the map goes on
     void StartWithout();                                   // host: launch without the players not ready yet
     // The ProcessEvent hooks (game thread): the confirm box's answer and the screen's Flash commands.
     void OnFinalizeParty(UObject* handler, void* parms);
@@ -49,6 +50,7 @@ public:
 
 private:
     PortIntro() = default;
+    double m_ownScreenClosedMs = -1e9;
     enum class HostState { Idle, Holding, Launched };
     enum class ClientState { Idle, Watching, Launched };
     bool ResolveHooks();

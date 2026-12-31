@@ -39,6 +39,7 @@ public:
 #if ME_GAME == 1
     bool LateSceneDrives(double now) const { return m_lateOp != nullptr || now < m_lateDriveMs; }   // v0.21.346: the lent squadmate is driven all the same
 #endif
+    void ProbeLateTalk(double ms) { m_lateTalkMs = ms; }   // ME1 v0.21.412 (cooptest latetalk): the host's talks start here this much later
     void ProbeHoldLate(double ms) { m_holdLateMs = ms; }   // v0.21.312 (cooptest holdlate): a talk found from now on is held this much later
     // v0.20.29 (ME1 QA's 000636): a conversation op this game has seen play as ambient (kept local) since the world loaded
     bool KnownAmbientOp(UObject* op) const { return m_ambientLogged.count(op) != 0; }
@@ -63,6 +64,9 @@ public:
     void SetForced(bool on) { m_forced = on; }
     // v0.19.11: a client watching the host's hub scene; v0.20.5: or about to (we let our squadmate go first)
     bool HubWatching() const { return m_hubWatch.active || m_hubHoldMs > 0; }
+#if ME_GAME == 2
+    bool DebriefHereLE2() const { return m_debriefHere || !m_debriefPkg.empty(); }   // v0.21.310: the debriefing after the Collector attack is shown here for the host's
+#endif
     // One-PC tests: list watched ops matching `filter`; host: run one on `input` (ForceActivateInput: the Activated hook
     // sends it); sim client: inject the host's start of one of ours (as KismetOpStart from the host).
     void ProbeList(const std::string& filter);
@@ -106,6 +110,7 @@ private:
         bool interp = false, conv = false, attach = false, toggle = false;
         bool factory = false;          // SeqAct_ActorFactory (and subclasses)
         bool movie = false;            // v0.19.84: BioSeqAct_MovieBink (ME2's arrival cutscenes alternate Bink movies and matinees)
+        bool modify = false;           // v0.21.294: ME2, a BioSeqAct_ModifyPropertyPawn of one of the Collector attack's cutscenes
         bool prefab = false;           // in a prefab sequence: weapon/grenade VFX, crates (run 000107: sent several times a second)
         int8_t cinematic = -1;
         double lastRunMs = 0;
@@ -130,7 +135,13 @@ private:
                           bool waitLogged = false; bool feederLogged = false;   // waitLogged: v0.19.91 (a host movie waiting for our chain)
                           bool lendWaitLogged = false;   // ME1 v0.21.205
                           bool spawnWaitLogged = false;  // ME2 v0.21.195
-                          double levelAskMs = 0; };      // ME1 v0.21.289: when we last asked its level shown
+                          double roomAskMs = 0; bool roomWaited = false;   // E330-1
+                          double levelAskMs = 0;         // ME1 v0.21.289: when we last asked its level shown
+                          double otherTalkMs = 0;        // ME1 v0.21.395: when another talk last ran here while this one waited
+                          double filmMs = 0; };          // ME1 v0.21.405: when a film of ours last played while the opening's talk waited
+    struct Watched { UObject* op = nullptr; uint32_t hash = 0; std::string path; double arrivedMs = 0, startMs = 0; bool placed = false, ended = false, held = false; };   // v0.21.298 (ME2)
+    std::vector<Watched> m_watched;
+    void WatchedTick(double now);
     struct Bind { std::string group, actorPath, actorClass; FVector pos; bool applied = false; bool hostShown = false; uint8_t squadId = 0; double atMs = 0; };   // atMs: v0.21.351, when it came; hostShown: v0.19.82; squadId: ME1 v0.21.294
 
     bool Alive(const Op& o) const;
@@ -148,6 +159,24 @@ private:
     double m_paceSendMs = 0;
     void ScenePaceTick(double now);
     void ScenePaceStop();
+    void AdoptBriefingLE2(double now);     // v0.21.307 (E203-1): host: a briefing's talk that ran before its level's ops were listed
+    void DebriefTickLE2(double now);       // v0.21.307 (E203-1): client: the debriefing's level goes again after its talk
+    int32_t m_briefRes = 0;
+    double m_briefTriedMs = 0, m_debriefSeenMs = 0;
+    uint64_t m_debriefEpoch = 0;
+    std::vector<std::string> m_debriefMates;   // v0.21.308: levels of squadmates shown here for the debriefing
+    bool DebriefWaitsLE2(void* op, double age, double now);
+    void DebriefStartedLE2(void* op, double now);   // v0.21.309
+    void DebriefRetryLE2(double now);
+    // v0.21.338 (E357-1): client on another deck: the levels of a talk the host sent us, as the host shows them, and our own deck kept meanwhile
+    bool FarTalkWaitsLE2(PendingStart& ps, double now);
+    void FarTalkTickLE2(double now);
+    std::vector<std::string> m_farRoom, m_farOwn;   // shown here for the talk; shown here before it
+    FVector m_farSpot{};
+    double m_farSeenMs = 0, m_farKeepMs = 0;
+    uint64_t m_farEpoch = 0;
+    std::string m_debriefPkg;
+    bool m_debriefHere = false;   // v0.21.311: the host's debriefing came for us, whoever shows its level
 #endif
     void ScenePosTick(double now);   // S1, log only
     bool PlaysCinematic(Op& o);      // v0.21.376
@@ -259,6 +288,10 @@ private:
     std::string m_oursSceneName;
     void ClientHubWatchTick(double now);
     void HostSendBindings(UObject* interp);
+    bool StartWatched(PendingStart& ps, double now);   // ME2 v0.21.291: a scene or switch of the levels we only watch; true: ask again
+    void HostWatchedOp(Op& o, uint8_t input, double now);   // ME2 v0.21.291
+    void HostHeldTick(Op& o, double now);                   // ME2 v0.21.304
+    std::unordered_map<const void*, double> m_hostHeld;     // ME2 v0.21.304: scenes our level holds (paused) -> when the clients last heard of it
     void HandleOpStart(const KismetOpStartPacket& p);
     void HandleOpBind(const KismetOpBindPacket& p);
     void ClientApplyOpStarts(double now);
@@ -369,6 +402,7 @@ private:
     bool m_convHoldOn = false;     // v0.21.277 (ME1)
     double m_convHoldPollMs = 0;
     double m_holdLateMs = 0;   // v0.21.312 (cooptest holdlate)
+    double m_lateTalkMs = 0;   // v0.21.412 (cooptest latetalk)
 #if ME_GAME == 1
     // v0.21.345 (E4014-1, me1-qa: the crash needs the lend before our own scene): the next host cutscene matching the filter starts here so
     // much after its word; our own chain can't start it meanwhile (its input links off). Once per arming.

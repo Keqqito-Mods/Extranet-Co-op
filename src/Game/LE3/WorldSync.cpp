@@ -108,6 +108,7 @@ void WorldSync::Initialize() {
         memcpy(&m_remoteDialogue, d, sizeof(m_remoteDialogue));
         m_remoteDialogueMs = EngineBridge::NowMs();   // v0.15.1: the vote countdown runs on from here between resends
         // v0.18.8 (R2): the host's path through its conversation (states are sent on every change)
+        if (!m_remoteDialogue.active || m_remoteDialogue.conversationResRef != m_trailResRef) m_trailBase += static_cast<int64_t>(m_hostTrail.size());   // v0.21.274: both cleared below
         if (!m_remoteDialogue.active) { m_trailResRef = 0; m_hostTrail.clear(); m_hostTrailMs.clear(); m_hostTrailLeftMs.clear(); m_hostTrailLineEndMs.clear(); }
         else {
             if (m_remoteDialogue.conversationResRef != m_trailResRef) { m_trailResRef = m_remoteDialogue.conversationResRef; m_hostTrail.clear(); m_hostTrailMs.clear(); m_hostTrailLeftMs.clear(); m_hostTrailLineEndMs.clear(); }
@@ -125,7 +126,7 @@ void WorldSync::Initialize() {
                 m_hostTrailLeftMs.push_back(-1.0);
                 m_hostTrailLineEndMs.push_back(-1.0);
                 m_hostLineText = sub;
-                if (m_hostTrail.size() > 128) { m_hostTrail.erase(m_hostTrail.begin()); m_hostTrailMs.erase(m_hostTrailMs.begin()); m_hostTrailLeftMs.erase(m_hostTrailLeftMs.begin()); m_hostTrailLineEndMs.erase(m_hostTrailLineEndMs.begin()); }
+                if (m_hostTrail.size() > 128) { ++m_trailBase; m_hostTrail.erase(m_hostTrail.begin()); m_hostTrailMs.erase(m_hostTrailMs.begin()); m_hostTrailLeftMs.erase(m_hostTrailLeftMs.begin()); m_hostTrailLineEndMs.erase(m_hostTrailLineEndMs.begin()); }
             } else if (e >= 0 && !m_hostTrail.empty() && m_hostTrail.back() == e) {
                 if (m_remoteDialogueMs - m_hostTrailMs.back() < kLineTextSettleMs) m_hostLineText = sub;
                 else if (m_hostTrailLineEndMs.back() < 0 && sub != m_hostLineText) m_hostTrailLineEndMs.back() = m_remoteDialogueMs;
@@ -168,6 +169,7 @@ void WorldSync::Tick() {
         m_deferWhy.clear();
         m_deferSinceMs = 0;
         m_hostLevelState.clear();
+        m_hubPutBack.clear();
         m_holdEndedMs.clear();
         m_fractureSentMs.clear();
         m_fractureCache.clear();
@@ -187,6 +189,7 @@ void WorldSync::Tick() {
         KeepWorldRunning((connected || m_forceKeepRunning) && GameState::Get().Settings().noPauseInCoop.load());
     }
     if (m_convWatch) LogConversationState();
+    if (m_convAutoMs >= 0) ConvAutoTick(EngineBridge::NowMs());   // v0.21.223 (probe)
     MirrorCosmeticsTick();                       // v0.21.15 (A1 hardening)
     // v0.21.2 (S7): the host's conversation we started is over here, or never came within 30 s
     if (m_hostConvResRef != 0 && LocalFullConversation() == nullptr) { m_hostConvResRef = 0; m_hostConvStartMs = 0; }
@@ -247,6 +250,8 @@ void WorldSync::HostTick(double now) {
     if (eb.InMission()) {
         if (!SameMap(m_lastAnnouncedMap, eb.MapName())) {
             m_lastAnnouncedMap = eb.MapName();
+            m_announcedHere = m_lastAnnouncedMap;      // v0.21.224
+            m_announcedHereEpoch = eb.WorldEpoch();
             Log("WorldSync: host entered mission map " + m_lastAnnouncedMap);
             SendMapTransition(kSlotAllClients);
             // v0.4.4: clients join the mission through our save; make one as soon as we may.
@@ -280,7 +285,7 @@ void WorldSync::HostTick(double now) {
     }
     if (now - m_lastDoorPollMs > 250.0) {
         m_lastDoorPollMs = now;
-        if (settings.doorSync.load() && anyone && !WalkBodies::Get().Active()) {
+        if (settings.doorSync.load() && anyone && (!WalkBodies::Get().Active() || WalkBodies::Get().MissionWalk())) {   // v0.21.251
             // v0.21.189 (me3-qa 004235: 20 ms, four times a second, on a map without doors): an empty list is tried again every 2 s
             if (now - m_lastDoorScanMs > (m_doors.empty() ? 2000.0 : 10000.0)) ScanDoors();
             static double s_lastFull = 0;
@@ -802,7 +807,9 @@ void WorldSync::PollDialogue(double now) {
 // Client
 // ===========================================================================
 bool WorldSync::HostAnnouncedMap(const std::string& map) const {
-    return !m_lastAnnouncedMap.empty() && SameMap(m_lastAnnouncedMap, map);
+    if (!m_lastAnnouncedMap.empty() && SameMap(m_lastAnnouncedMap, map)) return true;
+    // v0.21.224 (E4469-1): Shepard can turn into a NonCombat pawn in the same world (Earth's intro), which clears the line above
+    return !m_announcedHere.empty() && m_announcedHereEpoch == EngineBridge::Get().WorldEpoch() && SameMap(m_announcedHere, map);
 }
 
 void WorldSync::OnHostMapAnnounced(const std::string& map) {
@@ -869,6 +876,21 @@ UObject* WorldSync::LocalConversationData() {
 static int32_t ConversationResRef(UObject* ctrl) {
     UObject* conv = ctrl ? Field<UObject*>(ctrl, ConvController_ConvData) : nullptr;
     return conv ? Field<int32_t>(conv, Conversation_ResRefID) : 0;
+}
+
+// v0.21.274 (N5; ME1's v0.21.414): our copy goes the host's way line by line, so each new line of ours is looked for after the last place it had. A
+// line the host hasn't played (yet) leaves the place open, and nothing waits for a copy whose place isn't known
+bool WorldSync::TalkCopyRuns() {
+    UObject* ctrl = NetManager::Get().IsClient() && m_remoteDialogue.active && !m_hostTrail.empty() ? LocalFullConversation() : nullptr;
+    if (!ctrl || ConversationResRef(ctrl) != m_trailResRef) { m_copyCtrl = nullptr; return false; }
+    if (ctrl != m_copyCtrl || m_copyAt < m_trailBase - 1) { m_copyCtrl = ctrl; m_copyAt = m_trailBase - 1; m_copyEntry = -1; m_copyFound = false; }
+    const int32_t entry = Field<int32_t>(ctrl, ConvController_CurrentEntry);
+    if (entry < 0) return true;
+    if (entry != m_copyEntry) { m_copyEntry = entry; m_copyFound = false; }
+    if (!m_copyFound)
+        for (size_t i = static_cast<size_t>(m_copyAt + 1 - m_trailBase); i < m_hostTrail.size(); ++i)
+            if (m_hostTrail[i] == entry) { m_copyAt = m_trailBase + static_cast<int64_t>(i); m_copyFound = true; break; }
+    return true;
 }
 
 // v0.4.5. Stage 3 run 4: the client's copy of a mirrored conversation sat on its reply wheel
@@ -1200,6 +1222,17 @@ void WorldSync::ApplyDialogueChoices(double now) {
                      !q.ReturnValue ? "refused here" : sk.ReturnValue ? "queued here" : "queued here (skip refused)", seen.c_str());
             Log(line);
             m_appliedCtrl = ctrl; m_appliedResRef = resRef; m_appliedEntry = entry; m_appliedMs = now;
+            m_reskipCtrl = nullptr;
+            if (q.ReturnValue && !sk.ReturnValue) {      // v0.21.255 (E205-1): the line has only just begun; again in RetryAnswerSkip
+                m_reskipCtrl = ctrl;
+                m_reskipEntry = entry;
+                m_reskipMatinee = Field<void*>(ctrl, ConvController_LineMatinee);
+                m_reskipReply = Field<int32_t>(ctrl, ConvController_CurrentReply);
+                m_reskipTimer = Field<float>(ctrl, ConvController_NodePlayTimer);
+                m_reskipSinceMs = now;
+                m_reskipNextMs = now + 100.0;
+                m_reskipTries = 0;
+            }
             m_choices.erase(it);
             return;
         }
@@ -1254,15 +1287,92 @@ void WorldSync::ApplyDialogueChoices(double now) {
     }
 }
 
+// v0.21.227: the shortest way in lines from one entry to another through the conversation's own lists (entry -> replies -> entries); 0 when there
+// is none, when there is one back as well (a loop says nothing about who is first), or when any node doesn't read as one
+int WorldSync::LinesAhead(UObject* ctrl, int32_t from, int32_t to) {
+    UObject* conv = ctrl ? Field<UObject*>(ctrl, ConvController_ConvData) : nullptr;
+    if (!conv || from < 0 || to < 0 || from == to) return 0;
+    if (conv == m_aheadConv && from == m_aheadFrom && to == m_aheadTo) return m_aheadLines;
+    m_aheadConv = conv; m_aheadFrom = from; m_aheadTo = to; m_aheadLines = 0;
+    auto& entries = Field<TArray<uint8_t>>(conv, Conversation_EntryList);
+    auto& replies = Field<TArray<uint8_t>>(conv, Conversation_ReplyList);
+    if (!entries.Data || !replies.Data || entries.Count <= 0 || entries.Count > 4000 || replies.Count <= 0 || replies.Count > 4000 ||
+        from >= entries.Count || to >= entries.Count) return 0;
+    if (!IsValidReadPtr(replies.Data, static_cast<size_t>(replies.Count) * ReplyNode_StrideAligned)) return 0;
+    std::vector<std::vector<int32_t>> next(static_cast<size_t>(entries.Count));
+    std::vector<std::vector<int32_t>> leads(static_cast<size_t>(replies.Count));
+    for (int i = 0; i < replies.Count; ++i) {
+        auto& to2 = Field<TArray<int32_t>>(replies.Data + static_cast<size_t>(i) * ReplyNode_StrideAligned, ReplyNode_EntryList);
+        if (to2.Count < 0 || to2.Count > 256 || (to2.Count > 0 && !IsValidReadPtr(to2.Data, static_cast<size_t>(to2.Count) * 4))) return 0;
+        for (int k = 0; k < to2.Count; ++k) {
+            if (to2.Data[k] < -1 || to2.Data[k] >= entries.Count) return 0;
+            if (to2.Data[k] >= 0) leads[static_cast<size_t>(i)].push_back(to2.Data[k]);
+        }
+    }
+    for (int i = 0; i < entries.Count; ++i) {
+        TArray<uint8_t>* list = EntryReplies(ctrl, i);
+        if (!list || list->Count < 0 || list->Count > 256 || (list->Count > 0 && !IsValidReadPtr(list->Data, static_cast<size_t>(list->Count) * ReplyDetails_Stride))) return 0;
+        for (int k = 0; k < list->Count; ++k) {
+            const int32_t r = Field<int32_t>(list->Data + static_cast<size_t>(k) * ReplyDetails_Stride, ReplyDetails_nIndex);
+            if (r < -1 || r >= replies.Count) return 0;
+            if (r >= 0) next[static_cast<size_t>(i)].insert(next[static_cast<size_t>(i)].end(), leads[static_cast<size_t>(r)].begin(), leads[static_cast<size_t>(r)].end());
+        }
+    }
+    auto way = [&](int32_t a, int32_t b) {
+        std::vector<int> dist(next.size(), -1);
+        std::vector<int32_t> queue{ a };
+        dist[static_cast<size_t>(a)] = 0;
+        for (size_t q = 0; q < queue.size(); ++q)
+            for (int32_t y : next[static_cast<size_t>(queue[q])])
+                if (dist[static_cast<size_t>(y)] < 0) { dist[static_cast<size_t>(y)] = dist[static_cast<size_t>(queue[q])] + 1; queue.push_back(y); }
+        return dist[static_cast<size_t>(b)];
+    };
+    const int there = way(from, to);
+    if (there > 0 && way(to, from) < 0) m_aheadLines = there;
+    return m_aheadLines;
+}
+
 // v0.18.8 (WORKLIST_2026-10-22b R2, T8.1 "conversations start mid-way"): a client whose copy of the host's conversation
 // started late plays from its first line while the host is further on. BioConversationController.SkipNode is what
 // Space calls; while our entry is two or more of the host's lines behind (on the host's own path), skip one line every
 // 300 ms. Wheels aren't skipped: the host's queued choice answers them (ApplyDialogueChoices), and the subtitles are
 // our own playback again once we are within a line.
+// v0.21.255 (E205-1, me3-qa 000205: James's talk, a wheel that opens with its line): the host's choice came 0.3 s into our copy of the line and
+// SkipNode refused (the game protects a line's first moments); we played its 6.8 s to the end, 6 s behind the host, and the catch-up then cut
+// Shepard's reply. The skip is asked again while that same line plays; anything that says another line began ends it, so a reply is never skipped.
+void WorldSync::RetryAnswerSkip(UObject* ctrl, double now) {
+    if (!m_reskipCtrl) return;
+    const float timer = ctrl == m_reskipCtrl ? Field<float>(ctrl, ConvController_NodePlayTimer) : 0.0f;
+    const char* over = ctrl != m_reskipCtrl ? "another conversation"
+        : Field<int32_t>(ctrl, ConvController_CurrentEntry) != m_reskipEntry ? "another entry"
+        : Field<void*>(ctrl, ConvController_LineMatinee) != m_reskipMatinee || Field<int32_t>(ctrl, ConvController_CurrentReply) != m_reskipReply ||
+          timer < m_reskipTimer - 0.01f ? "the line is over"
+        : now - m_reskipSinceMs > 4000.0 ? "4 s" : nullptr;
+    char line[200];
+    if (over) {
+        snprintf(line, sizeof(line), "WorldSync: the skip of our line %d wasn't taken before its end (%s), %d tries", m_reskipEntry, over, m_reskipTries);
+        Log(line);
+        m_reskipCtrl = nullptr;
+        return;
+    }
+    m_reskipTimer = timer;
+    if (now < m_reskipNextMs) return;
+    m_reskipNextMs = now + 100.0;
+    ++m_reskipTries;
+    Parms::BoolReturn sk{ 0 };
+    EngineBridge::Get().Call(ctrl, "SkipNode", "BioConversationController", &sk);
+    if (!sk.ReturnValue) return;
+    snprintf(line, sizeof(line), "WorldSync: our line %d skipped after the host's choice, %.1f s after the first refusal (try %d, line timer %.1f)",
+             m_reskipEntry, (now - m_reskipSinceMs) / 1000.0, m_reskipTries, timer);
+    Log(line);
+    m_reskipCtrl = nullptr;
+}
+
 void WorldSync::CatchUpConversation(double now) {
     if (!NetManager::Get().IsClient() || !GameState::Get().Settings().dialogueMirror.load()) return;
     UObject* ctrl = LocalFullConversation();
-    if (!ctrl) return;
+    if (!ctrl) { m_reskipCtrl = nullptr; return; }
+    RetryAnswerSkip(ctrl, now);                  // v0.21.255
     // v0.21.112 (me3-qa 003331: our line 0 "lasted 5.3 s" though it played 18.5 s): our entry's clock started only once the
     // host's trail had two entries; it starts with the conversation now
     if (ctrl != m_catchCtrl) { m_catchCtrl = ctrl; m_catchSkips = 0; m_catchNextMs = 0; m_catchLongLogged = false; m_catchLastHow.clear(); m_lagEntry = -1; m_lagSkipped = -1; m_lagLogs = 0; m_lagLineEndMs = -1.0; m_lagLineSkipped = false; m_lagLineText.clear(); }
@@ -1300,7 +1410,8 @@ void WorldSync::CatchUpConversation(double now) {
     if (ours < 0) return;
     int at = -1;
     for (int i = static_cast<int>(m_hostTrail.size()) - 1; i >= 0; --i) if (m_hostTrail[i] == ours) { at = i; break; }
-    const int behind = at < 0 ? 0 : static_cast<int>(m_hostTrail.size()) - 1 - at;
+    // v0.21.227: a line the trail lacks: the host was past it before we heard of its talk, or we are ahead; the conversation's lists tell
+    const int behind = at < 0 ? LinesAhead(ctrl, ours, m_hostTrail.back()) : static_cast<int>(m_hostTrail.size()) - 1 - at;
     auto& avail = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
     // a wheel: the host's choice answers it. v0.21.111: a line whose wheel isn't open yet can still be a line the host skipped
     const bool wheelish = avail.Data && avail.Count >= 2;
@@ -1312,8 +1423,10 @@ void WorldSync::CatchUpConversation(double now) {
     // also while it plays Shepard's reply after it (entry -1, so 0 lines behind)
     // v0.21.112 (me3-qa 003331: the host skipped Mordin's first line 4 s in; an entry's time also holds Shepard's reply, so ours
     // was never "too long" by the entry): while our entry's own line still plays, one the host's own line ended 1 s sooner skips
+    // v0.21.254 (E198-1, me3-qa 000198): the host's choice already queued on this entry: Shepard's reply plays now, not the entry's own line
+    const bool answered = m_appliedCtrl == ctrl && m_appliedEntry == ours && m_appliedMs >= m_lagEntryMs - 1000.0;
     bool lineSkip = false;
-    if (behind < kCatchUpLines && at >= 0 && !m_lagLineSkipped && m_lagLineEndMs < 0 &&
+    if (behind < kCatchUpLines && at >= 0 && !m_lagLineSkipped && m_lagLineEndMs < 0 && !answered &&
         static_cast<size_t>(at) < m_hostTrailLineEndMs.size() && m_hostTrailLineEndMs[at] >= 0) {
         const double hostLine = m_hostTrailLineEndMs[at] - m_hostTrailMs[at];
         if (hostLine >= 0.0 && now - m_lagEntryMs > hostLine + kOwnLineSlackMs) {
@@ -1327,7 +1440,7 @@ void WorldSync::CatchUpConversation(double now) {
     }
     bool lagSkip = false;
     if (!lineSkip && behind < kCatchUpLines && at >= 0 && static_cast<size_t>(at) < m_hostTrailLeftMs.size() && m_hostTrailLeftMs[at] >= 0 &&
-        m_lagSkipped != ours) {
+        m_lagSkipped != ours && !answered) {     // v0.21.255 (E205-1): Shepard's reply plays; he keeps it, a line behind
         const double hostOn = m_hostTrailLeftMs[at] - m_hostTrailMs[at];
         lagSkip = hostOn >= 0.0 && now - m_lagEntryMs > hostOn + kLineLagSlackMs;
         if (lagSkip) {
@@ -1340,7 +1453,7 @@ void WorldSync::CatchUpConversation(double now) {
     }
     // v0.18.34 (WORKLIST_2026-10-31 H7, 30 Oct: after a rejoin both clients stayed exactly 2 of the host's lines behind and
     // skipped 11 lines in 4 s, so the talk never played for them): two lines behind plays on; only three or more skip
-    if (!lagSkip && !lineSkip && (m_hostTrail.size() < 2 || behind < kCatchUpLines || wheelish)) return;
+    if (!lagSkip && !lineSkip && ((at >= 0 && m_hostTrail.size() < 2) || behind < kCatchUpLines || wheelish)) return;
     m_catchNextMs = now + 300.0;
     EngineBridge& eb = EngineBridge::Get();
     Parms::BoolReturn sk{ 0 };
@@ -1370,6 +1483,56 @@ void WorldSync::CatchUpConversation(double now) {
             ", " + std::to_string(behind) + " of the host's lines behind (host at " + std::to_string(m_hostTrail.back()) + "); " + how + extra +
             (m_catchSkips > 1 ? "; try " + std::to_string(m_catchSkips) : ""));
     }
+}
+
+// v0.21.223 (me3-qa's Earth plan: the times of a new game's wheels aren't fixed): "on [seconds 8] [position 0]" | "off". Each wheel with two or
+// more replies gets the reply at the position after the delay, through convreply. Nothing while a vote is in and undecided (it decides).
+// The same line met again in one conversation gets the next position, so Investigate can't keep us on one wheel.
+void WorldSync::ProbeConvAuto(const std::string& args) {
+    char what[8] = {};
+    float secs = 8.0f;
+    int pos = 0;
+    sscanf(args.c_str(), "%7s %f %d", what, &secs, &pos);
+    const std::string w = what;
+    if (w == "off") { m_convAutoMs = -1; Log("WorldSync: convauto is off"); return; }
+    if (w != "on" || secs < 0 || pos < 0) { Log("WorldSync: convauto on [seconds] [position] | off expected"); return; }
+    if (NetManager::Get().IsClient()) { Log("WorldSync: convauto refused (on a client: the host picks)"); return; }
+    m_convAutoMs = secs * 1000.0;
+    m_convAutoPos = pos;
+    m_convAutoEntry = -1;
+    m_convAutoSeen.clear();
+    char line[120];
+    snprintf(line, sizeof(line), "WorldSync: convauto is on: each reply wheel is answered after %.1f s, position %d", secs, pos);
+    Log(line);
+}
+
+void WorldSync::ConvAutoTick(double now) {
+    NetManager& net = NetManager::Get();
+    if (net.IsClient()) return;
+    UObject* ctrl = LocalFullConversation();
+    int real = 0;
+    if (!ctrl || !WheelOpen(ctrl, &real) || real < 2) { m_convAutoEntry = -1; return; }
+    const int32_t conv = ConversationResRef(ctrl), entry = Field<int32_t>(ctrl, ConvController_CurrentEntry);
+    if (conv != m_convAutoConv) { m_convAutoConv = conv; m_convAutoSeen.clear(); m_convAutoEntry = -1; }
+    if (entry != m_convAutoEntry) {
+        m_convAutoEntry = entry;
+        m_convAutoOpenMs = now;
+        Log("WorldSync: convauto: a wheel with " + std::to_string(real) + " replies (conversation " + std::to_string(conv) + " entry " + std::to_string(entry) + ")");
+        return;
+    }
+    if (now - m_convAutoOpenMs < m_convAutoMs) return;
+    if (net.IsHost() && net.ConnectedClientCount() > 0 && m_voteEntry == entry && !m_voteDone)
+        for (int v : m_votes) if (v >= 0) return;
+    const int nth = (m_convAutoPos + m_convAutoSeen[entry]) % real;
+    auto& avail = Field<TArray<int32_t>>(ctrl, ConvController_CurrentReplyIndices);
+    int at = -1;
+    for (int k = 0, n = 0; k < avail.Count && k < 16; ++k)
+        if (avail.Data[k] >= 0 && n++ == nth) { at = k; break; }
+    if (at < 0) return;
+    ++m_convAutoSeen[entry];
+    m_convAutoOpenMs = now;   // a refused pick: again after the delay
+    Log("WorldSync: convauto: nobody picked; answering with position " + std::to_string(at));
+    ProbeReply(at);
 }
 
 // v0.18.17 (M1): on the host in a session too (BodyProbe refuses it on clients only); the pick goes out through
@@ -1550,7 +1713,8 @@ void WorldSync::SceneCameraLog(double now) {
 
 UObject* WorldSync::BlackScreen() {
     EngineBridge& eb = EngineBridge::Get();
-    if (m_blackScreen && eb.IsLiveObject(m_blackScreen) && !eb.IsPendingKill(m_blackScreen)) return m_blackScreen;
+    if (m_blackScreen && eb.IsLiveObject(m_blackScreen) && !eb.IsPendingKill(m_blackScreen) &&
+        eb.IsA(m_blackScreen, "BioSFHandler_BlackScreen")) return m_blackScreen;   // v0.21.276: not another object at its address
     m_blackScreen = nullptr;
     const double now = EngineBridge::NowMs();
     if (now - m_blackScanMs < 2000.0) return nullptr;   // a GObjects scan at most every 2 s
@@ -1855,7 +2019,171 @@ void WorldSync::SceneEndTick(double now) {
     }
 }
 
+// v0.21.256: the host turns streaming states on or off itself; the clients follow through the host's state list
+bool WorldSync::HostSetStreamStates(const std::vector<std::string>& names, bool on, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!NetManager::Get().IsHost() || !wi || !eb.IsA(wi, "BioWorldInfo")) { how = "no world"; return false; }
+    bool any = false;
+    for (const std::string& name : names) {
+        FNameRaw fn{};
+        std::string from;
+        if (!eb.FindName(name.c_str(), fn) && !StateNameFromTriggers(name, fn, from)) { how += " " + name + "(no such name here)"; continue; }
+        Parms::SetStreamingState s{ fn, on ? 1u : 0u };
+        const bool ok = eb.Call(wi, "SetStreamingState", "BioWorldInfo", &s);
+        any = any || ok;
+        how += " " + name + (!ok ? "(FAILED)" : on ? "(on)" : "(off)");
+    }
+    const std::string retouch = any ? RetouchStreamTriggers() : std::string();
+    if (any) how += retouch.empty() ? "; triggers retouched" : "; no retouch: " + retouch;
+    return any && retouch.empty();
+}
+
+// v0.21.259 (E591-1): takes levels out of the "only load" list of a state in our world's stream triggers. A trigger touched with that state hides a
+// level on the list that another trigger shows. The list only gets shorter (the last entry takes the place); a reload brings the trigger back whole.
+int WorldSync::DropFromLoadOnly(const char* state, const std::vector<std::string>& levels) {
+    EngineBridge& eb = EngineBridge::Get();
+    UClass* cls = eb.FindClass("BioTriggerStream");
+    TArray<UObject*>* objs = eb.GObjects();
+    if (!cls || !objs || !objs->Data || !eb.WorldInfo()) return 0;
+    int dropped = 0;
+    ClassScan is(cls);
+    for (int32_t i = 0; i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !is.Is(o) || eb.IsPendingKill(o)) continue;
+        if (Field<UObject*>(o, Actor_WorldInfo) != eb.WorldInfo() || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        auto& st = Field<TArray<uint8_t>>(o, BioTriggerStream_StreamingStates);
+        if (!st.Data || st.Count <= 0 || st.Count > 64) continue;
+        for (int s = 0; s < st.Count; ++s) {
+            uint8_t* e = st.Data + static_cast<size_t>(s) * BioStreamingState_Size;
+            if (_stricmp(eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + BioStreamingState_StateName)).c_str(), state) != 0) continue;
+            auto& load = *reinterpret_cast<TArray<FNameRaw>*>(e + BioStreamingState_LoadChunkNames);
+            if (!load.Data || load.Count <= 0 || load.Count > 256) continue;
+            for (int k = load.Count - 1; k >= 0; --k) {
+                const std::string name = eb.FNameToString(load.Data[k]);
+                bool ours = false;
+                for (const std::string& l : levels) ours = ours || _stricmp(l.c_str(), name.c_str()) == 0;
+                if (!ours) continue;
+                load.Data[k] = load.Data[load.Count - 1];
+                --load.Count;
+                ++dropped;
+                Log("WorldSync: " + eb.FullPath(o, 3) + " no longer only loads " + name + " in its state " + state);
+            }
+        }
+    }
+    return dropped;
+}
+
+bool WorldSync::StreamStateOn(const char* name) const {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsA(wi, "BioWorldInfo")) return false;
+    auto& states = Field<TArray<uint8_t>>(wi, BioWorldInfo_WorldStreamingStates);
+    for (int i = 0; states.Data && i < std::min(states.Count, 256); ++i) {
+        const uint8_t* e = states.Data + static_cast<size_t>(i) * WorldStreamingState_Size;
+        if ((*reinterpret_cast<const uint32_t*>(e + WorldStreamingState_Flags) & 1u) &&
+            _stricmp(eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + WorldStreamingState_Name)).c_str(), name) == 0) return true;
+    }
+    return false;
+}
+
+// v0.21.240 (E4544-1, me3-qa 004558: James missing from a shot of the clone's epilogue): the names are on here now, or the host has had
+// them on in this world (it may be past them already).
+bool WorldSync::HostHadStates(const std::vector<std::string>& names) const {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsA(wi, "BioWorldInfo")) return true;
+    auto& states = Field<TArray<uint8_t>>(wi, BioWorldInfo_WorldStreamingStates);
+    for (const std::string& want : names) {
+        bool had = false;
+        if (m_hostNamedEpoch == eb.WorldEpoch())
+            for (const std::string& h : m_hostNamedStates) if (_stricmp(h.c_str(), want.c_str()) == 0) { had = true; break; }
+        for (int i = 0; !had && states.Data && i < std::min(states.Count, 256); ++i) {
+            const uint8_t* e = states.Data + static_cast<size_t>(i) * WorldStreamingState_Size;
+            had = (*reinterpret_cast<const uint32_t*>(e + WorldStreamingState_Flags) & 1u) &&
+                  _stricmp(eb.FNameToString(*reinterpret_cast<const FNameRaw*>(e + WorldStreamingState_Name)).c_str(), want.c_str()) == 0;
+        }
+        if (!had) return false;
+    }
+    return true;
+}
+
+bool WorldSync::HoldStreamStateOp(UObject* op) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!op || !NetManager::Get().IsHandshaken()) return false;
+    const int32_t off = eb.PropertyOffset(eb.ClassOf(op), "StatesToSet");   // TArray<FName>
+    if (off <= 0) return false;
+    auto& set = Field<TArray<FNameRaw>>(op, static_cast<size_t>(off));
+    StreamHold h{ op, eb.FullPath(op, 12), {}, EngineBridge::NowMs(), eb.WorldEpoch(), {} };
+    for (int i = 0; set.Data && i < std::min(set.Count, 32); ++i) {
+        const std::string name = eb.FNameToString(set.Data[i]);
+        if (!name.empty() && name != "None") h.names.push_back(name);
+    }
+    if (h.names.empty() || HostHadStates(h.names) || m_streamStateHolds.size() >= 16) return false;
+    for (const StreamHold& o : m_streamStateHolds) if (o.op == op) return true;   // waits already
+    static int s_logs = 0;
+    if (s_logs++ < 40) {
+        std::string list;
+        for (const std::string& n : h.names) list += " " + n;
+        Log("WorldSync: " + h.path + " turns on" + list + ", which the host hasn't had on yet: its next ops wait for it (1.5 s at most)");
+    }
+    m_streamStateHolds.push_back(std::move(h));
+    return true;
+}
+
+bool WorldSync::StreamHoldIn(const std::string& opPath) const {
+    const std::string level = opPath.substr(0, opPath.find('.'));
+    for (const StreamHold& h : m_streamStateHolds)
+        if (h.epoch == EngineBridge::Get().WorldEpoch() && _stricmp(h.path.substr(0, h.path.find('.')).c_str(), level.c_str()) == 0) return true;
+    return false;
+}
+
+void WorldSync::ReleaseStreamStateHolds(double now) {
+    if (m_streamStateHolds.empty()) return;
+    EngineBridge& eb = EngineBridge::Get();
+    std::vector<StreamHold> due, keep;
+    for (StreamHold& h : m_streamStateHolds) {
+        if (h.epoch != eb.WorldEpoch() || !eb.IsLiveObject(h.op) || eb.IsPendingKill(h.op) || !eb.IsA(h.op, "BioSeqAct_SetStreamingState")) continue;
+        if (eb.FullPath(h.op, 12) != h.path) continue;   // v0.21.244 (E4567-2): another op at its address
+        bool go = now - h.sinceMs >= 1500.0 || HostHadStates(h.names);
+        // v0.21.241 (E4562-1): the host is past this step already and had its states on too briefly to send them
+        if (!go) {
+            if (UObject* beyond = CutsceneWatch::Get().HostStartBeyond(h.op, now, 600.0, h.seen)) {
+                go = true;
+                Log("WorldSync: " + h.path + ": the host has already started " + eb.NameWithNumber(beyond) + " behind it; no more waiting");
+            }
+        }
+        (go ? due : keep).push_back(std::move(h));
+    }
+    m_streamStateHolds.swap(keep);                       // before the starts: they may hold the next op
+    for (const StreamHold& h : due) {
+        int started = 0;
+        auto& outs = Field<TArray<uint8_t>>(h.op, SeqOp_OutputLinks);
+        if (outs.Data && outs.Count > 0) {
+            struct Next { UObject* op; int32_t input; };
+            std::vector<Next> next;
+            auto& links = Field<TArray<uint8_t>>(outs.Data, SeqOutputLink_Links);
+            for (int i = 0; links.Data && i < std::min(links.Count, 16); ++i) {
+                const uint8_t* l = links.Data + static_cast<size_t>(i) * SeqOutputInputLink_Stride;
+                next.push_back({ *reinterpret_cast<UObject* const*>(l + SeqOutputInputLink_LinkedOp), *reinterpret_cast<const int32_t*>(l + SeqOutputInputLink_InputLinkIdx) });
+            }
+            for (const Next& n : next) {
+                if (!n.op || !eb.IsLiveObject(n.op) || eb.IsPendingKill(n.op)) continue;
+                Parms::ForceActivateInput f{ n.input };
+                if (!eb.Call(n.op, "ForceActivateInput", "SequenceOp", &f)) continue;
+                CutsceneWatch::Get().NoteStartedHere(n.op, now);
+                ++started;
+            }
+        }
+        static int s_logs = 0;
+        if (s_logs++ < 40)
+            Log("WorldSync: " + h.path + ": " + (HostHadStates(h.names) ? "the host has its states on" : "the host's states didn't come") + " after " +
+                std::to_string(static_cast<int>(now - h.sinceMs)) + " ms; started its " + std::to_string(started) + " next op(s)");
+    }
+}
+
 void WorldSync::ClientTick(double now) {
+    ReleaseStreamStateHolds(now);                        // v0.21.240
     EngineBridge& eb = EngineBridge::Get();
     DifficultyTick();
     if (eb.InGame()) ApplyDialogueChoices(now);
@@ -2182,7 +2510,11 @@ void WorldSync::LogLocalStreamingChanges() {
         auto host = m_hostLevelState.find(name);
         const bool reduces = host != m_hostLevelState.end() &&
                              ((!e.shouldBeLoaded && (host->second & 1)) || (!e.shouldBeVisible && (host->second & 2)));
-        if (reduces && EngineBridge::Get().InMission() && GameState::Get().Settings().streamingSync.load() && RestoreHostLevel(name, host->second)) {
+        // v0.21.262 (E233-2, me3-qa RUNT2 000233: stars instead of the cabin after the dream): in a hub too while we watch the host's scene
+        const bool hubScene = !EngineBridge::Get().InMission() && NetManager::Get().IsClient() && CutsceneWatch::Get().HubWatching();
+        if (!hubScene) m_hubPutBack.erase(name);   // our own game decides about it again
+        if (reduces && (hubScene || EngineBridge::Get().InMission()) && GameState::Get().Settings().streamingSync.load() && RestoreHostLevel(name, host->second)) {
+            if (hubScene && (host->second & 2)) m_hubPutBack.insert(name);
             names += "[put back: the host has it]";
             if (!first && !e.shouldBeLoaded) NoteLevelUnloaded(name, "our own game; put back", false);   // v0.21.163
             m_localStreaming[name] = host->second;
@@ -2293,8 +2625,17 @@ void WorldSync::ApplyStreaming(const uint8_t* data, size_t size) {
         auto* all = reinterpret_cast<const SubLevelEntry*>(data + sizeof(SubLevelStreamingHeader));
         for (uint8_t i = 0; i < h.count && sizeof(SubLevelStreamingHeader) + (i + 1) * sizeof(SubLevelEntry) <= size; ++i)
             m_hostLevelState[SafeString(all[i].packageName)] = StreamState(all[i].shouldBeLoaded != 0, all[i].shouldBeVisible != 0);
+        for (auto it = m_hubPutBack.begin(); it != m_hubPutBack.end();) {   // v0.21.262: the host let it go, so do we
+            const auto hs = m_hostLevelState.find(*it);
+            if (hs != m_hostLevelState.end() && (hs->second & 2)) { ++it; continue; }
+            const uint8_t st = hs == m_hostLevelState.end() ? static_cast<uint8_t>(0) : hs->second;
+            const bool ok = RestoreHostLevel(*it, st);
+            m_localStreaming[*it] = st;
+            Log("WorldSync: " + *it + ", put back for the host's scene, " + ((st & 1) ? "is hidden" : "goes") + " again as on the host: " + (ok ? "OK" : "FAILED"));
+            it = m_hubPutBack.erase(it);
+        }
     }
-    if (WalkBodies::Get().Active()) return;
+    if (WalkBodies::Get().Active() && !WalkBodies::Get().MissionWalk()) return;   // v0.21.251: London's levels are the host's
     if (!eb.WorldSettled()) {                           // never during our own load
         m_pendingStreaming.assign(data, data + size);
         return;
@@ -2402,6 +2743,7 @@ void WorldSync::ApplyStreaming(const uint8_t* data, size_t size) {
                     // v0.21.161 (E3934-1, me3-qa 003926-003934: the client stayed in cinematic mode after Cit004's car scene): our copy of a
                     // host cutscene runs up to 1.5 s behind; the host's unload took its level before the ops after the matinee ran
                     // (BlackScreen_0 -> BioToggleCinematicMode_0, off)
+                    if (!entries[i].shouldBeLoaded) CutsceneWatch::Get().StopLateSceneOf(want);   // v0.21.229 (E4499-1)
                     if (why.empty() && CutsceneWatch::Get().SceneOfLevelRuns(want, nowMs)) {
                         SceneHold& sh = m_sceneHolds[want];
                         if (sh.sinceMs <= 0 || nowMs - sh.lastMs > 5000.0) sh.sinceMs = nowMs;
@@ -2479,6 +2821,40 @@ void WorldSync::StandLevelTick(double now) {
     }
 }
 
+// v0.21.265 (E643-1, me3-qa RUNT 004643/004644: the client took Tuchanka's gun, the host on it or off it; its shots counted, but the host never
+// saw it there, and both could sit on it): the gun has no prompt on a client; whoever got on it all the same is taken off, the game's own way.
+void WorldSync::HostsGunTick(WatchedVehicle& w, double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsA(w.v, "SFXVehicle_MountedGun")) return;
+    const bool hosts = SquadManager::Get().GunIsHostsOnly();
+    if (!hosts && !w.promptOff) return;
+    auto& modules = Field<TArray<UObject*>>(w.v, Actor_Modules);
+    UObject* sel = nullptr;
+    for (int i = 0; modules.Data && i < std::min(modules.Count, 64) && !sel; ++i)
+        if (modules.Data[i] && eb.IsA(modules.Data[i], "SFXSelectionModule")) sel = modules.Data[i];
+    if (sel) {
+        const bool on = (Field<uint32_t>(sel, SelectionModule_Flags) & SelectionModule_bTargetable) != 0;
+        if (hosts && on) {                           // the level's script can switch it on again
+            Parms::SetTargetable t{ 0u, 0u };
+            const bool ok = eb.Call(sel, "SetTargetable", "SFXSelectionModule", &t);
+            if (!w.promptOff) Log("WorldSync: " + eb.NameWithNumber(w.v) + " is the host's gun: no prompt for us" + (ok ? "" : " (SetTargetable FAILED)"));
+            w.promptOff = true;
+        } else if (!hosts) {
+            Parms::SetTargetable t{ 1u, 0u };
+            eb.Call(sel, "SetTargetable", "SFXSelectionModule", &t);
+            w.promptOff = false;
+            Log("WorldSync: " + eb.NameWithNumber(w.v) + " is ours to use again");
+        }
+    }
+    UObject* d = Field<UObject*>(w.v, Vehicle_Driver);
+    if (!hosts || !d || d != SquadManager::Get().PossessedPawn() || now < w.nextOffMs) return;
+    w.nextOffMs = now + 2000.0;
+    Parms::VehicleDriverLeave p{ 1u, 0u };
+    const bool ok = eb.Call(w.v, "DriverLeave", "Vehicle", &p);
+    GameState::Get().SetStatus("The mounted gun is the host's.");
+    Log("WorldSync: we got on the host's gun " + eb.NameWithNumber(w.v) + "; taken off: " + (!ok ? "FAILED" : p.ReturnValue ? "OK" : "refused"));
+}
+
 void WorldSync::VehicleWatchTick(double now) {
     if (now - m_vehicleTickMs < 1000.0) return;
     m_vehicleTickMs = now;
@@ -2516,6 +2892,7 @@ void WorldSync::VehicleWatchTick(double now) {
     for (auto it = m_vehicles.begin(); it != m_vehicles.end();) {
         WatchedVehicle& w = *it;
         if (!eb.IsLiveObject(w.v) || eb.IsPendingKill(w.v)) { it = m_vehicles.erase(it); continue; }
+        HostsGunTick(w, now);                    // v0.21.265
         UObject* d = Field<UObject*>(w.v, Vehicle_Driver);
         if (d && !eb.IsLiveObject(d)) d = nullptr;
         if (d != w.driver) {
@@ -2596,7 +2973,7 @@ bool WorldSync::StoodIn(UObject* level, double now) const {
 }
 
 void WorldSync::ApplyDoors(const uint8_t* data, size_t size) {
-    if (!GameState::Get().Settings().doorSync.load() || WalkBodies::Get().Active()) return;   // v0.7.0: local on the Normandy
+    if (!GameState::Get().Settings().doorSync.load() || (WalkBodies::Get().Active() && !WalkBodies::Get().MissionWalk())) return;   // v0.7.0: local on the Normandy
     EngineBridge& eb = EngineBridge::Get();
     if (!eb.WorldSettled()) return;                     // the host re-sends every door every 5 s
     const double now = EngineBridge::NowMs();
@@ -2662,6 +3039,7 @@ void WorldSync::OnSessionEnded() {
     m_sceneEndMs = 0;                           // v0.18.28 (A1)
     m_remoteDialogue = DialogueStatePacket{};
     m_trailResRef = 0;
+    m_trailBase += static_cast<int64_t>(m_hostTrail.size());   // v0.21.274
     m_hostTrail.clear();
     m_hostTrailMs.clear();
     m_hostTrailLeftMs.clear();

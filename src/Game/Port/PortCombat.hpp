@@ -31,6 +31,9 @@ public:
     void RequestPower(int index, APawn* target = nullptr);   // client: Alt+1..4 (game thread); target: the game's own pick (ME2 wheel)
     // v0.21.15 (ME1 D4): host: the game's cast event named `pawn` casting `power` (PortCastFx's detour), for the start check
     void NoteCastStarted(APawn* pawn, const std::string& power);
+#if ME_GAME == 1
+    void RequestMelee();   // the melee trial (E312-1): client: our squadmate strikes; the host's game does it on its copy
+#endif
     uint32_t NetIdOf(APawn* pawn);
     const std::vector<std::string>& MyPowers() const { return m_myPowers; }
     const std::string& LastPowerResult() const { return m_lastPowerResult; }
@@ -38,6 +41,7 @@ public:
     Stats GetStats() const { return m_stats; }
     void ProbeList();                          // "enemies": what the host sends / what we matched
     std::string NetHealthLine(APawn* pawn);    // ME1 v0.21.192: the pawn's id, the host's last health/shields for it, what we applied
+    std::vector<APawn*> LivingHostiles();      // client: our shown copies of the host's living enemies (PortRejoin)
     bool IsAuthorityPawn(APawn* pawn);         // a host-authoritative pawn (enemies, NPCs, unclaimed squadmates)
     APawn* PawnByNetId(uint32_t id) const;     // our pawn with that id (as last indexed), nullptr if none
     // ME1 v0.21.147 (automation item 1, PortStateNet): our pawns and their ids as last indexed (a client's matched copies carry the host's)
@@ -181,11 +185,16 @@ private:
         double downHereMs = 0; int downTries = 0;   // ME2 v0.21.210: when we laid this squadmate's copy down (DownSquadCopy)
         double sleepSinceMs = 0, sleptDeadMs = 0; int wakeTries = 0; FVector sleepAt{}; const void* sleepPawn = nullptr;   // ME2 v0.21.228 (WakeSleeper)
         float appliedHealth = 0, appliedShields = 0;
-#if ME_GAME == 1
-        // v0.21.383 (G6): damage we reported that the host's numbers don't show yet; each part ends when they fall by it, or after 700 ms
-        struct Owed { double ms; float health, shields; };
-        std::vector<Owed> owed;
+#if ME_GAME == 2
+        float rawHealth = -1, rawShields = -1;   // v0.21.282: RawVitals right after the last write
+        float rawLow = -1, rawLast = -1, healPerMs = 0; double rawMs = 0;   // v0.21.283 (F74-1): since then the lowest and the newest; what it heals here
 #endif
+#if ME_GAME == 1
+        float hitLow = -1;   // v0.21.388 (F74-1): the lowest health a hit of ours left the copy with since the last write
+#endif
+        // ME1 v0.21.383 (G6), ME2 v0.21.282: damage we reported that the host's numbers don't show yet; each part ends when they fall by it, or after 700 ms
+        struct Owed { double ms; float health, shields; float all = 0; };   // all: health + shields as reported (ME2, for the log)
+        std::vector<Owed> owed;
         const void* appliedPawn = nullptr;   // v0.20.71 (ME1 QA's 000892): the pawn the applied values were set on
     };
     std::unordered_map<uint32_t, RemoteEnemy> m_remote;
@@ -199,12 +208,15 @@ private:
 public:
 #if ME_GAME == 1
     void HoldRoom(const std::string& pkg, const std::string& why, double now);   // v0.21.383: host: this level stays shown while this is called, and 20 s after
-    void ReconcileSoon() { m_reconcileSoon = true; }   // v0.21.383: client: a hit landed on a copy here: measured and reported within 30 ms
+#endif
+#if ME_GAME == 1
+    void NoteHitLow(APawn* pawn, uint32_t id, float health);   // v0.21.388 (F74-1): client: our hit just left this copy with this health
+#endif
+    void ReconcileSoon() { m_reconcileSoon = true; }   // ME1 v0.21.383: client: a hit landed on a copy here: measured and reported within 30 ms
 private:
     bool m_reconcileSoon = false;
     double m_lastRebindMs = 0;
 public:
-#endif
     bool ReviveIfDeadOnlyHere(APawn* pawn, const char* when, bool instant);   // ME1 v0.21.341: client: true if it was dead here only and is up again
 private:
     std::unordered_map<const void*, bool> m_hostMin1;   // ME1 v0.21.330: client: our copies' behaviors, and the host's IsMin1Health for each

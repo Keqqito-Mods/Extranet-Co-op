@@ -63,6 +63,7 @@ public:
 
 public:
     uint32_t NetIdOf(APawn* pawn);               // also used by CoopHud pings (v0.6.0)
+    void ProbeCopyWatch(const std::string& args);   // v0.21.275 (F2-14): client: "[seconds 30]"
     void ToggleIdLog();                          // v0.7.0 probe (enemyids): log each new enemy's id key
     // v0.8.0 item 24 (client): damage our copies take near this spot for `ms` is the host's (a replayed
     // combo): drop those reports. PawnByNetId: our copy of a host enemy (nullptr if none).
@@ -79,6 +80,7 @@ public:
     // v0.15.0 (EnemyCensus, client): host enemies with no local pawn for at least minMs, and the host's view of one id.
     struct UnmatchedHostEnemy { uint32_t id = 0; FVector pos; int32_t yaw = 0; double sinceMs = 0; };
     std::vector<UnmatchedHostEnemy> UnmatchedHostEnemies(double minMs) const;
+    std::vector<FVector> LivingHostiles();                   // v0.21.275 (D34): client: where our copies of the host's living enemies are
     bool ClientActive() const { return m_clientActive; }     // enemies are mirrored right now (same map, settled)
     bool HostHas(uint32_t id, bool* dead = nullptr) const;   // the host reported it in the last 1.5 s
     // v0.18.4 (WORKLIST_2026-10-20d S8, X14): the host's last health / max health for an enemy id (false: none yet).
@@ -208,11 +210,15 @@ private:
         // reconciliation
         bool haveApplied = false;
         float appliedHealth = 0, appliedShields = 0;
+        struct Owed { double ms; float health, shields; };
+        std::vector<Owed> owed;                          // v0.21.273 (F2-14): what we reported and the host's numbers don't show yet
         bool killedLocally = false;
         double unmatchedSince = 0;                       // v0.7.0: no local pawn with this id
         bool ragdoll = false;                            // v0.7.0 item 20: host enemy is in PHYS_RigidBody
         bool hidden = false;                             // v0.21.139: hidden on the host (EnemyFlags::Hidden)
         bool crouched = false;                           // v0.21.212: crouched on the host (kEnemyCrouched)
+        bool hostile = false;                            // v0.21.274: hostile to the host's Shepard (EnemyFlags::Hostile)
+        double teamNextMs = 0;                           // v0.21.274: when our copy's team is looked at again
         double crouchOffMs = 0, crouchTryMs = 0;         // since when our copy's crouch differs; the next try
         double hiddenHereMs = 0;                         // v0.21.139: since when ours is hidden while the host's is shown
         bool ragdolledByUs = false;                      // we called InitRagdoll on our copy to match
@@ -227,7 +233,11 @@ private:
     static_assert((kEnemyCrouched & (EnemyFlags::Dead | EnemyFlags::Hidden | EnemyFlags::Ragdoll | EnemyFlags::Min1Health | EnemyFlags::Hostile |
                                      EnemyFlags::PlotProtected)) == 0, "a bit of its own");
     void CopyCrouch(uint32_t id, APawn* pawn, RemoteEnemy& r, double now);
+    void CopyTeam(uint32_t id, APawn* pawn, RemoteEnemy& r, double now);   // v0.21.274 (E659-1)
     int m_copyCrouchLogs = 0;
+    double m_copyWatchUntilMs = 0;                   // v0.21.275
+    int m_copyWatchLines = 0;
+    std::unordered_map<uint32_t, std::pair<float, float>> m_copyWatch;   // last logged health, shields by id
     // v0.21.204: a copy refused the host's spot for 1 s, more than 100 units off, is put there
     void CopyMoveRefused(uint32_t id, APawn* pawn, RemoteEnemy& r, const FVector& want, bool moved, double now);
     int m_refusedLogs = 0;

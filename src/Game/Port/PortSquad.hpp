@@ -55,8 +55,16 @@ public:
     bool RemoteSample(uint8_t slot, double nowMs, TransformSample& out) const { return slot < kMaxPlayers && m_remote[slot].Sample(nowMs, out); }
     bool IsPossessing() const { return m_possessed != nullptr; }
     APawn* PossessedPawn() const { return m_possessed; }
+#if ME_GAME == 1
+    // v0.21.397 (client): where our squadmate stood as the running lend began in a mission; false when none runs
+    bool StoodBeforeLend(FVector& at) const {
+        if (!m_stoodPawn || m_possessed || m_stoodEpoch != EngineBridge::Get().WorldEpoch()) return false;
+        at = m_stoodPos;
+        return true;
+    }
+#endif
     APawn* HubBody() const { return m_body; }   // ME1 v0.21.265: client, ME1 hubs: the squadmate that follows our hidden Shepard (else nullptr)
-    AController* CompanionAI() const { return m_companionAI; }   // ME1 v0.21.6: client: the AI our possessed squadmate had
+    AController* CompanionAI() const;   // ME1 v0.21.6: client: the AI our possessed squadmate had
     bool MyDownSeen() const { return m_downLocked; }   // ME1 v0.21.334 (DownPoseLE1): client: the host has our squadmate down
     APawn* ShepardMirror() const { return m_mirror; }   // ME1 v0.21.3: client: our Shepard while it mirrors the host's (else nullptr)
     bool IsLivePawn(const APawn* p) const;
@@ -79,6 +87,7 @@ public:
     void FillSnapshot(GameSnapshot& s);
     void ProbeStatus();
     // PortBorrow: a slot's transforms change sender (its player <-> the host's story); client: our squadmate is ours again
+    void SeekHomeRoom(uint8_t slot);   // v0.21.425 (ME1), host: the level hid that player's squadmate: show its own room instead
     void ResetRemote(uint8_t slot);
     double LastRemoteMs(uint8_t slot) const { return slot < kMaxPlayers ? m_remoteRecvMs[slot] : 0.0; }   // v0.21.272: when that slot's last position came; 0 = none since ResetRemote
     void EndLentPuppet(const char* why);
@@ -99,6 +108,7 @@ public:
     // most likely as its level goes away): the room of the host's talk we start here is kept like a body's
     // room (asked back at once while still loaded) from the start and as long as a non-ambient talk runs here, at least until untilMs
     void KeepTalkLevel(const std::string& pkg, double untilMs);
+    static std::vector<std::string> TalkRoomLevels(const std::string& pkg);   // E330-1 (ME1): the walls, lights, props and sounds of a talk's room on the Normandy
 private:
     PortSquad() = default;
     void HostTick(double now);
@@ -172,6 +182,9 @@ private:
     APawn* m_possessed = nullptr;
     APawn* m_originalShepard = nullptr;
     AController* m_companionAI = nullptr;
+    int32_t m_companionAISlot = -1;             // ME1 .399: its GObjects slot, class and name: another object can sit at its address later
+    UClass* m_companionAIClass = nullptr;
+    Sdk::FNameRaw m_companionAIName{};
     bool m_compHadPickup = false;               // bCanPickupInventory on our squadmate before we set it
     // v0.19.21 (docs/LE2/WORKLIST_2026-10-29b): was our squadmate in the squad before our Possess? ME2's
     // BioPlayerController.Possess adds the pawn to the squad (SFXGame.txt), so a hub squadmate is "in the squad" at the
@@ -194,6 +207,10 @@ private:
     APawn* m_body = nullptr;
     APawn* m_bodyShepard = nullptr;
     bool m_bodyHadCollide = true, m_bodyHadBlock = true, m_bodyShowsShepard = false;
+public:
+    static bool OnTalkStage(APawn* pawn);   // ME1 (v0.21.412; public since .413): the running talk has this pawn on its stage
+private:
+    bool m_bodyStaged = false;   // ME1 v0.21.412 (E249-1): the running talk has our body on its stage: it stays shown there
     APawn* m_lentUnselectable = nullptr;        // v0.19.8 (E3.2): our body, lent: it stays unselectable until it comes back
     // v0.20.5 (item 2): the streaming level each player's squadmate stood in (client: ours only), kept shown in ME1's hubs
     std::string m_bodyLevel[kMaxPlayers];
@@ -229,6 +246,7 @@ private:
     uint64_t m_talkLevelEpoch = 0;
     double m_talkLevelUntilMs = 0;
     int m_talkKept = 0;
+    std::vector<UObject*> m_talkMates;   // E330-1: the streaming levels of TalkRoomLevels, kept shown with it
     double m_hostBodyWantMs = 0;   // v0.20.47: since when the host body has been wanted (shown after 1 s)
     std::string m_bodyMissingWhy;
     // v0.20.35 (F2): a hub body standing in an action station is asked to leave it (exit, then combat exit after 3 s)

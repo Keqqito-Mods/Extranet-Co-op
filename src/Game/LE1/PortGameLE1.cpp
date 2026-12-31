@@ -154,7 +154,14 @@ static bool HostBodyLive() {
 }
 
 APawn* HostBody() { return HostBodyLive() ? s_hostBody : nullptr; }
-bool IsBriefingLevel(const std::string&) { return false; }   // v0.19.67 (ME2 Code): ME2 only for now (ME3 v0.18.57 X1); ME1 Code decides
+// D2 (the user, 30 Dec ~12:29: ME1's briefings on the Normandy pull every player in, as ME2 and ME3). The levels whose talks are all briefings
+// (E:\ME LE 1 Dump): 04_DS1 Meet_Captain_in_Comm_Room, 04A_DSG Post_Planet_Huddle, 04_DSG VirmireOpenMessage, 07wake_DSG AfterEdenPrime.
+// The ones among ordinary talks: PortScenes::HubNearSlots
+bool IsBriefingLevel(const std::string& level) {
+    for (const char* l : { "BIOA_NOR10_04_DS1", "BIOA_NOR10_04A_DSG", "BIOA_NOR10_04_DSG", "BIOA_NOR10_07wake_DSG" })
+        if (_stricmp(level.c_str(), l) == 0) return true;
+    return false;
+}
 
 // v0.21.311 (me1-qa 003701: the host's body had the default male Shepard's head beside our custom one): the actor type carries no custom
 // head. SFXSaveGame.LoadAppearance (#29297) puts it in m_oAppearanceType.m_oMorphFace, one package object (BIOG_MORPH_FACE.Player_Base_*)
@@ -1467,6 +1474,15 @@ static bool ImpactActorsLE1(const void* parms, AActor*& caster, AActor*& impacte
 // Shepard copy is (SquadOrderUsePower + ApplyTacticalOrders); PortCastFx tracks it as our own fake (its OnImpact swallowed, no
 // damage report from it), the host's cast is the real one.
 static bool OwnCastLE1(APawn* me, const FNameRaw& power, AActor* target, UObject*& scriptOut, UObject*& powerOut, std::string* why) {
+    if (IsMeleePowerLE1(EngineBridge::Get().FNameToString(power))) {   // the melee trial (RUNT2 000326: a squad order starts no strike): the host's way
+        scriptOut = nullptr;
+        powerOut = CopyPowerNamed(me, power, nullptr);
+        APawn* at = target && EngineBridge::Get().IsA(target, "BioPawn") ? static_cast<APawn*>(target) : nullptr;
+        std::string how;
+        const bool ok = powerOut && MeleeLE1(me, power, at, how);
+        if (why) *why = powerOut ? how : "our squadmate has no such power";
+        return ok;
+    }
     return FakeCastLE1(me, power, target, false, scriptOut, powerOut, why);
 }
 
@@ -1666,7 +1682,8 @@ std::string CameraModeLE1() {
     FVector at; FRotator r; float fov = 0;
     const bool pov = eb.GetCameraPOV(at, r, fov);
     char b[64];
-    snprintf(b, sizeof b, ", fov %.0f", pov ? fov : -1.0f);
+    const bool off = cam && eb.IsLiveObject(cam) && eb.IsA(cam, "SFXCameraNativeBase") && (Field<uint32_t>(cam, SFXCamera_Flags58C) & SFXCamera_bDisabled);
+    snprintf(b, sizeof b, ", fov %.0f%s", pov ? fov : -1.0f, off ? ", switched off (it keeps its last picture)" : "");
     return std::string("game mode ") + ModeName(eb.CurrentGameMode()) + ", camera " + (cam ? eb.Name(eb.ClassOf(cam)) : std::string("none")) + " mode " +
            (mode && eb.IsLiveObject(mode) ? eb.NameWithNumber(mode) + " (" + eb.Name(eb.ClassOf(mode)) + ")" : std::string("none")) + b;
 }
@@ -2154,6 +2171,73 @@ static void PossessedBoundsTick() {
     }
 }
 
+// v0.21.426 (E439-1, me1-qa RUNT2 000439: given back after the debriefing, Tali was moved 2300 units from her own room to the comm room on the
+// host, undrawn; her meshes' bounds stayed there, so she was never drawn, only her name tag): the same check as above for the other players'
+// squadmates in the hubs (on that run's client the one ForceUpdate brought her back)
+// v0.21.427 (RUNT2 000444, 000441: that one ForceUpdate put her meshes where she stood then, in the host's Shepard, and they stayed there while she
+// walked on, as Kaidan's on the lift, see FrozenFollow): a body found so once is followed for the rest of the world: ForceUpdate on every tick it moves
+static void HubPuppetBoundsTick() {
+    struct Follow { APawn* pawn = nullptr; uint64_t epoch = 0; FVector at; double movedMs = 0; int updates = 0; };
+    static Follow s_follow[kMaxPlayers];
+    static double s_atMs = 0;
+    static int s_logs = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    NetManager& net = NetManager::Get();
+    PortSquad& squad = PortSquad::Get();
+    const double now = EngineBridge::NowMs();
+    const bool look = now >= s_atMs;
+    if (look) s_atMs = now + 250.0;
+    if (!net.IsActive() || !eb.InGame() || eb.InMission() || !eb.WorldSettled() || !eb.WorldInfo()) return;
+    const float nowS = Field<float>(eb.WorldInfo(), WorldInfo_TimeSeconds);
+    for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+        if ((net.IsClient() && s == net.MySlot()) || !squad.ClaimOf(s)) continue;
+        Follow& fo = s_follow[s];
+        if (fo.pawn && fo.epoch != eb.WorldEpoch()) fo = Follow{};
+        if (!look && !fo.pawn) continue;
+        APawn* pawn = squad.FindCompanion(squad.ClaimOf(s));
+        if (pawn != fo.pawn) fo = Follow{};
+        if (!pawn || pawn == eb.PlayerPawn() || !squad.IsPuppet(pawn) || !eb.IsA(pawn, "BioPawn") || (Field<uint32_t>(pawn, Actor_HiddenFlags) & Actor_bHidden)) continue;
+        std::vector<UObject*> meshes;
+        if (UObject* m = Field<UObject*>(pawn, Pawn_Mesh); m && eb.IsLiveObject(m)) meshes.push_back(m);
+        auto& arr = Field<TArray<UObject*>>(pawn, BioPawn_Meshes);
+        for (int i = 0; arr.Data && i < arr.Count && i < 16; ++i)
+            if (UObject* m = arr.Data[i]; m && eb.IsLiveObject(m) && std::find(meshes.begin(), meshes.end(), m) == meshes.end()) meshes.push_back(m);
+        const FVector at = eb.Location(pawn);
+        if (fo.pawn && !meshes.empty()) {
+            const float mx = at.X - fo.at.X, my = at.Y - fo.at.Y, mz = at.Z - fo.at.Z;
+            if (mx * mx + my * my + mz * mz > 0.25f) fo.movedMs = now;
+            fo.at = at;
+            if (now - fo.movedMs > 500.0) continue;   // it stands; the last updates put the meshes where it is
+            for (UObject* m : meshes) { Parms::ForceUpdate u{ 0 }; eb.Call(m, "ForceUpdate", "ActorComponent", &u); }
+            if (++fo.updates == 100 && s_logs < 20 && ++s_logs) {
+                const float* b = &Field<float>(meshes[0], PrimComp_Bounds);
+                char line[200];
+                snprintf(line, sizeof line, "PortGameLE1: Player %d's %s: 100 mesh updates while it moved; bounds now %.0f units from the actor", s + 1, eb.NameWithNumber(pawn).c_str(),
+                         std::sqrt((b[0] - at.X) * (b[0] - at.X) + (b[1] - at.Y) * (b[1] - at.Y) + (b[2] - at.Z) * (b[2] - at.Z)));
+                Log(line);
+            }
+            continue;
+        }
+        float newest = -1e30f;
+        for (UObject* m : meshes) newest = std::max(newest, Field<float>(m, PrimComp_LastRenderTime));
+        if (meshes.empty() || nowS - newest < 0.5f) continue;
+        for (UObject* m : meshes) {
+            const float* b = &Field<float>(m, PrimComp_Bounds);
+            const float dx = b[0] - at.X, dy = b[1] - at.Y, dz = b[2] - at.Z;
+            if (dx * dx + dy * dy + dz * dz < 250.0f * 250.0f) continue;
+            Parms::ForceUpdate u{ 0 };
+            const bool ok = eb.Call(m, "ForceUpdate", "ActorComponent", &u);
+            if (!fo.pawn) { fo.pawn = pawn; fo.epoch = eb.WorldEpoch(); fo.at = at; fo.movedMs = now; }
+            if (s_logs < 20 && ++s_logs) {
+                char line[300];
+                snprintf(line, sizeof line, "PortGameLE1: Player %d's %s: mesh %s was left behind (bounds %.0f units from the actor, dz %.0f, not drawn for %.1f s): ForceUpdate %s; followed from here", s + 1,
+                         eb.NameWithNumber(pawn).c_str(), eb.NameWithNumber(m).c_str(), std::sqrt(dx * dx + dy * dy + dz * dz), dz, nowS - newest, ok ? "called" : "FAILED");
+                Log(line);
+            }
+        }
+    }
+}
+
 // v0.20.59 (ME1 QA's 000835, E77-2: a client playing Garrus pressed X three times and nothing happened): the game's swap key
 // (PC_SwapWeapon -> SFXGameModeDefault.TrySwapWeapon, SFXGame script) acts only for an SFXPawn_Player (it draws the weapon, or
 // SwitchToBackupWeapon), so a possessed squadmate never swapped. Exec functions never reach ProcessEvent, so the keys bound to
@@ -2509,6 +2593,7 @@ bool GameOver() {
 
 static double s_orphanSoonMs = 0;   // v0.21.314 (003733): we just ended a talk of our own: its mode goes after 0.2 s, not 3 s
 void EndOrphanModeSoon() { s_orphanSoonMs = EngineBridge::NowMs(); }
+static double s_orphanNowMs = 0;   // v0.21.401 (E148-1): that talk's end is certain: its mode goes on the next tick
 void OrphanConversationModeTick() {
     static double s_sinceMs = 0;
     static int s_fixes = 0;
@@ -2520,9 +2605,11 @@ void OrphanConversationModeTick() {
     if (!orphan) { s_sinceMs = 0; return; }
     if (s_sinceMs == 0) { s_sinceMs = now; return; }
     const bool soon = s_orphanSoonMs > 0 && now - s_orphanSoonMs < 3000.0;
-    if (now - s_sinceMs < (soon ? 200.0 : 3000.0)) return;
+    const bool atOnce = s_orphanNowMs > 0 && now - s_orphanNowMs < 1000.0;
+    if (now - s_sinceMs < (atOnce ? 0.0 : soon ? 200.0 : 3000.0)) return;
     s_sinceMs = 0;
     s_orphanSoonMs = 0;
+    s_orphanNowMs = 0;
     UObject* pc = eb.PC();
     UObject* mgr = (pc && eb.IsA(pc, "BioPlayerController")) ? Field<UObject*>(pc, BioPC_GameModeManager) : nullptr;
     Parms::EnableMode m{};   // DisableMode's parms have the same layout (Mode 0x0, the optional ModeSpecifier 0x4)
@@ -2533,8 +2620,36 @@ void OrphanConversationModeTick() {
     COOP_EXPECT_MSG(ok && !IsConversationMode(after), "E2248-1",
                     std::string("orphan ") + ModeName(mode) + (ok ? std::string(" still ") + ModeName(after) + " after DisableMode" : std::string(": no game mode manager")));
     if (++s_fixes <= 20)
-        Log(std::string("PortGame (ME1): game mode ") + ModeName(mode) + (soon ? " still on after we ended our talk: " : " for 3 s with no conversation: ") +
+        Log(std::string("PortGame (ME1): game mode ") + ModeName(mode) + (soon ? " still on after a talk ended here: " : " for 3 s with no conversation: ") +
             (ok ? std::string("DisableMode called, game mode now ") + ModeName(eb.CurrentGameMode()) : std::string("DisableMode NOT called (no game mode manager)")));
+}
+
+// v0.21.410 (E2155-1; RUNT2 000037, 001573: after a talk the client's camera stayed on the talk's last picture until a load). A talk switches the
+// camera off between its lines and on again for the next line and at its end, always by BioConversation.DisableCamera (SFXGame.txt #12337), which
+// goes through the controller of the talk's player pawn (m_pConversationPlayer). Our squadmate lent while the camera was off: that pawn has an
+// AI's controller by then, so nothing switches ours on again. So: off while no talk runs here, or while the talk's player pawn isn't ours -> on.
+static void CameraOffAfterTalkTick() {
+    static double s_sinceMs = 0;
+    static int s_fixes = 0;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* pc = eb.PC();
+    UObject* cam = NetManager::Get().IsClient() && pc && eb.IsLiveObject(pc) && eb.IsA(pc, "BioPlayerController") ? Field<UObject*>(pc, PC_PlayerCamera) : nullptr;
+    if (!cam || !eb.IsLiveObject(cam) || !eb.IsA(cam, "SFXCameraNativeBase")) { s_sinceMs = 0; return; }
+    uint32_t& f = Field<uint32_t>(cam, SFXCamera_Flags58C);
+    if (!(f & SFXCamera_bDisabled)) { s_sinceMs = 0; return; }
+    ConvState cs;
+    const bool talk = ReadConversation(cs) && cs.active;
+    if (talk) {
+        UObject* who = Field<UObject*>(cs.conv, Conversation_Player);
+        if (!who || !eb.IsLiveObject(who) || !eb.IsA(who, "Pawn") || Field<UObject*>(who, Pawn_Controller) == pc) { s_sinceMs = 0; return; }
+    }
+    const double now = EngineBridge::NowMs();
+    if (s_sinceMs <= 0) { s_sinceMs = now; return; }
+    if (now - s_sinceMs < 40.0) return;   // the game's own end of the talk goes first
+    f &= ~SFXCamera_bDisabled;
+    s_sinceMs = 0;
+    if (++s_fixes <= 30) Log(std::string("PortGame (ME1): our camera was still switched off ") + (talk ? "by a talk whose player pawn we no longer play" : "with no talk running here") +
+                             " (we play " + eb.NameWithNumber(eb.PlayerPawn()) + "): on again");
 }
 
 // v0.21.381 (G3, G4, the user's session of 27 Dec: after a talk the client could turn and shoot but not walk until a load). A talk's start sets
@@ -2543,6 +2658,7 @@ void OrphanConversationModeTick() {
 // With no talk running here for half a second it is cleared. Whatever else keeps us from walking is logged.
 static void StoppedForTalkTick() {
     static double s_sinceMs = 0, s_stillMs = 0, s_loggedMs = 0;
+    static bool s_fromTalk = false;   // v0.21.401: the flag was set while a talk ran here, and has stayed since
     static int s_fixes = 0, s_logs = 0;
     static FVector s_at;
     static APawn* s_pawn = nullptr;
@@ -2553,11 +2669,16 @@ static void StoppedForTalkTick() {
     ConvState cs;
     const bool talk = ReadConversation(cs) && cs.active && !cs.ambient;
     uint32_t& f = Field<uint32_t>(pc, BioPC_Flags0BB0);
+    if (!(f & BioPC_bIsStoppedForConv)) s_fromTalk = false;
+    else if (talk) s_fromTalk = true;
     if (!(f & BioPC_bIsStoppedForConv) || talk) s_sinceMs = 0;
     else if (s_sinceMs <= 0) s_sinceMs = now;
-    else if (now - s_sinceMs >= 500.0) {
+    else if (now - s_sinceMs >= (s_fromTalk ? 40.0 : 500.0)) {
         f &= ~BioPC_bIsStoppedForConv;
         s_sinceMs = 0;
+        if (s_fromTalk) s_orphanNowMs = now;
+        s_fromTalk = false;
+        EndOrphanModeSoon();   // v0.21.400: a Conversation mode the same talk left on goes now, not after 3 s
         if (++s_fixes <= 30) Log("PortGame (ME1): no talk runs here, but our controller was still stopped for one (we play " +
                                  eb.NameWithNumber(eb.PlayerPawn()) + "): it can walk again");
     }
@@ -2599,6 +2720,30 @@ static bool ReloadedSaveLE1(std::string& career, std::string& file) {
     const std::string id = game && eb.IsLiveObject(game) ? EngineBridge::FStringToUtf8(Field<FStringRaw>(game, BioSaveGame_CharacterID)) : std::string();
     Log("PortGame (ME1): the save the game went back to: the profile's last save '" + last + "', career '" + id +
         "'; the engine's current save '" + eb.CurrentSaveFilename() + "'");
+    // E325-1 (me1-qa RUNT2 000325: a QuickSave, 0.3 s later a load of the AutoSave): the save was still being written when the load began and
+    // put its own name into the profile after the load's. The engine's current save carries a folder only once it was read from its file, so
+    // that one was loaded; it wins when it is this career's and the profile's save was written less than 60 s ago.
+    if (const std::string full = eb.CurrentSaveFilename(); !id.empty() && full.find_last_of("\\/") != std::string::npos) {
+        const size_t fc = full.find_last_of("\\/");
+        std::string real = full.substr(fc + 1), prof = last.substr(last.find_last_of("\\/") == std::string::npos ? 0 : last.find_last_of("\\/") + 1);
+        if (const size_t d = real.find_last_of('.'); d != std::string::npos) real.resize(d);
+        if (const size_t d = prof.find_last_of('.'); d != std::string::npos) prof.resize(d);
+        const std::string profUtf8 = full.substr(0, fc + 1) + prof + ".pcsav";
+        std::wstring profPath(profUtf8.size() + 1, L'\0');
+        profPath.resize(static_cast<size_t>(std::max(0, MultiByteToWideChar(CP_UTF8, 0, profUtf8.c_str(), static_cast<int>(profUtf8.size()), profPath.data(), static_cast<int>(profPath.size())))));
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        const auto u64 = [](const FILETIME& ft) { return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; };
+        const bool ours = real.size() > id.size() + 1 && real[id.size()] == '_' && _strnicmp(real.c_str(), id.c_str(), id.size()) == 0;
+        if (ours && !prof.empty() && _stricmp(real.c_str(), prof.c_str()) != 0 && GetFileAttributesExW(profPath.c_str(), GetFileExInfoStandard, &fa) &&
+            u64(nowFt) < u64(fa.ftLastWriteTime) + 600000000ull) {
+            Log("PortGame (ME1): the profile names '" + prof + "', a save finished as the load began; the save really loaded is '" + real + "'");
+            career = id;
+            file = real + ".pcsav";
+            return true;
+        }
+    }
     // "John03_QuickSave", with or without a folder and an extension.
     const size_t cut = last.find_last_of("\\/");
     std::string name = cut == std::string::npos ? last : last.substr(cut + 1);
@@ -2640,6 +2785,56 @@ static void PossessedFirstAidTick() {
     MedigelLE1::RequestHeal("first-aid key");
 }
 
+// The melee trial (E312-1): TryMelee (#26477) sets the power for the weapon in hand and starts it, for an SFXPawn_Player only. A squadmate has
+// both powers and the same behavior, so the host does the same on its copy
+std::string MeleePowerLE1(APawn* pawn) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = pawn && eb.IsA(pawn, "BioPawn") ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
+    UObject* eq = beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioPawnBehavior") ? Field<UObject*>(beh, PawnBehavior_Equipment) : nullptr;
+    return eq && eb.IsLiveObject(eq) && Field<uint8_t>(eq, Equipment_QuickSlotCurrent) == Equipment_SlotPistol ? "Pistol_Whip" : "Rifle_Butt";
+}
+bool IsMeleePowerLE1(const std::string& power) { return power == "Pistol_Whip" || power == "Rifle_Butt"; }
+bool MeleeLE1(APawn* pawn, const FNameRaw& power, APawn* target, std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = pawn && eb.IsA(pawn, "BioPawn") ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
+    UClass* cls = eb.FindClass("BioActivePower");
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioEpicPawnBehavior") || !cls) { how = "no behavior or no BioActivePower"; return false; }
+    if (target) Field<AActor*>(beh, Behavior_CurrentTarget) = target;
+    Parms::SetCurrentPower sp{ power, 0.0f, 0 };
+    if (!eb.Call(beh, "SetCurrentPower", "BioEpicPawnBehavior", &sp)) { how = "SetCurrentPower not callable"; return false; }
+    Parms::AcquireActive a{ cls, 1u, nullptr };
+    const bool ok = eb.Call(beh, "AcquireActive", "BioActorBehavior", &a) && a.ReturnValue;
+    how = std::string("melee: SetCurrentPower ") + (sp.ReturnValue ? "yes" : "no") + ", recharge " + std::to_string(sp.fCooldownRemaining).substr(0, 4) + " s, AcquireActive " +
+          (ok ? "gave " + eb.NameWithNumber(static_cast<UObject*>(a.ReturnValue)) : std::string("gave none"));
+    return ok;
+}
+static void PossessedMeleeTick() {
+    static std::vector<uint32_t> s_keys;
+    static std::string s_names;
+    static double s_readMs = -1e12;
+    static bool s_wasDown = false;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    if (now - s_readMs > 5000.0) {
+        std::vector<uint32_t> keys;
+        std::string names;
+        if (ReadAliasKeys("PC_Melee", keys, names)) {
+            s_readMs = now;
+            if (!keys.empty() && names != s_names) Log("PortGameLE1: the game's melee key (PC_Melee) is " + names + "; a co-op player's press asks the host for a strike");
+            if (!keys.empty()) { s_keys = keys; s_names = names; }
+        }
+    }
+    bool down = false;
+    for (uint32_t k : s_keys) if (Gamepad::KeyDown(k)) down = true;
+    const bool pressed = down && !s_wasDown;
+    s_wasDown = down;
+    if (!pressed) return;
+    APawn* pawn = eb.PlayerPawn();
+    if (!pawn || !eb.IsA(pawn, "BioPawn") || eb.IsA(pawn, "SFXPawn_Player")) return;   // Shepard: the game's own key
+    if (std::string(ModeName(eb.CurrentGameMode())) != "Default") return;
+    PortCombat::Get().RequestMelee();
+}
+
 // v0.21.319: the same for the grenade key: UseGrenade (#26519) also wants an SFXPawn_Player
 static void PossessedGrenadeTick() {
     static std::vector<uint32_t> s_keys;
@@ -2668,7 +2863,7 @@ static void PossessedGrenadeTick() {
     GrenadeLE1::RequestThrow("grenade key");
 }
 
-void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); StoppedForTalkTick(); ShepLookTick(); CopyHolsterTick(); PossessedPortArmsTick(); PossessedDrawTick(); PossessedBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
+void ProbeTick() { DeadPawnsInTalkTick(); OrphanConversationModeTick(); StoppedForTalkTick(); CameraOffAfterTalkTick(); ShepLookTick(); CopyHolsterTick(); PossessedPortArmsTick(); PossessedDrawTick(); PossessedBoundsTick(); HubPuppetBoundsTick(); PossessedSwapTick(); PossessedHolsterTick(); PossessedFirstAidTick(); PossessedMeleeTick(); PossessedGrenadeTick(); GrenadeLE1::Tick(); PossessedWeaponStatsTick(); PossessedStormTick(); PossessedYawLogTick(); PossessedCommandMenuTick(); LE1BodyPhysicsSweep(); StoreLE1::Tick(); MedigelLE1::Tick(); HudArcLE1::Tick(); DownPoseLE1::Tick(); MakoGunnerLE1::Tick(); FallGuardLE1::Tick(); GalaxyLE1::Tick(); Stage1Probe::Get().Tick(); }   // v0.21.264: PossessedBoundsTick; v0.21.224: DownPoseLE1; v0.21.220: HudArcLE1; v0.20.57: StoreLE1; v0.20.59: swap; v0.20.96: command menu; v0.20.113: Mako gunner seat
 void ProbeRun(const std::string& line) { Stage1Probe::Get().Run(line); }
 
 } // namespace PortGame

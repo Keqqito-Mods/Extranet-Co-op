@@ -114,6 +114,7 @@ private:
     bool m_spotDone = true;
     const void* m_spotSaveObj = nullptr;
     std::string m_spotSaveName, m_spotLastMap;
+    double m_sceneHoldMs = 0;            // v0.21.229 (E4496-2): since when a save for clients waits for our cutscene
     bool m_joinHold = false, m_joinHoldChecked = false;
     bool m_joinHoldNearLogged = false;   // v0.18.20 (Q1): "already waits, keeps waiting" said once per request
     // v0.18.18 (WORKLIST_2026-10-25c N1, 000313: "showed 8 of the 10 levels shown now" in the Liara talk, far from the
@@ -169,6 +170,8 @@ private:
     struct LoadCheck { bool active = false; std::string career, file, why; uint64_t epoch = 0; double atMs = 0; int tries = 0; };
     LoadCheck m_loadCheck;
     void LoadCheckTick(double now);
+    std::string m_playing;       // v0.21.224 (E4469-1): "<career>/<file>" of the host's copy our last load took, until that file is written again
+    bool PlayingCopy(const std::string& what, const std::string& waitMap);
     std::string m_loadingFile;   // v0.18.20 (Q2.3): the save the last load came from, for "Playing the host's save (...)"
     // v0.17.0 (P1.3, two-PC crash 22:22:25 during `open EntryMenu` after the host loaded AutoSave): the trip to the main
     // menu waits until the world is idle: settled, no level mid-load, no matinee playing, no possession change in the

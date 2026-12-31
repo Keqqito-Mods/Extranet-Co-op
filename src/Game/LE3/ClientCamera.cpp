@@ -9,6 +9,7 @@
 #include "Core/Log.hpp"
 #include "GameState.hpp"
 #include "SquadManager.hpp"
+#include "SyncActions.hpp"
 
 namespace ME3Coop {
 
@@ -90,6 +91,7 @@ void ClientCamera::YawTick() {
     m_coverSkipSinceMs = 0;
     m_coverSkipLogged = false;
     if (Field<int32_t>(comp, BioPawn_CurrentCustomAction) != 0) return;
+    if (SyncActions::Get().ClientGrabbed()) return;   // v0.21.270 (E655-1): an enemy holds it: it faces as on the host
     // v0.11.0 (two-PC: the client's vault over cover played in place 9 times out of 10): leave the rotation
     // alone outside plain walking (vaults, mantles, falls, ladders run their own root motion).
     if (Field<uint8_t>(comp, Actor_Physics) != 1) return;
@@ -111,6 +113,7 @@ void ClientCamera::YawTick() {
 void ClientCamera::Tick() {
     const double now = EngineBridge::NowMs();
     ApplyTick();
+    PuppetFacingTick();   // v0.21.271
     YawTick();
     if (m_traceUntilMs > 0) TraceTick(now);
     if (m_perfUntilMs > 0) PerfTick(now);

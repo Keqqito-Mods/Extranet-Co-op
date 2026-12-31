@@ -1,4 +1,6 @@
 #include "BodyProbe.hpp"
+#include "HostJoin.hpp"
+#include "SoloMode.hpp"
 
 #include <windows.h>
 
@@ -1197,6 +1199,7 @@ static UObject* SkelMeshOf(EngineBridge& eb, UObject* comp) {
     UObject* m = comp ? Field<UObject*>(comp, SkelComp_SkeletalMesh) : nullptr;
     return m && eb.IsLiveObject(m) ? m : nullptr;
 }
+std::string WeaponsOnBody(UObject* pawn);   // v0.21.236: EngineBridgeGame.cpp
 static std::string MeshLine(EngineBridge& eb, UObject* a) {
     UObject* c = BodyMeshOf(eb, a);
     if (!c) return "no body mesh component";
@@ -1313,7 +1316,7 @@ static void HelmetPrefProbe(const std::string& arg) {
 // v0.21.69: see the header (physwatch)
 // v0.21.76 (me3-qa 002824, E.3 at Citadel II's Lot 9): the test keeps "testgod", "hostiles" and "savegate"
 void BodyProbe::TestKeepTick() {
-    if (!m_testGod && !m_hostiles && !m_saveGateOpen) return;
+    if (!m_testGod && !m_testGodSquad && !m_hostiles && !m_saveGateOpen) return;
     if (NetManager::Get().IsClient()) return;    // the host's world is the truth; a client's save block is SaveSync's
     EngineBridge& eb = EngineBridge::Get();
     if (m_saveGateOpen) {
@@ -1332,7 +1335,17 @@ void BodyProbe::TestKeepTick() {
     APawn* me = eb.PlayerPawn();
     if (m_testGod && me && eb.IsLiveObject(me) && !eb.IsDead(me)) eb.SetMin1Health(me, true);   // every tick: nothing else may clear it first
     const double now = EngineBridge::NowMs();
-    if (now < m_testKeepNextMs) return;
+    const bool refill = now >= m_testKeepNextMs;
+    if (m_testGodSquad) {                        // v0.21.232: a squadmate that is down stays down (downcopy, then a revive)
+        for (uint8_t s = 1; s < kMaxPlayers; ++s) {
+            APawn* p = SquadManager::Get().PawnForSlot(s);
+            if (!p || p == me || !eb.IsLiveObject(p) || !eb.IsA(p, "BioPawn") || eb.IsDownOrDead(p)) continue;
+            eb.SetMin1Health(p, true);
+            const float maxH = refill ? eb.GetMaxHealth(p) : 0.0f;
+            if (maxH > 0.0f && eb.GetHealth(p) < maxH * 0.5f) eb.SetHealth(p, maxH);
+        }
+    }
+    if (!refill) return;
     m_testKeepNextMs = now + 250.0;
     if (m_testGod && me && eb.IsLiveObject(me) && !eb.IsDead(me)) {
         const float maxH = eb.GetMaxHealth(me);
@@ -1627,6 +1640,18 @@ void BodyProbe::RunCommand(const std::string& line) {
         double a = 0, c = 0;
         gin >> who >> a >> c;
         if (cmd == "goto" && who == "stop") { RecipeSteps::Get().StopGoto("goto stop"); return; }
+        if (cmd == "goto" && who == "follow") {   // v0.21.223: goto follow <target> [distance] [seconds]
+            std::istringstream fin(arg);
+            std::string word, whom;
+            double dist = 0, secs = 0;
+            fin >> word >> whom >> dist >> secs;
+            int n = 0;
+            UObject* t = FindActorArg(whom, &n);
+            if (!t) { Log("GOTO FAILED follow " + whom + ": no such actor in this world (tag=<tag>, a full path, ActorName_N)"); return; }
+            Log("BodyProbe: goto follow: " + std::to_string(n) + " match(es) for '" + whom + "'; following " + EngineBridge::Get().FullPath(t));
+            RecipeSteps::Get().Follow(t, whom, static_cast<float>(dist), secs, &FindActorArg);
+            return;
+        }
         if (cmd == "goto") {   // v0.21.25: legs separated by ";", each a target or x,y,z
             std::vector<RecipeSteps::GoLeg> legs;
             for (size_t i = 0, j; i <= who.size(); i = j + 1) {
@@ -1818,6 +1843,7 @@ void BodyProbe::RunCommand(const std::string& line) {
     else if (cmd == "bodyfeed") WalkBodies::Get().ProbeFeed(arg);     // v0.7.0: "<slot> [right back]" or off (simulated session)
     else if (cmd == "bodytune") WalkBodies::Get().ProbeTune(arg);     // v0.7.0: deck= far= z= zs=
     else if (cmd == "shepcopy") WalkBodies::Get().ProbeShepardCopy(); // v0.7.0: toggle a Shepard copy in front of us
+    else if (cmd == "copywatch") CombatSync::Get().ProbeCopyWatch(arg);   // v0.21.275 (F2-14)
     else if (cmd == "enemyids") CombatSync::Get().ToggleIdLog();      // v0.7.0: log enemy id keys (factory|class|point#n or path)
     else if (cmd == "intro") MissionIntro::Get().ProbeIntro(arg);              // v0.21.79 (B.7): status | startwithout [force]
     else if (cmd == "teamselect") MissionIntro::Get().ProbeTeamSelect(arg);   // v0.7.0 item 22: describe, "pick <squad1> [squad2]", "holdtest"
@@ -1962,7 +1988,7 @@ void BodyProbe::RunCommand(const std::string& line) {
                 int action = -1;
                 for (int i = 1; base && classes.Data && i < std::min(classes.Count, 256) && action < 0; ++i) {
                     const UClass* c = classes.Data[i];
-                    for (int depth = 0; c && depth < 64; ++depth, c = Field<UClass*>(c, Field_SuperField))
+                    for (int depth = 0; eb.IsLiveClass(c) && depth < 64; ++depth, c = Field<UClass*>(c, Field_SuperField))
                         if (c == base) { action = i; break; }
                 }
                 if (action < 0) { Log("BodyProbe: autoinject enemyreact: " + eb.NameWithNumber(best) + " has no damage reaction"); return; }
@@ -2137,6 +2163,7 @@ void BodyProbe::RunCommand(const std::string& line) {
     else if (cmd == "storeinfo") StoreSync::Get().ProbeStores(arg);  // v0.14.0 (stage 9 F1): "[store data path]"
     else if (cmd == "storebuy") StoreSync::Get().ProbeBuy(arg);      // v0.21.116: "[index]" Buy on the open store's item
     else if (cmd == "syncwatch") SyncActions::Get().ProbeSyncWatch(); // v0.8.0 item 27: log party custom action changes
+    else if (cmd == "standinsquad") ExtraEnemies::Get().ProbeStandInSquad(arg);   // v0.21.275 (E659-1)
     else if (cmd == "extraenemy") ExtraEnemies::Get().ProbeSpawn(arg);  // v0.8.0 item 30: "[netid]" copy that enemy (default: nearest)
     else if (cmd == "autolevel") SquadUpgrade::Get().ProbeAutoLevel(FindPawnByTag(arg));   // v0.8.0 item 25: "<tag>" (empty = Shepard)
     else if (cmd == "rankup") SquadUpgrade::Get().ProbeRankUp(arg);    // v0.10.0: "<tag> <SFXPower_...> [evo 1|2]"
@@ -2149,6 +2176,9 @@ void BodyProbe::RunCommand(const std::string& line) {
         const bool ok = p && id >= 0 && id < 256 && EngineBridge::Get().TriggerVocalization(static_cast<uint8_t>(id), p);
         Log("BodyProbe: voc " + tag + " " + std::to_string(id) + (ok ? ": triggered" : ": no pawn, bad id or no SFXGRI"));
     }
+    else if (cmd == "latescene") CutsceneWatch::Get().ProbeLateScene(arg);   // v0.21.277 (E689-1): <ms>|off (client)
+    else if (cmd == "rejoin") HostJoin::Get().Probe(arg);   // v0.21.275 (D34): status|offer|press (client)
+    else if (cmd == "solo") SoloMode::Get().Probe(arg);   // v0.21.266: solo on|off|pause|resume|here|down|status (host)
     else if (cmd == "downhost") SquadManager::Get().ProbeDownHost();   // v0.7.1: host goes down (sim host 1, mission)
     else if (cmd == "bleedout") {               // v0.8.1: "<seconds>" bleed-out timer for this session (0 = off)
         const int sec = std::max(0, std::atoi(arg.c_str()));
@@ -2690,6 +2720,20 @@ void BodyProbe::RunCommand(const std::string& line) {
         m_physNextMs = now;
         Log(m_physUntilMs > 0 ? "BodyProbe: physwatch on for " + std::to_string(std::min(s, 120)) + " s" : std::string("BodyProbe: physwatch off"));
     }
+    else if (cmd == "testgod" && arg.rfind("squad", 0) == 0) {   // v0.21.232: testgod squad on|off (host)
+        EngineBridge& eb = EngineBridge::Get();
+        const bool host = NetManager::Get().IsHost();
+        m_testGodSquad = host && arg == "squad on";
+        std::string who;
+        for (uint8_t s = 1; host && s < kMaxPlayers; ++s) {
+            APawn* p = SquadManager::Get().PawnForSlot(s);
+            if (!p || !eb.IsLiveObject(p) || !eb.IsA(p, "BioPawn")) continue;
+            who += (who.empty() ? "" : ", ") + eb.NameWithNumber(p) + (eb.IsDownOrDead(p) ? " (down)" : "");
+            if (!m_testGodSquad) eb.SetMin1Health(p, false);
+        }
+        Log(std::string("BodyProbe: testgod squad ") + (!host ? "refused: host only, in a session" : m_testGodSquad ?
+            "on: the players' squadmates keep at least 1 health and are refilled below half" : "off") + "; now: " + (who.empty() ? "none" : who));
+    }
     else if (cmd == "testgod") {                 // v0.21.76: testgod on|off (host or alone)
         m_testGod = (arg == "on");
         if (!m_testGod) { APawn* me = EngineBridge::Get().PlayerPawn(); if (me && EngineBridge::Get().IsLiveObject(me)) EngineBridge::Get().SetMin1Health(me, false); }
@@ -3027,9 +3071,12 @@ void BodyProbe::RunCommand(const std::string& line) {
         Log("BodyProbe: tpback " + arg + ": every spot was refused");
     }
     else if (cmd == "tpto") {                    // C10: "x y z": move Shepard there (single PC)
-        if (NetManager::Get().IsActive()) { Log("BodyProbe: tpto refused (session active)"); return; }
         EngineBridge& eb = EngineBridge::Get();
         APawn* me = eb.PlayerPawn();
+        const bool own = arg.size() > 3 && arg.compare(arg.size() - 3, 3, " me") == 0;   // v0.21.282: as tpnear .. me, in a session too
+        if (own && NetManager::Get().IsClient()) me = SquadManager::Get().PossessedPawn();
+        if (!own && NetManager::Get().IsActive()) { Log("BodyProbe: tpto refused (session active; tpto <x> <y> <z> me moves the body we play)"); return; }
+        if (own && !me) { Log("BodyProbe: tpto ... me: we play no squadmate now"); return; }
         float x = 0, y = 0, z = 0;
         if (!me || sscanf(arg.c_str(), "%f %f %f", &x, &y, &z) != 3) { Log("BodyProbe: tpto <x> <y> <z>"); return; }
         Parms::SetLocation loc{ { x, y, z }, 0, 0 };
@@ -3062,6 +3109,9 @@ void BodyProbe::RunCommand(const std::string& line) {
         if (NetManager::Get().IsClient() || arg.empty()) { Log("BodyProbe: convreply refused (" + std::string(arg.empty() ? "no index" : "on a client: the host picks") + ")"); return; }
         WorldSync::Get().ProbeReply(std::atoi(arg.c_str()));
     }
+    else if (cmd == "newgame") RecipeSteps::Get().NewGame(arg);         // v0.21.223 (me3-qa's Earth plan): "[m|f]" at the main menu
+    else if (cmd == "charcreate") RecipeSteps::Get().CharCreate(arg);   // v0.21.223: "iconic [class] [gametype] [bonus]"
+    else if (cmd == "convauto") WorldSync::Get().ProbeConvAuto(Lower(arg));   // v0.21.223: "on [seconds] [position]" | "off"
     else if (cmd == "convclick") WorldSync::Get().ProbeConvClick(Lower(arg));   // v0.21.220 (me3-qa): "investigate|return|<n>", host
     else if (cmd == "voteraw") WorldSync::Get().ProbeVoteRaw(arg);              // v0.21.220: "<reply> [<conversation> <entry>]", client
     else if (cmd == "vote") WorldSync::Get().ProbeVote(std::atoi(arg.c_str()));   // v0.21.51 (me3-qa: V2150-1): Ctrl+n
@@ -3096,7 +3146,7 @@ void BodyProbe::RunCommand(const std::string& line) {
         EngineBridge& eb = EngineBridge::Get();
         for (APawn* p : eb.CollectPawns()) {
             if (!SquadManager::Get().IsPartyPawn(p)) continue;
-            Log("BodyProbe: " + eb.NameWithNumber(p) + " holds '" + eb.WeaponClassName(p) + "'");
+            Log("BodyProbe: " + eb.NameWithNumber(p) + " holds '" + eb.WeaponClassName(p) + "'; on the body: " + WeaponsOnBody(p));   // v0.21.236
         }
     }
     else if (cmd == "equip") {                   // "<weaponClass>": on the adopted body, else our pawn

@@ -55,8 +55,10 @@ void PortPlot::OnSessionEnded() {
 #if ME_GAME == 1
     m_tookInts.clear(); m_lateInts.clear(); m_lateIntsUntilMs = 0;
     m_talkHeld.clear();
-    m_ownSceneMs = m_ownSceneCheckMs = -1e12;
 #endif
+    m_lineHeld.clear();
+    m_ownSceneMs = m_ownSceneCheckMs = -1e12;
+    m_diffSinceMs = 0;
 }
 
 #if ME_GAME == 1
@@ -119,14 +121,15 @@ void PortPlot::Tick() {
     if (!net.IsActive() || !GameState::Get().Settings().plotSync.load() || !eb.InGame() || !eb.WorldSettled()) return;
     const double now = EngineBridge::NowMs();
     if (net.IsHost()) { HostTick(now); return; }
-    BehindTick(now, false);
-    HoldTick(now);
-#if ME_GAME == 1
-    LateIntsTick(now);
     if (now - m_ownSceneCheckMs >= 250.0) {   // v0.21.359
         m_ownSceneCheckMs = now;
         if (eb.InMission() && (PortWorld::Get().LocalCinematic() || PortScenes::Get().OurCinematicPlaying(nullptr))) m_ownSceneMs = now;
     }
+    LineHoldTick(now, false);   // v0.21.414
+    BehindTick(now, false);
+    HoldTick(now);
+#if ME_GAME == 1
+    LateIntsTick(now);
     TalkHoldTick(now);
 #endif
     // Client: after every load, the host's whole table (our save may be older than the host's world).
@@ -174,6 +177,14 @@ void PortPlot::HostTick(double now) {
     }
     for (size_t k = 0; k < i.size(); ++k) if (k >= m_ints.size() || i[k] != m_ints[k]) ints.push_back({ static_cast<int32_t>(k), i[k] });
     for (size_t k = 0; k < f.size(); ++k) if (k >= m_floats.size() || f[k] != m_floats[k]) floats.push_back({ static_cast<int32_t>(k), f[k] });
+#if ME_GAME == 2
+    // v0.21.316 (ME3's E172-1, there kSendAfterMs): what a talk's start sets must not reach a client before the talk's own word. Outside a talk
+    // changed values go out 300 ms after they were seen
+    PortGame::ConvState talk;
+    if (bools.empty() && ints.empty() && floats.empty()) m_diffSinceMs = 0;
+    else if (m_diffSinceMs <= 0 && !(PortGame::ReadConversation(talk) && talk.active && !talk.ended && !talk.ambient)) { m_diffSinceMs = now; m_lastPollMs = now - 700.0; return; }
+    else m_diffSinceMs = 0;
+#endif
     m_bools.swap(b); m_ints.swap(i); m_floats.swap(f);
     if (bools.empty() && ints.empty() && floats.empty()) return;
     SendEntries(PlotKind::Bool, bools, -1);
@@ -250,7 +261,6 @@ void PortPlot::HoldForLanding(const PlotDeltaPacket& p) {
 }
 #endif
 
-#if ME_GAME == 1
 bool PortPlot::WaitForOurTalk(double now) const {
     const double hostFor = PortTalk::Get().HostTalkForMs(now);
     if (hostFor < 0 || !PortWorld::Get().SameMapAsHost()) return false;
@@ -261,6 +271,7 @@ bool PortPlot::WaitForOurTalk(double now) const {
     return hostFor < 8000.0 || (hostFor < 15000.0 && PortWorld::Get().LocalCinematic());
 }
 
+#if ME_GAME == 1
 void PortPlot::TalkHoldTick(double now) {
     if (m_talkHeld.empty()) return;
     if (m_resyncEpoch != EngineBridge::Get().WorldEpoch()) { m_talkHeld.clear(); return; }   // the whole table comes
@@ -311,9 +322,7 @@ void PortPlot::HoldTick(double now) {
     else if (now - m_holdSinceMs >= 120000.0) why = "120 s";
     else if (now - m_holdSinceMs >= 10000.0 && now - m_holdCineMs >= 3000.0) why = "the host's scene is over";
     if (!why) return;
-#if ME_GAME == 1
-    if (eb.WorldEpoch() == m_holdEpoch && now - m_holdSinceMs < 120000.0 && WaitForOurTalk(now)) return;   // v0.21.306
-#endif
+    if (eb.WorldEpoch() == m_holdEpoch && now - m_holdSinceMs < 120000.0 && WaitForOurTalk(now)) return;   // v0.21.306 (ME2 v0.21.316)
     m_holding = false;
     int changed = 0;
     std::string first;
@@ -336,6 +345,67 @@ void PortPlot::HoldTick(double now) {
 // came 44 ms before our touch had waited its 150 ms, so the scene didn't start): the host's values keep their place behind the events that
 // came before them, and 50 ms more for the events' own checks. One second at most
 void PortPlot::TakeDelta(const PlotDeltaPacket& p) {
+#if ME_GAME == 2
+    const bool before = WaitForOurTalk(EngineBridge::NowMs());   // v0.21.316 (E172-1)
+#else
+    const bool before = false;   // m_talkHeld has its bools
+#endif
+    if (!m_lineHeld.empty() || before || PortTalk::Get().TalkCopyRuns()) {   // v0.21.414
+        if (m_lineHeld.size() >= 256) LineHoldTick(EngineBridge::NowMs(), true);
+        m_lineHeld.push_back({ p, EngineBridge::NowMs(), -1, false });
+        return;
+    }
+    TakeDeltaNow(p);
+}
+
+void PortPlot::LineHoldTick(double now, bool all) {
+    if (m_lineHeld.empty()) return;
+    if (!all && m_resyncEpoch != EngineBridge::Get().WorldEpoch()) { m_lineHeld.clear(); return; }   // the whole table comes
+    PortTalk& talk = PortTalk::Get();
+    const bool runs = !all && talk.TalkCopyRuns();
+#if ME_GAME == 2
+    // v0.21.316 (E172-1): our copy hasn't begun; each value's place is kept for when it has. 30 s at most, also over several talks (me1-code)
+    if (!all && !runs && now - m_lineHeld.front().ms < 30000.0 && WaitForOurTalk(now)) {
+        for (LineHeld& h : m_lineHeld) {
+            if (h.place < 0 && now - h.ms >= 150.0) h.place = talk.HostTalkPlace();
+            if (h.told) continue;
+            h.told = true;
+            if (m_lineLogs < 80) {
+                ++m_lineLogs;
+                Log("PortPlot: " + std::to_string(h.pkt.count) + " host value(s) (kind " + std::to_string(h.pkt.kind) + ", first " + std::to_string(h.pkt.entries[0].index) + "=" +
+                    std::to_string(h.pkt.entries[0].value) + ") wait: our copy of the host's talk hasn't begun");
+            }
+        }
+        return;
+    }
+#endif
+    size_t n = 0;
+    for (; n < m_lineHeld.size(); ++n) {
+        LineHeld& h = m_lineHeld[n];
+        if (runs) {
+            if (now - h.ms < 150.0) break;   // the host's new line may come just behind its value
+            if (h.place < 0) h.place = talk.HostTalkPlace();
+            if (now - h.ms < 30000.0 && talk.CopyShortOf(h.place)) {
+                if (!h.told && m_lineLogs < 80) {
+                    ++m_lineLogs;
+                    Log("PortPlot: " + std::to_string(h.pkt.count) + " host value(s) (kind " + std::to_string(h.pkt.kind) + ", first " + std::to_string(h.pkt.entries[0].index) + "=" +
+                        std::to_string(h.pkt.entries[0].value) + ") wait: our copy of the host's talk is behind the line they came with");
+                }
+                h.told = true;
+                break;
+            }
+        }
+        if (h.told && m_lineLogs < 80) {
+            ++m_lineLogs;
+            Log("PortPlot: the host value(s) from " + std::to_string(h.pkt.entries[0].index) + " are taken after " + std::to_string(static_cast<int>(now - h.ms)) + " ms (" +
+                (all ? "the whole table comes" : !runs ? "no copy of the host's talk runs here" : now - h.ms >= 30000.0 ? "30 s are up" : "our copy is at that line") + ")");
+        }
+        TakeDeltaNow(h.pkt);
+    }
+    m_lineHeld.erase(m_lineHeld.begin(), m_lineHeld.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
+void PortPlot::TakeDeltaNow(const PlotDeltaPacket& p) {
     const double now = EngineBridge::NowMs();
     if (EngineBridge::Get().InMission() && m_behind.size() < 256 && (!m_behind.empty() || PortKismet::Get().EventWaitsFrom(now))) m_behind.push_back({ p, now, 0 });
     else { BehindTick(now, true); ApplyDelta(p); }
@@ -409,6 +479,7 @@ void PortPlot::ApplyDelta(const PlotDeltaPacket& p) {
 
 void PortPlot::ApplyWords(const PlotBoolWordsPacket& p) {
     if (!GameState::Get().Settings().plotSync.load()) return;
+    LineHoldTick(EngineBridge::NowMs(), true);   // v0.21.414
     BehindTick(EngineBridge::NowMs(), true);   // v0.21.370: older ones first
     std::vector<uint32_t> b; std::vector<int32_t> i, f;
     if (!Read(b, i, f)) return;

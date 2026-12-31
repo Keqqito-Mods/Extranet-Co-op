@@ -56,6 +56,10 @@ public:
     std::vector<std::string> VisibleLevelList() const;   // v0.18.17 (M5.1): the streaming levels visible now
     bool LocalConversationRunning() { return LocalFullConversation() != nullptr; }   // v0.17.0 (CutsceneWatch)
     UObject* LocalTalk() { return LocalFullConversation(); }                       // v0.18.81: KismetSync's hub talk guard
+    // v0.21.274 (N5), client: does our copy of the host's running talk run here; the host's place in it now; is our copy short of that place?
+    bool TalkCopyRuns();
+    int64_t HostTalkPlace() const { return m_trailBase + static_cast<int64_t>(m_hostTrail.size()) - 1; }
+    bool CopyShortOf(int64_t place) { return TalkCopyRuns() && m_copyFound && m_copyAt < place; }
     UObject* LocalConversationData();           // v0.18.38: the running full conversation's BioConversation (or nullptr)
     // v0.18.28 (WORKLIST_2026-10-27 A1): probe `camstate`: our camera's state in one line (view target, camera mode, fade,
     // black screen, cinematic flags, the host's scene)
@@ -95,6 +99,7 @@ public:
     void ProbeVoteRaw(const std::string& args);     // v0.21.220: a client's vote past its own checks
     void LogConversationState();
     void ProbeReply(int reply);
+    void ProbeConvAuto(const std::string& args);     // v0.21.223: a recipe's host answers its wheels by itself
     void ProbeVote(int line);                        // v0.21.51: client: "vote <n>" = Ctrl+n (the n-th line of the vote box)
 
     void ResolveTlk(int32_t strRef, std::string& out);   // TLK string (SFXGame.GetSimpleString), cached; public since v0.8.0
@@ -159,6 +164,8 @@ private:
 
     // Host state
     std::string m_lastAnnouncedMap;
+    std::string m_announcedHere;                 // v0.21.224 (E4469-1): the mission map announced in this world, also when InMission goes off
+    uint64_t m_announcedHereEpoch = 0;
     uint32_t m_streamingHash = 0;
     struct DoorRef { UObject* door; uint32_t id; uint8_t lastState; };
     std::vector<DoorRef> m_doors;
@@ -243,6 +250,20 @@ private:
     // v0.18.34 (WORKLIST_2026-10-31 H1, the Eva chase crash): the host's BioWorldInfo streaming state names on clients
     void SendStreamStates(uint8_t toSlot, bool force);
     void ApplyStreamStates(const WorldStreamStatesPacket& p);
+public:
+    // v0.21.240 (E4544-1): a skipped SetMultipleStreamingStates turns on a state the host hasn't had on yet: its output waits (client)
+    bool HoldStreamStateOp(UObject* op);
+    bool StreamHoldIn(const std::string& opPath) const;   // an op waits so in this op's level
+private:
+    struct StreamHold { UObject* op; std::string path; std::vector<std::string> names; double sinceMs; uint64_t epoch; std::vector<UObject*> seen; };
+    std::vector<StreamHold> m_streamStateHolds;
+    bool HostHadStates(const std::vector<std::string>& names) const;
+public:
+    bool HostSetStreamStates(const std::vector<std::string>& names, bool on, std::string& how);   // v0.21.256: as BioSeqAct_SetStreamingState does
+    int DropFromLoadOnly(const char* state, const std::vector<std::string>& levels);   // v0.21.259 (E591-1): entries taken out
+    bool StreamStateOn(const char* name) const;      // v0.21.250 (E188-1): on in our world now (a client's follow the host's)
+private:
+    void ReleaseStreamStateHolds(double now);
     uint32_t m_streamStatesHash = 0;
     double m_streamStatesFullMs = 0;
     int m_streamStateLogs = 0;
@@ -256,6 +277,7 @@ private:
     void BoundaryHoldTick(double now);
     void ReleaseBoundaryHold(const char* why);
     std::unordered_map<std::string, uint8_t> m_hostLevelState;
+    std::unordered_set<std::string> m_hubPutBack;            // v0.21.262 (E233-2): levels put back in a hub while we watched the host's scene
     std::unordered_map<std::string, double> m_holdEndedMs;   // v0.18.8b (22c M1): last hold per level (5 s debounce)
     std::unordered_map<std::string, bool> m_holdSkipLogged;
     // v0.17.0 (P5.1, two-PC 23:15: the host docked at the Citadel from the galaxy map; the client stayed on BioP_Nor):
@@ -285,8 +307,20 @@ private:
     // (DialogueChoicePacket); the client answers its own wheel with it when it reaches that entry.
     void ApplyDialogueChoices(double now);
     void CatchUpConversation(double now);       // v0.18.8 (R2, T8.1): a late copy skips to the host's line
+    void RetryAnswerSkip(UObject* ctrl, double now);   // v0.21.255 (E205-1)
+    UObject* m_reskipCtrl = nullptr;     // client: the choice is queued, the skip of the entry's line was refused (compared only)
+    void* m_reskipMatinee = nullptr;     // that line's matinee (compared only)
+    int32_t m_reskipEntry = -1, m_reskipReply = -1;
+    float m_reskipTimer = 0.0f;
+    double m_reskipSinceMs = 0, m_reskipNextMs = 0;
+    int m_reskipTries = 0;
     int32_t m_trailResRef = 0;                  // the host's conversation and the entries it passed through, in order
     std::vector<int32_t> m_hostTrail;
+    // v0.21.274: places in the host's trail counted over all its talks (m_trailBase + the index), and the one our copy has reached
+    int64_t m_trailBase = 0, m_copyAt = -1;
+    void* m_copyCtrl = nullptr;
+    int32_t m_copyEntry = -1;
+    bool m_copyFound = false;
     std::vector<double> m_hostTrailMs;          // v0.21.109: when each trail entry came (our clock)
     std::vector<double> m_hostTrailLeftMs;      // v0.21.110: when the host left it (to a reply line, entry -1, or the next entry); -1 = not yet
     std::vector<double> m_hostTrailLineEndMs;   // v0.21.112: when the host's subtitle first changed on it (its own line ended); -1 = not yet
@@ -302,6 +336,10 @@ private:
     static constexpr double kOwnLineSlackMs = 500.0;    // v0.21.112: an entry's own line we have played longer than the host did;
                                                         // v0.21.113 (003336: each skip left us the whole 1 s behind; unskipped lines match within 0.1 s): 0.5 s
     static constexpr double kLineTextSettleMs = 400.0;  // the subtitle seen in an entry's first 0.4 s is its own line
+    int LinesAhead(UObject* ctrl, int32_t from, int32_t to);   // v0.21.227: how many lines after ours the host's lies (0 = not after it)
+    const UObject* m_aheadConv = nullptr;                       // its last answer; compared only
+    int32_t m_aheadFrom = -1, m_aheadTo = -1;
+    int m_aheadLines = 0;
     UObject* m_catchCtrl = nullptr;
     int m_catchSkips = 0;
     double m_catchNextMs = 0;
@@ -348,6 +386,12 @@ private:
     UObject* m_pauseFlagGri = nullptr;           // the GRI whose bPauseForCommand we cleared
     bool m_loggedPauser = false;
     bool m_forceKeepRunning = false;             // probe: as if players were connected
+    void ConvAutoTick(double now);               // v0.21.223
+    double m_convAutoMs = -1;                    // the delay; < 0 = off
+    int m_convAutoPos = 0;
+    double m_convAutoOpenMs = 0;
+    int32_t m_convAutoConv = 0, m_convAutoEntry = -1;
+    std::unordered_map<int32_t, int> m_convAutoSeen;   // entry -> answers given in this conversation
     bool m_convWatch = false;                    // probe: log wheel input without a session
     std::string m_lastConvState;
     // Safety net: look/move input left ignored after a cutscene with no cutscene running.
@@ -369,7 +413,8 @@ private:
     // own vehicles (mounted guns, Atlases): who drives each, and while driven its aim and spot every 5 s, so a people session's
     // logs show what each screen saw before mirroring is built
     void VehicleWatchTick(double now);
-    struct WatchedVehicle { UObject* v = nullptr; UObject* driver = nullptr; double nextSpotMs = 0; };
+    struct WatchedVehicle { UObject* v = nullptr; UObject* driver = nullptr; double nextSpotMs = 0; bool promptOff = false; double nextOffMs = 0; };
+    void HostsGunTick(WatchedVehicle& w, double now);   // v0.21.265 (E643-1)
     std::vector<WatchedVehicle> m_vehicles;
     uint64_t m_vehicleEpoch = 0;
     double m_vehicleScanMs = 0, m_vehicleTickMs = 0;

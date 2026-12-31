@@ -1,5 +1,7 @@
 #include "GalaxyLE2.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +41,21 @@ double s_rescanMs = 0;
 double s_lastAskMs = -1e12;        // v0.19.157: one request per 3 s (the Land press and the event may both come)
 bool s_inOrbit = false;            // v0.19.157: for the hint on entering an orbit
 int s_inputLogs = 0;
+// v0.21.333 (D18; the user, 30 Dec: the ship lands by itself once the host has accepted, as in ME1 and ME3)
+bool s_askNext = false;            // client: our confirm key; asked on the next tick, once the game has worked out the planet's number
+std::string s_askHow;
+double s_closeSinceMs = 0, s_closeNextMs = 0;   // client: the host accepted, our map closes
+int s_closeTries = 0;
+struct HostLand {
+    bool on = false, fired = false;
+    uint8_t slot = 0, requestId = 0;
+    std::string planet, map;
+    int32_t world = 0;
+    uint64_t epoch = 0;
+    double sinceMs = 0, idleMs = 0, firedMs = 0;
+    int modeAtFire = 0;
+    bool modeChanged = false;
+} s_land;
 
 // v0.19.159 (the user 11 Nov ~18:45: a client's scans, probes and purchases count for the party via the host; QA 001216: a launch
 // spends resource 8 at once, the impact ~3.6 s later adds that mineral, AdjustResource on the local pawn's SFXInventoryManager).
@@ -416,6 +433,33 @@ void HostPlanet(uint8_t slot, const GalaxyActionPacket& p) {
     Log("GalaxyLE2: " + who + "'s probe took feature " + std::to_string(p.a) + " of " + eb.NameWithNumber(planet) + " " + std::to_string(before) + " -> " + std::to_string(amt));
 }
 
+std::string LowerPath(UObject* o) {
+    std::string s = EngineBridge::Get().FullPath(o, 12);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+// client: the planet we orbit: its path's hash and its number, as the game's own landing works it out
+void OurPlanet(uint32_t& hash, int32_t& world) {
+    EngineBridge& eb = EngineBridge::Get();
+    hash = 0;
+    world = 0;
+    UObject* gm = PortGame::GameModeObject(9);
+    UObject* cam = gm && eb.IsLiveObject(gm) && eb.IsA(gm, "SFXGameModeGalaxy") ? Field<UObject*>(gm, GameModeGalaxy_GalaxyCam) : nullptr;
+    if (!cam || !eb.IsLiveObject(cam) || !eb.IsA(cam, "BioCameraBehaviorGalaxy")) return;
+    UObject* planet = Field<UObject*>(cam, GalaxyCam_CurrentPlanet);
+    if (!planet || !eb.IsLiveObject(planet) || !eb.IsA(planet, "BioPlanet")) return;
+    hash = Fnv1a32(LowerPath(planet).c_str());
+    int32_t plot = 0;
+    if (UObject* table = PortGame::PlotTable()) {
+        Parms::PlotGetIntByName g{};
+        if (eb.FindName("Active_World", g.nmLabel) && eb.Call(table, "GetIntByName", "BioGlobalVariableTable", &g)) plot = g.ReturnValue;
+    }
+    const int32_t camWorld = Field<int32_t>(cam, GalaxyCam_ActiveWorld), own = Field<int32_t>(planet, BioPlanet_ActiveWorld);
+    world = camWorld > 0 ? camWorld : own > 0 ? own : plot;
+    Log("GalaxyLE2: we orbit " + eb.FullPath(planet, 12) + ", its number " + std::to_string(world) + " (map " + std::to_string(camWorld) + ", planet " +
+        std::to_string(own) + ", Active_World " + std::to_string(plot) + ")");
+}
+
 void AskHostToLand(const char* how) {
     const double now = EngineBridge::NowMs();
     if (now - s_lastAskMs < 3000.0) return;
@@ -423,7 +467,7 @@ void AskHostToLand(const char* how) {
     GalaxyActionPacket p{};
     p.op = GalaxyActionOp::Land;
     p.requestId = ++s_requestId;
-    p.c = s_lastPlanetRef;
+    OurPlanet(p.pathHash, p.c);   // v0.21.333: the host lands there by itself
     CopyToField(p.path, s_lastPlanet);
     NetManager::Get().SendToHost(CH_WORLD, p, true);
     const std::string where = s_lastPlanet.empty() ? std::string("this planet") : s_lastPlanet;
@@ -558,6 +602,159 @@ void HostResource(uint8_t slot, const GalaxyActionPacket& p) {
     else if (ok && buy) Status(who + " bought " + std::to_string(p.b) + " " + ResName(res) + " for " + std::to_string(p.c) + " credits.");
 }
 
+// v0.21.333 (D18): host: the map of the planet with that path (its MapName, what the game's own landing loads); "" = none here
+std::string MapOfPlanet(uint32_t hash) {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioPlanet");
+    for (int32_t i = 0; hash && cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o)) continue;
+        const FStringRaw& s = Field<FStringRaw>(o, BioPlanet_MapName);
+        if (s.Count <= 1 || !s.Data || s.Count > 128 || Fnv1a32(LowerPath(o).c_str()) != hash) continue;
+        return EngineBridge::FStringToUtf8(s);
+    }
+    return {};
+}
+
+void HostLandEnd(bool ok, const std::string& how) {
+    HostLand L = s_land;
+    s_land = HostLand{};
+    Log("GalaxyLE2: our automatic landing at " + L.planet + (ok ? ": " : " FAILED: ") + how);
+    COOP_EXPECT_MSG(ok, "D18.autoland", "at " + L.planet + ": " + how);
+    if (ok) return;
+    Status("Our game couldn't land at " + L.planet + " by itself: open the galaxy map and land there.");
+    GalaxyActionResultPacket r{};
+    r.op = GalaxyActionOp::Land;
+    r.requestId = L.requestId;
+    r.result = GalaxyActionCode::Failed;
+    if (NetManager::Get().IsSlotReady(L.slot)) NetManager::Get().SendToSlot(L.slot, CH_WORLD, r, true);
+}
+
+// The game's own landing (native +0x9FA3E0, read in the image): Active_World = the planet's number, then the Normandy's PlanetLanding
+// event with the planet's map name. Its chain (BioD_Nor_103CIC GalaxyMap: the launch checks, the loading film, BioSeqAct_AreaTransition)
+// needs no open map.
+// v0.21.334 (RUNT 004669: "the map's name 'biop_ptymtl' isn't in our game's name table"): our lookup knows the exact spelling only and finds
+// just names that are there already; the game's landing makes the name from the planet's text by this routine, which ignores case and adds a new one
+bool GameName(const std::string& text, FNameRaw& out) {
+    static const uint8_t kStart[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x45, 0x8B, 0xC8, 0xC7, 0x44, 0x24, 0x20, 0x01, 0, 0, 0, 0x45, 0x33, 0xC0, 0x48, 0x8B, 0xD9, 0xE8 };
+    const auto at = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + RVA_FNameFromText;
+    if (text.empty() || text.size() > 120 || !IsValidReadPtr(at, sizeof kStart) || std::memcmp(at, kStart, sizeof kStart) != 0) return false;
+    for (char c : text) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;   // a map's name
+    const std::wstring wide(text.begin(), text.end());
+    FNameRaw n{};
+    using Fn = FNameRaw* (*)(FNameRaw*, const wchar_t*, int32_t);
+    reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(at))(&n, wide.c_str(), 1);
+    if (_stricmp(EngineBridge::Get().FNameToString(n).c_str(), text.c_str()) != 0) return false;
+    out = n;
+    return true;
+}
+
+bool FireLanding(std::string& how) {
+    EngineBridge& eb = EngineBridge::Get();
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioSeqEvt_GalaxyMap");
+    UObject* evt = nullptr;
+    for (int32_t i = 0; cls && objs && i < objs->Count && !evt; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (EngineBridge::FStringToUtf8(Field<FStringRaw>(o, GalaxyMapEvt_sEvent)) == "PlanetLanding") evt = o;
+    }
+    if (!evt) { how = "no PlanetLanding event is loaded here"; return false; }
+    FNameRaw name{};
+    if (!GameName(s_land.map, name)) { how = "the map's name '" + s_land.map + "' couldn't be made in our game's name table"; return false; }
+    const std::string used = eb.FNameToString(name);
+    UObject* table = PortGame::PlotTable();
+    Parms::PlotSetIntByName sw{};
+    if (!table || !eb.FindName("Active_World", sw.nmLabel)) { how = "no plot table"; return false; }
+    sw.nValue = s_land.world;
+    if (!eb.Call(table, "SetIntByName", "BioGlobalVariableTable", &sw)) { how = "Active_World couldn't be set"; return false; }
+    Field<FNameRaw>(evt, GalaxyMapEvt_EventParameter) = name;
+    // the variable the chain's area transition reads; the event writes it too, but a None there would load nothing
+    int vars = 0;
+    const TArrayRaw& links = Field<TArrayRaw>(evt, SeqOp_VariableLinks);
+    for (int i = 0; links.Data && i < std::min(links.Count, 8); ++i) {
+        const TArrayRaw& lv = *reinterpret_cast<TArrayRaw*>(static_cast<uint8_t*>(links.Data) + static_cast<size_t>(i) * SeqVarLink_Stride + SeqVarLink_LinkedVariables);
+        for (int k = 0; lv.Data && k < std::min(lv.Count, 8); ++k) {
+            UObject* v = static_cast<UObject**>(lv.Data)[k];
+            if (v && eb.IsLiveObject(v) && eb.IsA(v, "SeqVar_Name")) { Field<FNameRaw>(v, SeqVarName_NameValue) = name; ++vars; }
+        }
+    }
+    s_land.modeAtFire = eb.CurrentGameMode();
+    const int32_t before = Field<int32_t>(evt, SeqEvent_TriggerCount);
+    AActor* pawn = static_cast<AActor*>(eb.PlayerPawn());
+    bool ok = false;
+    for (AActor* origin : { static_cast<AActor*>(eb.WorldInfo()), pawn }) {
+        if (!ok && origin) ok = PortGame::ActivateEvent(evt, origin, pawn, nullptr, 0) || Field<int32_t>(evt, SeqEvent_TriggerCount) > before;
+    }
+    how = eb.NameWithNumber(evt) + " with '" + used + "', Active_World " + std::to_string(s_land.world) + ", " + std::to_string(vars) + " name variable(s), count " +
+          std::to_string(before) + " -> " + std::to_string(Field<int32_t>(evt, SeqEvent_TriggerCount)) + (ok ? "" : ": did NOT fire");
+    return ok;
+}
+
+void HostLandTick(double now) {
+    HostLand& L = s_land;
+    if (!L.on) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (eb.WorldEpoch() != L.epoch) {
+        if (L.fired) HostLandEnd(true, "under way (a new world)");
+        else { Log("GalaxyLE2: the accepted landing at " + L.planet + " is dropped (another world came first)"); L = HostLand{}; }
+        return;
+    }
+    const int mode = eb.CurrentGameMode();
+    if (L.fired) {
+        L.modeChanged = L.modeChanged || mode != L.modeAtFire;
+        if (now - L.firedMs > 90000.0) {
+            if (L.modeChanged) HostLandEnd(true, "its chain ran, but no new world followed in 90 s");
+            else HostLandEnd(false, "its event ran, but nothing followed in 90 s");
+        }
+        return;
+    }
+    const uint8_t pilot = PortHelm::Get().Pilot();
+    if (pilot == 0 || mode == 9 || mode == 10) { Log("GalaxyLE2: the host opened its own map; it lands at " + L.planet + " itself"); L = HostLand{}; return; }
+    if (pilot == L.slot && now - L.sinceMs < 15000.0) return;   // their map closes first
+    if (now - L.sinceMs < 1500.0) return;
+    const bool busy = !eb.WorldSettled() || mode == 7 || mode == 8 || PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode);
+    if (busy) {
+        L.idleMs = 0;
+        if (now - L.sinceMs > 90000.0) HostLandEnd(false, "we were busy for 90 s (game mode " + std::to_string(mode) + ")");
+        return;
+    }
+    if (L.idleMs <= 0) L.idleMs = now;
+    if (now - L.idleMs < 500.0) return;
+    std::string how;
+    if (!FireLanding(how)) { HostLandEnd(false, how); return; }
+    L.fired = true;
+    L.firedMs = now;
+    Status("Landing at " + L.planet + " for Player " + std::to_string(L.slot + 1) + "...");
+    Log("GalaxyLE2: automatic landing at " + L.planet + " for Player " + std::to_string(L.slot + 1) + ": " + how);
+}
+
+// client: the host accepted: our own map closes as the game's scripts close it (SFXSeqAct_CloseGalaxyMap calls the same function)
+void ClientCloseTick(double now) {
+    if (s_closeSinceMs <= 0 || now < s_closeNextMs) return;
+    EngineBridge& eb = EngineBridge::Get();
+    const int mode = eb.CurrentGameMode();
+    if ((mode != 9 && mode != 10) || s_closeTries >= 5) {
+        Log("GalaxyLE2: our map is " + std::string(mode == 9 || mode == 10 ? "still open after 5 tries; the player closes it" : "closed for the landing"));
+        if (mode == 9 || mode == 10) Status("The host lands: close your galaxy map (Escape); you follow when the host lands.");
+        s_closeSinceMs = 0;
+        return;
+    }
+    s_closeNextMs = now + 1500.0;
+    ++s_closeTries;
+    TArray<UObject*>* objs = eb.GObjects();
+    UClass* cls = eb.FindClass("BioSFHandler_GalaxyMap");
+    int asked = 0;
+    for (int32_t i = 0; cls && objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, cls) || eb.IsPendingKill(o) || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        if (!Field<UObject*>(o, SFHandler_Panel)) continue;   // a handler left from an earlier map
+        if (eb.Call(o, "CloseGalaxyMap", "BioSFHandler_GalaxyMap", nullptr)) ++asked;
+    }
+    Log("GalaxyLE2: the host accepted: our map asked to close (try " + std::to_string(s_closeTries) + ", " + std::to_string(asked) + " handler(s))");
+}
+
 void HostAction(uint8_t slot, const GalaxyActionPacket& p) {
     NetManager& net = NetManager::Get();
     auto answer = [slot, &p](GalaxyActionCode code) {
@@ -578,15 +775,34 @@ void HostAction(uint8_t slot, const GalaxyActionPacket& p) {
     }
     const uint8_t id = p.requestId;
     const GalaxyActionOp op = p.op;
+    // v0.21.333 (D18): what our own game needs to land there by itself; without it the host lands by hand, as before
+    const int32_t world = p.c;
+    const std::string map = world > 0 && world < 1000000 ? MapOfPlanet(p.pathHash) : std::string();
+    Log("GalaxyLE2: Player " + std::to_string(slot + 1) + " asks to land at " + planet + " (number " + std::to_string(world) + ", map '" + map + "')");
     const bool asked = PortKismet::Get().AskHostPlayer(slot, "land at " + (planet.empty() ? std::string("a planet") : planet),
-        [slot, id, op, planet](bool accepted, const char* how) {
+        [slot, id, op, planet, world, map](bool accepted, const char* how) {
             GalaxyActionResultPacket r{};
             r.op = op;
             r.requestId = id;
             r.result = accepted ? GalaxyActionCode::Ok : GalaxyActionCode::Declined;
             NetManager::Get().SendToSlot(slot, CH_WORLD, r, true);
             Log("GalaxyLE2: Player " + std::to_string(slot + 1) + "'s landing at " + planet + ": " + (accepted ? "accepted" : "declined") + " (" + how + ")");
-            if (accepted) Status("Player " + std::to_string(slot + 1) + " wants to land at " + planet + ": open the galaxy map when they close theirs, and land there.");
+            if (!accepted) return;
+            if (map.empty()) {
+                Status("Player " + std::to_string(slot + 1) + " wants to land at " + planet + ": open the galaxy map when they close theirs, and land there.");
+                return;
+            }
+            if (s_land.on) return;
+            s_land = HostLand{};
+            s_land.on = true;
+            s_land.slot = slot;
+            s_land.requestId = id;
+            s_land.planet = planet.empty() ? std::string("the planet") : planet;
+            s_land.map = map;
+            s_land.world = world;
+            s_land.epoch = EngineBridge::Get().WorldEpoch();
+            s_land.sinceMs = EngineBridge::NowMs();
+            Status("The ship lands at " + s_land.planet + " in a few seconds (Player " + std::to_string(slot + 1) + "'s request).");
         });
     if (!asked) { Log("GalaxyLE2: Player " + std::to_string(slot + 1) + "'s landing at " + planet + ": the host is busy"); answer(GalaxyActionCode::Busy); }
     (void)net;
@@ -617,10 +833,15 @@ void ClientResult(const GalaxyActionResultPacket& r) {
     const std::string where = s_lastPlanet.empty() ? std::string("that planet") : s_lastPlanet;
     Log(std::string("GalaxyLE2: the host's answer to our landing: ") + CodeText(r.result));
     switch (r.result) {
-        case GalaxyActionCode::Ok: Status("The host lands at " + where + ": close your galaxy map; you follow when the host lands."); break;
+        case GalaxyActionCode::Ok:   // v0.21.333 (D18): our map closes and the host's game lands by itself
+            Status("The host agreed: the ship lands at " + where + ". Your galaxy map closes.");
+            s_closeSinceMs = EngineBridge::NowMs();
+            s_closeNextMs = 0;
+            s_closeTries = 0;
+            break;
         case GalaxyActionCode::Declined: Status("The host declined the landing at " + where + "."); break;
         case GalaxyActionCode::Busy: Status("The host is busy; try the landing again in a moment."); break;
-        default: Status("The host couldn't take the landing request."); break;
+        default: Status("The host's game couldn't land at " + where + " by itself: the host lands there from its own galaxy map."); break;
     }
 }
 
@@ -645,7 +866,7 @@ void Register() {
 // lands in orbit, QA 001184) asks the host; every other event is logged (the first 30) so a run shows what Return and a click send
 void OnInput(uint8_t nEvent) {
     if (s_inputLogs < 30) { ++s_inputLogs; Log("GalaxyLE2: galaxy map input " + std::to_string(nEvent) + (s_inOrbit ? " (in orbit)" : "")); }
-    if (nEvent == 12 && s_inOrbit) AskHostToLand("our confirm key in orbit");
+    if (nEvent == 12 && s_inOrbit) { s_askNext = true; s_askHow = "our confirm key in orbit"; }   // v0.21.333: asked on the next tick
     // v0.19.158 (QA 001196: a click on Land, input 48 then 50, gets no answer): a left click in orbit shows the hint again
     static double s_clickHintMs = -1e12;
     if (nEvent == 48 && s_inOrbit && EngineBridge::NowMs() - s_clickHintMs > 5000.0) {
@@ -659,10 +880,14 @@ void Tick() {
     EngineBridge& eb = EngineBridge::Get();
     NetManager& net = NetManager::Get();
     if (net.IsHost()) HostPendingTick(EngineBridge::NowMs());   // v0.19.177
+    if (net.IsHost()) HostLandTick(EngineBridge::NowMs());      // v0.21.333
+    else s_land = HostLand{};
+    if (net.IsClient()) ClientCloseTick(EngineBridge::NowMs()); else s_closeSinceMs = 0;
     const bool pilot = net.IsClient() && PortHelm::Get().WeArePilot();
     PortHooks::g_galaxyInputArmed.store(pilot);   // v0.19.157
     if (!pilot) {
         s_inOrbit = false;
+        s_askNext = false;
         s_resKnown = false;   // v0.19.159: a new helm starts from our counts then
         s_resAsks.clear();
         if (s_blocked) { BlockNames(false); BlockEvents(false); s_blocked = false; Log("GalaxyLE2: our landings are ours again (no helm)"); }
@@ -690,6 +915,7 @@ void Tick() {
         if (mode == 9 || mode == 10) WatchResources(now);
         if (mode == 10) WatchScanner();   // v0.19.176
     }
+    if (s_askNext) { s_askNext = false; AskHostToLand(s_askHow.c_str()); }
     for (auto& le : s_events) {
         if (!eb.IsLiveAt(le.evt, le.gobj)) continue;
         const int32_t c = Field<int32_t>(le.evt, SeqEvent_TriggerCount);

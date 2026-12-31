@@ -251,6 +251,7 @@ struct GameSnapshot {
     std::string lastPowerResult;
     PlayerVitalsEntry myVitals{};
     bool myDowned = false;
+    float selfUpSeconds = -1.0f;                 // client, down where the host can't help: seconds until we get up by ourselves, -1 none
     bool selfBar = false;                        // v0.19.113 (ME2, 3 Nov C6, user yes 6 Nov): our squadmate's own shield/health bar
     bool hostDowned = false;                     // v0.4.9: the host's Shepard is down (host and clients)
     bool medigelReady = false;                   // client: Unity is on our power wheel (v0.5.0)
@@ -286,6 +287,7 @@ struct GameSnapshot {
     float hubPromptFrac = -1.0f;                 // v0.18.16: host: the prompt's time left, 0..1 (-1: no prompt)
     std::string hubPromptAccept, hubPromptDecline;   // v0.18.16: host: the keys' names (F7, F8)
     std::string hubPromptWhat;                   // v0.18.16: host: "Player 2 wants to ..." without keys and seconds
+    std::string rejoinLine, rejoinKey;           // D34: client: shut out of the host's fight: the offer and its key ("" = none)
     std::string sceneLoadLine;                   // v0.18.15 (L6.2): client: a host scene waits for its level here
     std::vector<std::string> voteLines;          // v0.10.0 voting: client: the replies with their keys; host: who voted for what
     float voteSecondsLeft = -1.0f;               // host: until the majority is picked (-1: no open vote)

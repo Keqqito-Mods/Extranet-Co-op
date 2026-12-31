@@ -410,7 +410,7 @@ static UObject* EffectManagerOf(EngineBridge& eb, APawn* pawn) {
 static bool ClassChainNamed(EngineBridge& eb, const UObject* obj, const char* className) {
     if (!obj || !eb.IsLiveObject(obj)) return false;
     int depth = 0;
-    for (UObject* c = eb.ClassOf(obj); c && depth < 64; c = Field<UObject*>(c, Field_SuperField), ++depth)
+    for (const UClass* c = eb.ClassOf(obj); eb.IsLiveClass(c) && depth < 64; c = Field<UClass*>(c, Field_SuperField), ++depth)
         if (strcmp(eb.Name(c), className) == 0) return true;
     return false;
 }
@@ -450,7 +450,7 @@ static bool GameDrawsShell(EngineBridge& eb, UObject* mgr) {
 static bool IsBuffEffect(EngineBridge& eb, UObject* effect, const char* effCls) {
     if (!effect || !eb.IsLiveObject(effect)) return false;
     if (eb.IsA(effect, effCls)) return true;
-    for (UObject* c = eb.ClassOf(effect); c; c = Field<UObject*>(c, Field_SuperField))
+    for (const UClass* c = eb.ClassOf(effect); eb.IsLiveClass(c); c = Field<UClass*>(c, Field_SuperField))
         if (strstr(eb.Name(c), effCls + 13)) return true;   // past "SFXGameEffect"
     return false;
 }

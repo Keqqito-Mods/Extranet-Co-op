@@ -1,4 +1,7 @@
 #include "PortCombat.hpp"
+#if ME_GAME == 2
+#include "JokerWatchLE2.hpp"   // v0.21.302 (src/Game/LE2)
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -27,10 +30,9 @@ using namespace Sdk;
 
 static constexpr double kSnapshotIntervalMs = 100.0;
 static constexpr double kReconcileIntervalMs = 250.0;
-#if ME_GAME == 1   // v0.21.383 (G6)
+// ME1 v0.21.383 (G6), ME2 v0.21.282
 static constexpr double kSoonMs = 30.0;    // ReconcileSoon: a hit here is measured and reported this soon
 static constexpr double kOwedMs = 700.0;   // the longest a copy keeps damage the host's numbers don't show
-#endif
 static constexpr double kDeathResendMs = 1500.0;       // v0.21.198: how long the host goes on sending a death whose body left the pawn list
 static constexpr double kOrphanGraceMs = 3000.0;
 static constexpr double kRebindAfterMs = 2000.0;
@@ -66,6 +68,24 @@ static bool RestartShieldRegenDelay(APawn* victim) {
     if (!eb.Call(shield, "GetShieldRegenDelay", "SFXShield_Base", &d)) return false;
     float& timer = Field<float>(shield, Shield_RegenTimer);
     timer = std::max(timer, d.ReturnValue);
+    return true;
+}
+// v0.21.282: what BioPawn.GetCurrentHealth and GetCurrentShields add up (SFXGame.txt #8632, #8642), read from the fields: cheap enough for every tick
+static bool RawVitals(APawn* p, float& health, float& shields) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!p || !eb.IsA(p, "BioPawn")) return false;
+    auto& modules = Field<TArray<UObject*>>(p, Actor_Modules);
+    UObject* dm = nullptr;
+    for (int i = 0; modules.Data && i < modules.Count && i < 32 && !dm; ++i)
+        if (modules.Data[i] && eb.IsA(modules.Data[i], "SFXModule_Damage")) dm = modules.Data[i];
+    if (!dm) return false;
+    health = Field<float>(dm, ModuleDamage_CurrentHealth);
+    shields = 0.0f;
+    UObject* inv = Field<UObject*>(p, Pawn_InvManager);
+    if (!inv || !eb.IsLiveObject(inv)) return true;
+    UObject* it = Field<UObject*>(inv, InvManager_InventoryChain);
+    for (int i = 0; it && eb.IsLiveObject(it) && i < 64; ++i, it = Field<UObject*>(it, Inventory_Next))
+        if (eb.IsA(it, "SFXShield_Base")) shields += Field<float>(it, Shield_CurrentShields);
     return true;
 }
 #endif
@@ -105,6 +125,14 @@ void PortCombat::Initialize() {
         PowerCastResultPacket p; memcpy(&p, d, sizeof(p));
         if (p.playerIndex != NetManager::Get().MySlot()) return;
         m_lastPowerResult = SafeString(p.powerName) + (p.success ? ": cast by the host" : ": " + SafeString(p.reason));
+#if ME_GAME == 1
+        if (PortGame::IsMeleePowerLE1(SafeString(p.powerName))) {   // the melee trial: a strike says nothing on screen, refused or not
+            Log("PortCombat: melee: the host's answer: " + m_lastPowerResult);
+            m_lastPowerResult.clear();
+            PlayOwnOnYes(SafeString(p.powerName), p.success != 0);
+            return;
+        }
+#endif
         GameState::Get().SetStatus(m_lastPowerResult);
 #if ME_GAME == 1
         PlayOwnOnYes(SafeString(p.powerName), p.success != 0);
@@ -518,6 +546,17 @@ void PortCombat::WakeCopy(APawn* pawn) {
 // Kismet's own question still gets the host's answer (HostMin1Health)
 // ME2 v0.21.239 (me1-code's warning): the same there, e.g. the gunship of Kasumi's mission after its landing scene (BioD_PtyMtL_410Gunship,
 // Combat.BioSeqAct_ModifyPropertyPawn_0)
+#if ME_GAME == 1
+// v0.21.388 (F74-1, me1-qa RUNT2 000076): a krogan's copy heals between a hit that ends at our floor and its measurement 24-31 ms later, so no hit
+// was ever sent as lethal and a client alone couldn't kill it. The measurement takes the health seen right after the hit.
+void PortCombat::NoteHitLow(APawn* pawn, uint32_t id, float health) {
+    auto it = m_remote.find(id);
+    if (it == m_remote.end() || health < 0 || !it->second.haveApplied || it->second.appliedPawn != pawn) return;
+    float& low = it->second.hitLow;
+    low = low >= 0 ? std::min(low, health) : health;
+}
+#endif
+
 void PortCombat::KeepFloor(APawn* pawn) {
     EngineBridge& eb = EngineBridge::Get();
     UObject* beh = eb.IsA(pawn, "BioPawn") ? Field<UObject*>(pawn, BioPawn_Behavior) : nullptr;
@@ -846,6 +885,31 @@ APawn* PortCombat::PawnByNetId(uint32_t id) const {
     return nullptr;
 }
 
+// v0.21.302: the Collector attack on the Normandy, while the host plays Joker (ME2)
+static bool JokerFight() {
+#if ME_GAME == 2
+    return JokerWatchLE2::FightHere();
+#else
+    return false;
+#endif
+}
+static bool NotInJokerFight(APawn* p) {
+#if ME_GAME == 2
+    return JokerWatchLE2::OthersPawn(p);
+#else
+    (void)p;
+    return false;
+#endif
+}
+// a pawn of the attack's levels never gets its AI back on a client: its fight is the host's
+static bool StaysStill(APawn* p) {
+#if ME_GAME == 2
+    return JokerWatchLE2::InAttackLevel(EngineBridge::Get().FullPath(p, 6));
+#else
+    (void)p;
+    return false;
+#endif
+}
 std::unordered_map<uint32_t, APawn*> PortCombat::BuildLocalIndex() {
     std::unordered_map<uint32_t, APawn*> out;
     std::unordered_map<APawn*, uint32_t> keep;
@@ -964,7 +1028,7 @@ void PortCombat::Tick() {
     NetManager& net = NetManager::Get();
     if (!net.IsActive() || !eb.InGame()) return;
     const double now = EngineBridge::NowMs();
-    if (eb.InMission() || PortGame::SoloCombatMap()) FactoryTick();   // before any id is asked for this frame; v0.21.141: Arrival too
+    if (eb.InMission() || PortGame::SoloCombatMap() || JokerFight()) FactoryTick();   // before any id is asked for this frame; v0.21.141: Arrival too
     if (net.IsHost()) HostTick(now); else ClientTick(now);
 }
 
@@ -989,7 +1053,7 @@ void PortCombat::HostTick(double now) {
     if (NetManager::Get().ConnectedClientCount() == 0) return;
     const bool fight = eb.InMission() || PortGame::SoloCombatMap();   // v0.21.141 (PortGame::SoloCombatMap)
     if (fight) KeepFightLevelsShown(now);   // v0.19.22 (WORKLIST_2026-10-31 item 1)
-    if (fight && now - m_lastSnapshotMs >= kSnapshotIntervalMs) {
+    if ((fight || JokerFight()) && now - m_lastSnapshotMs >= kSnapshotIntervalMs) {
         m_lastSnapshotMs = now;
         SendSnapshot(now);
     }
@@ -1072,6 +1136,7 @@ void PortCombat::OnLevelOp(UObject* op, bool after) {
         if (std::fabs(dh) < 0.01f && std::fabs(ds) < 0.01f) continue;
         it->second.appliedHealth += dh;
         it->second.appliedShields += ds;
+        it->second.rawLow = it->second.rawLast = -1;   // v0.21.283
         static int s_logs = 0;
         if (s_logs < 40 && ++s_logs) {
             char line[200];
@@ -1183,6 +1248,7 @@ void PortCombat::NoteDeaths(const std::unordered_map<uint32_t, APawn*>& index, d
 
 void PortCombat::SendSnapshot(double now) {
     auto index = BuildLocalIndex();
+    if (JokerFight()) for (auto it = index.begin(); it != index.end();) it = NotInJokerFight(it->second) ? index.erase(it) : std::next(it);   // v0.21.302
     NoteDeaths(index, now);   // v0.21.198: before LogLeftSnapshot renews m_lastSent
     LogLeftSnapshot(index);   // v0.19.22: why a pawn left it
     std::vector<EnemySnapshotEntry> entries;
@@ -1273,9 +1339,49 @@ static void DyingTick(double now) {
 }
 #endif
 
+#if ME_GAME == 1
+// v0.21.389 (E4483-1, me1-qa 004483): BioPawnBehavior.ProxyTakeDamage (SFXGame.txt ~23940): the first deadly hit on a krogan casts its KRO_Regen, sets its
+// health to 0, makes it invulnerable for 2 s and returns; only the next one kills it.
+static UObject* DeathPowerBehavior(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = p && eb.IsA(p, "BioPawn") ? Field<UObject*>(p, BioPawn_Behavior) : nullptr;
+    return beh && eb.IsLiveObject(beh) && eb.IsA(beh, "BioPawnBehavior") ? beh : nullptr;
+}
+static bool HasDeathPower(APawn* p) {
+    UObject* beh = DeathPowerBehavior(p);
+    return beh && (Field<uint32_t>(beh, PawnBehavior_Flags578) & PawnBehavior_bCanUseDeathCapabilities);
+}
+struct DeathPowerRun { APawn* pawn; int32_t index; uint64_t epoch; double untilMs, lastsMs; };
+static std::vector<DeathPowerRun> s_deathPowers;   // host
+static bool RunsDeathPower(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    s_deathPowers.erase(std::remove_if(s_deathPowers.begin(), s_deathPowers.end(), [&](const DeathPowerRun& r) {
+        return now > r.untilMs || r.epoch != eb.WorldEpoch(); }), s_deathPowers.end());
+    for (auto it = s_deathPowers.begin(); it != s_deathPowers.end(); ++it) {
+        if (it->pawn != p || it->index != Field<int32_t>(p, Object_Index)) continue;
+        // v0.21.393 (me1-qa RUNT2 000096): the 2 s are the game's fallback; the power ends the invulnerability itself as it lands
+        // (BioRegenBurstScript.OnImpact), and the host's squad can hurt it from then on. So the game is asked
+        UObject* beh = DeathPowerBehavior(p);
+        Parms::BoolReturn r{ 0 };
+        if (beh && eb.Call(beh, "IsInvulnerable", "BioActorBehavior", &r) && r.ReturnValue) return true;
+        if (static int s_logs = 0; s_logs < 40 && ++s_logs)
+            Log("PortCombat: " + eb.NameWithNumber(p) + " can be hurt again, seen at a player's hit " +
+                std::to_string(static_cast<int>(now - (it->untilMs - it->lastsMs))) + " ms after its death power began; health " + std::to_string(static_cast<int>(eb.GetHealth(p))));
+        s_deathPowers.erase(it);
+        return false;
+    }
+    return false;
+}
+#endif
+
 bool PortCombat::Kill(APawn* victim, APawn* instigator, float amount) {
     EngineBridge& eb = EngineBridge::Get();
     const int xp0 = PortGame::SquadXP(), ev0 = DeathEventCount(victim);
+#if ME_GAME == 1
+    if (RunsDeathPower(victim)) return false;   // v0.21.389: invulnerable, for the host's own shots too
+    const bool hadDeathPower = HasDeathPower(victim);
+#endif
     eb.ApplyDamage(victim, amount, instigator);
     if (eb.IsDownOrDead(victim)) {
         Log("PortCombat: " + eb.NameWithNumber(victim) + " died from the lethal hit" + KillCredit(xp0, ev0, victim));
@@ -1289,11 +1395,28 @@ bool PortCombat::Kill(APawn* victim, APawn* instigator, float amount) {
         return true;
     }
 #endif
+#if ME_GAME == 1
+    // v0.21.389: the hit set off its death power: the game's own rule for the host's shots, so for a player's too (Died here killed it at once)
+    auto leftToDeathPower = [&]() {
+        // v0.21.390: the flag is on for every BioPawn, power or not; only a power that ran leaves the health at exactly 0
+        if (!hadDeathPower || HasDeathPower(victim) || std::fabs(eb.GetHealth(victim)) > 0.01f) return false;
+        const float secs = std::clamp(Field<float>(DeathPowerBehavior(victim), PawnBehavior_DeathCapabilityTime), 0.5f, 10.0f);
+        s_deathPowers.push_back({ victim, Field<int32_t>(victim, Object_Index), eb.WorldEpoch(), EngineBridge::NowMs() + secs * 1000.0, secs * 1000.0 });
+        if (static int s_logs = 0; s_logs < 40 && ++s_logs)
+            Log("PortCombat: " + eb.NameWithNumber(victim) + " uses its death power after the lethal hit, as after the host's own: it lives, can't be hurt until the power lands (" +
+                std::to_string(static_cast<int>(secs + 0.5f)) + " s at most), and the next lethal hit kills it");
+        return true;
+    };
+    if (leftToDeathPower()) return false;
+#endif
     // ME1 (run 000077): with the frozen squadmate (its BioAI_Inactive controller) as instigator the hit did nothing; the
     // host's Shepard is the squad's other instigator.
     APawn* shep = PortSquad::Get().LocalShepard();
     if (shep && shep != instigator) {
         eb.ApplyDamage(victim, amount, shep);
+#if ME_GAME == 1
+        if (!eb.IsDownOrDead(victim) && leftToDeathPower()) return false;
+#endif
         if (eb.IsDownOrDead(victim)) {
             Log("PortCombat: " + eb.NameWithNumber(victim) + " died from the lethal hit with the host's Shepard as instigator" + KillCredit(xp0, ev0, victim));
             return true;
@@ -1370,6 +1493,12 @@ void PortCombat::HandleDamageReport(uint8_t slot, const DamageReportPacket& p) {
         if (DueLog(p.victimNetID)) Log("PortCombat: damage report from " + who + " for " + eb.NameWithNumber(victim) + " dropped: the host's Shepard is dead (game over)");
         return;
     }
+#if ME_GAME == 1
+    if (RunsDeathPower(victim)) {   // v0.21.390: the host's own shots do nothing then either
+        if (static int s_logs = 0; s_logs < 40 && ++s_logs) Log("PortCombat: damage report from " + who + " for " + eb.NameWithNumber(victim) + " dropped: its death power is starting, nothing hurts it until it lands");
+        return;
+    }
+#endif
     const float h = eb.GetHealth(victim), hMax = eb.GetMaxHealth(victim);
     const float s = eb.GetShields(victim), sMax = eb.GetMaxShields(victim);
     if (h < 0) return;
@@ -1423,6 +1552,21 @@ void PortCombat::HandlePowerRequest(uint8_t slot, const PowerCastRequestPacket& 
     for (const auto& pw : powers) if (pw.label == want) { found = &pw; break; }
     if (!found) return reply(false, "power not available");
 #if ME_GAME == 1
+    if (PortGame::IsMeleePowerLE1(want)) {   // the melee trial (E312-1)
+        static double s_ms[kMaxPlayers] = {};
+        const double now = EngineBridge::NowMs();
+        if (now - s_ms[slot] < 700.0) return reply(false, "too soon");
+        s_ms[slot] = now;
+        APawn* at = nullptr;
+        if (p.targetNetID) {
+            auto index = BuildLocalIndex();
+            auto it = index.find(p.targetNetID);
+            if (it != index.end() && !eb.IsDownOrDead(it->second)) at = it->second;
+        }
+        std::string did;
+        const bool started = PortGame::MeleeLE1(comp, found->name, at, did);
+        return reply(started, did + (at ? ", " + eb.NameWithNumber(at) + " " + std::to_string(static_cast<int>((eb.Location(at) - eb.Location(comp)).Size())) + " units away" : std::string(", nobody in reach")));
+    }
     // v0.21.15 (D4, the 13 Nov host log: Shield Boost asked again and again, each "cast", none ever started): the host's own
     // copy of the power still recharging can't start; the player is told how long
     if (found->cooldown > 0.05f) {
@@ -1575,8 +1719,7 @@ void PortCombat::HandleSnapshot(const uint8_t* data, size_t size) {
             ? r.interp.PushMeasured(s, now, (e.flags & EnemyFlags::Hostile) ? m_meterFight : m_meterRest)
             : r.interp.Push(s, now);
         if (!fresh) { r.lastSeenMs = now; continue; }   // C1 step 2: overtaken by a newer one, which has its health and state already
-#if ME_GAME == 1
-        {   // v0.21.383 (G6): the host's fall pays off what we reported, oldest first
+        {   // ME1 v0.21.383 (G6), ME2 v0.21.282: the host's fall pays off what we reported, oldest first
             float fellH = r.health >= 0 && e.health >= 0 ? r.health - e.health : 0.0f, fellS = r.shields >= 0 && e.shields >= 0 ? r.shields - e.shields : 0.0f;
             if (std::fabs(fellH) > kDamageEpsilon || std::fabs(fellS) > kDamageEpsilon) m_reconcileSoon = true;
             for (auto& o : r.owed) {
@@ -1585,7 +1728,6 @@ void PortCombat::HandleSnapshot(const uint8_t* data, size_t size) {
                 o.shields -= ps; fellS -= ps;
             }
         }
-#endif
         r.health = e.health; r.healthMax = e.healthMax;
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
@@ -1831,6 +1973,115 @@ static bool WakeSleeper(APawn* pawn, const char* why) {
             std::to_string(static_cast<int>(Field<uint8_t>(pawn, Actor_Physics))) + ", AI off again");
     return called;
 }
+// v0.21.328 (E305-1, RUNT2 000307: Hock's gunship swung up to 126 degrees on the client and was found at 244118 u/s, about 6000 units a tick): the level
+// flies it by matinees (Gunship_Movement: Hovers, Move_Left...), which run in the client's own chain too, late or as another one than the host's; physics
+// Interpolating puts it on that track every tick and our apply back at the host's place. In normal play the host's place counts: where the two disagree
+// (over 150 units or 10 degrees) the copy leaves Interpolating, so the matinee no longer moves it. Its other tracks go on
+// v0.21.329 (000309: 53 times in 77 s, each new scene of the level's and each one PortScenes starts for the host pulled it for 3 ticks): at the first
+// apply, and once more after Camera.UpdateCamera, when the world's ticks are done: back to the place of our last apply before the frame is drawn
+static bool s_flyHost = true;   // probe `flyhost on|off`
+std::atomic<bool> g_gunshipFlies{ false };
+// v0.21.331 (RUNT2 000311: 59 of 60 found only by the next apply): as soon as our copy's physics says Interpolating, at whatever event of the game comes
+// first, it leaves the scene again, so before the scene has moved it. Where it is found away all the same, the log says at which event and whether in the
+// world tick of our apply (that frame shows it) or in the next one, before our next apply (no frame shows it)
+enum class FlyAt { Apply, Camera, Event };
+static struct { APawn* pawn; int32_t slot; FVector at; int32_t yaw; double ms; float world; bool armed, camera, away, looked; } s_flown{};
+static struct { double sinceMs; uint32_t applies, early, sameTick, afterCamera, nextTick; } s_flySum{};
+static float WorldTime() { UObject* wi = EngineBridge::Get().WorldInfo(); return wi ? Field<float>(wi, WorldInfo_TimeSeconds) : 0.0f; }
+static bool KeepOnHostsFlight(APawn* pawn, const FVector& at, int32_t yaw, FlyAt when) {   // true: it was in a flight scene of ours and is out
+    EngineBridge& eb = EngineBridge::Get();
+    if (!s_flyHost || !eb.IsA(pawn, "SFXPawn_Gunship")) return false;
+    if (when == FlyAt::Apply) {
+        s_flown = { pawn, Field<int32_t>(pawn, Object_Index), at, yaw, EngineBridge::NowMs(), WorldTime(), false, false, false, false };
+        g_gunshipFlies.store(true, std::memory_order_relaxed);
+        ++s_flySum.applies;
+        if (s_flySum.sinceMs <= 0) s_flySum.sinceMs = s_flown.ms;
+        if (s_flown.ms - s_flySum.sinceMs >= 5000.0) {
+            if (s_flySum.early + s_flySum.sameTick + s_flySum.afterCamera + s_flySum.nextTick)
+                Log("PortCombat: " + eb.NameWithNumber(pawn) + " in " + std::to_string(s_flySum.applies) + " applies: out of our own flight scene " + std::to_string(s_flySum.early) +
+                    " times before it had moved; found away " + std::to_string(s_flySum.sameTick) + " times in our apply's tick before the camera, " + std::to_string(s_flySum.afterCamera) +
+                    " after the camera, " + std::to_string(s_flySum.nextTick) + " in the next tick before our apply");
+            s_flySum = {};
+            s_flySum.sinceMs = s_flown.ms;
+        }
+    }
+    if (Field<uint8_t>(pawn, Actor_Physics) != Physics_Interpolating) return false;
+    const auto mode = eb.CurrentGameMode();
+    if (PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode) || eb.IsDownOrDead(pawn)) return false;
+    const float off = (eb.Location(pawn) - at).Size();
+    const int turn = static_cast<int16_t>(static_cast<uint16_t>(eb.Rotation(pawn).Yaw - yaw));
+    const bool away = off >= 150.0f || turn <= -1820 || turn >= 1820;
+    const bool armed = s_flown.armed;
+    s_flown.armed = false;   // our own calls below aren't looked at
+    Parms::SetPhysics ph{ Parms::PHYS_Flying, {} };
+    const bool ok = eb.Call(pawn, "SetPhysics", "Actor", &ph);
+    if (away && when != FlyAt::Apply) {   // the apply does it otherwise
+        Parms::SetLocation l{ { at.X, at.Y, at.Z }, 0 };
+        eb.Call(pawn, "SetLocation", "Actor", &l);
+        Parms::SetRotation r{ { 0, yaw, 0 }, 0 };
+        eb.Call(pawn, "SetRotation", "Actor", &r);
+    }
+    s_flown.armed = armed;
+    if (!away) ++s_flySum.early;
+    static int s_lines = 0;
+    if (s_lines < 60 && (away || !ok)) {
+        ++s_lines;
+        char line[220];
+        snprintf(line, sizeof line, " taken off our own flight scene (%s): %.0f units and %.1f degrees from the host's; %s, now %.0f units; physics now %u", ok ? "SetPhysics" : "FAILED", off,
+                 turn * 360.0 / 65536.0, when == FlyAt::Apply ? "our apply follows" : when == FlyAt::Camera ? "put back after the camera" : "put back at once",
+                 (eb.Location(pawn) - at).Size(), static_cast<unsigned>(Field<uint8_t>(pawn, Actor_Physics)));
+        Log("PortCombat: " + eb.NameWithNumber(pawn) + line);
+    }
+    return true;
+}
+static void GunshipPlaced(APawn* pawn) {   // after our apply: from here on every event looks
+    if (s_flown.pawn != pawn) return;
+    s_flown.at = EngineBridge::Get().Location(pawn);   // where it could be put
+    s_flown.armed = true;
+}
+namespace PortGame {
+void GunshipAtEvent(UObject* object, const FNameRaw& event) {   // LE2's detour, before every event, only while g_gunshipFlies
+    if (!s_flown.armed || (s_flown.away && s_flown.looked)) return;
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread() || !eb.IsLiveAt(s_flown.pawn, s_flown.slot)) return;
+    if (!s_flown.away && (eb.Location(s_flown.pawn) - s_flown.at).Size() >= 150.0f) {
+        const auto mode = eb.CurrentGameMode();
+        if (PortGame::IsConversationMode(mode) || PortGame::IsCinematicMode(mode)) { s_flown.armed = false; return; }   // a scene moves it: until the next apply
+        s_flown.away = true;
+        const float world = WorldTime();
+        const bool same = world == s_flown.world;
+        ++(!same ? s_flySum.nextTick : s_flown.camera ? s_flySum.afterCamera : s_flySum.sameTick);
+        static int s_lines = 0;
+        if (s_lines < 40) {
+            ++s_lines;
+            s_flown.armed = false;
+            Log("PortCombat: " + eb.NameWithNumber(s_flown.pawn) + " is " + std::to_string(static_cast<int>((eb.Location(s_flown.pawn) - s_flown.at).Size())) + " units from our apply, first seen at " +
+                eb.NameWithNumber(object) + "." + eb.FNameToString(event) + ", " + (same ? (s_flown.camera ? "same tick, after the camera" : "same tick, before the camera") : "the next tick") +
+                "; physics " + std::to_string(static_cast<int>(Field<uint8_t>(s_flown.pawn, Actor_Physics))));
+            s_flown.armed = true;
+        }
+    }
+    if (!s_flown.looked && Field<uint8_t>(s_flown.pawn, Actor_Physics) == Physics_Interpolating) {
+        s_flown.looked = true;   // once between two applies: in a scene it stays Interpolating
+        KeepOnHostsFlight(s_flown.pawn, s_flown.at, s_flown.yaw, FlyAt::Event);
+    }
+}
+void GunshipAfterCamera() {   // LE2's detour, after Camera.UpdateCamera, only while g_gunshipFlies
+    EngineBridge& eb = EngineBridge::Get();
+    if (!eb.IsOnGameThread()) return;
+    if (!NetManager::Get().IsClient() || !s_flown.pawn || EngineBridge::NowMs() - s_flown.ms > 200.0 || !eb.IsLiveAt(s_flown.pawn, s_flown.slot)) {
+        s_flown = {};
+        g_gunshipFlies.store(false, std::memory_order_relaxed);
+        return;
+    }
+    KeepOnHostsFlight(s_flown.pawn, s_flown.at, s_flown.yaw, FlyAt::Camera);
+    s_flown.camera = true;
+}
+void FlyHostProbe(const std::string& arg) {
+    if (arg.rfind("on", 0) == 0) s_flyHost = true; else if (arg.rfind("off", 0) == 0) s_flyHost = false;
+    Log(std::string("Probe: flyhost ") + (s_flyHost ? "on: a gunship's copy follows the host's flight" : "off: our own flight scene pulls at it, as before v0.21.328"));
+}
+} // namespace PortGame
 static void LetGoOfMover(APawn* pawn, const TransformSample* host, bool slept) {
     EngineBridge& eb = EngineBridge::Get();
     const uint8_t phys = Field<uint8_t>(pawn, Actor_Physics);
@@ -1925,6 +2176,12 @@ static bool PlaysDeathPower(APawn* pawn) {
 
 static bool KillCopy(APawn* pawn, float amount, std::string& how) {
     EngineBridge& eb = EngineBridge::Get();
+#if ME_GAME == 1
+    // v0.21.389 (E4483-1): the host's krogan has used its death power, our copy only played a fake of it: the hit set it off here and Died left the body
+    // standing. The host says it is dead, so ours has none any more
+    const bool deathPower = HasDeathPower(pawn);
+    if (deathPower) Field<uint32_t>(DeathPowerBehavior(pawn), PawnBehavior_Flags578) &= ~PawnBehavior_bCanUseDeathCapabilities;
+#endif
     eb.ApplyDamage(pawn, amount, nullptr);
     if (eb.IsDownOrDead(pawn)) { how = "dead now"; return true; }
     std::string gate;
@@ -1956,6 +2213,10 @@ static bool KillCopy(APawn* pawn, float amount, std::string& how) {
     if (eb.IsDownOrDead(pawn)) { how = gate + "the hit did nothing; dead by BioPawn.Died at health 0"; return true; }
     if (h0 >= 0) eb.SetHealth(pawn, h0);
     if (s0 >= 0) eb.SetShields(pawn, s0);
+#if ME_GAME == 1
+    if (deathPower && HasDeathPower(pawn) == false && DeathPowerBehavior(pawn))
+        Field<uint32_t>(DeathPowerBehavior(pawn), PawnBehavior_Flags578) |= PawnBehavior_bCanUseDeathCapabilities;
+#endif
     how = gate + std::string("still alive after the damage and BioPawn.Died (") + (called ? "called" : "NOT found") + "; health and shields put back)";
     return false;
 }
@@ -2195,7 +2456,7 @@ void PortCombat::Unpuppet(const std::unordered_map<uint32_t, APawn*>& local) {
     for (APawn* p : m_puppets) {
         if (!live(p)) continue;
         eb.SetMin1Health(p, false);
-        eb.SetAIEnabled(p, true);
+        if (!StaysStill(p)) eb.SetAIEnabled(p, true);
     }
     for (APawn* p : m_hidden) if (live(p) && !m_preHidden.count(p)) Hide(p, false);   // v0.21.156: the game's own hidden ones stay so
     m_puppets.clear();
@@ -2328,7 +2589,7 @@ void PortCombat::ClientTick(double now) {
         if (APawn* me = PortSquad::Get().PossessedPawn())
             for (const auto& pw : PortGame::PowersOf(me)) if (!pw.passive && pw.rank >= 1.0f) m_myPowers.push_back(pw.label);
     }
-    const bool active = settings.enemyAuthority.load() && (eb.InMission() || PortGame::SoloCombatMap()) && eb.WorldSettled() &&
+    const bool active = settings.enemyAuthority.load() && (eb.InMission() || PortGame::SoloCombatMap() || JokerFight()) && eb.WorldSettled() &&
                         PortWorld::Get().SameMapAsHost() && m_firstSnapshotMs > 0 && now - m_firstSnapshotMs > 500.0;
     auto local = BuildLocalIndex();
     m_clientActive = active;
@@ -2337,16 +2598,13 @@ void PortCombat::ClientTick(double now) {
     else if (!active && !m_early.empty() && !PortWorld::Get().SameMapAsHost()) EndEarlyHold(local, "we aren't on the host's map");
 #endif
     if (!active) { if (!m_puppets.empty() || !m_hidden.empty()) Unpuppet(local); return; }
+    if (JokerFight()) for (auto it = local.begin(); it != local.end();) it = NotInJokerFight(it->second) ? local.erase(it) : std::next(it);   // v0.21.302
 
     for (auto it = m_remote.begin(); it != m_remote.end();) it = (now - it->second.lastSeenMs > 5000.0) ? m_remote.erase(it) : std::next(it);
-#if ME_GAME == 1   // v0.21.383 (G6): at once (30 ms) after a hit here or a change of the host's numbers; the rest of its work keeps the old beat
+    // ME1 v0.21.383 (G6), ME2 v0.21.282: at once (30 ms) after a hit here or a change of the host's numbers; the rest of its work keeps the old beat
     const bool reconcile = now - m_lastReconcileMs >= (m_reconcileSoon ? kSoonMs : kReconcileIntervalMs);
     if (reconcile) { m_lastReconcileMs = now; m_reconcileSoon = false; }
     if (now - m_lastRebindMs >= kReconcileIntervalMs) { m_lastRebindMs = now; RebindOrphans(local, now); }
-#else
-    const bool reconcile = now - m_lastReconcileMs >= kReconcileIntervalMs;
-    if (reconcile) { m_lastReconcileMs = now; RebindOrphans(local, now); }
-#endif
 
     int matched = 0, orphaned = 0;
     std::unordered_set<APawn*> still;
@@ -2543,6 +2801,26 @@ void PortCombat::ClientTick(double now) {
                 if ((!died || how != "dead now") && s_deadLogs++ < 30)
                     Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") died on the host: " + how);
             }
+#if ME_GAME == 2
+            // v0.21.303 (E194-1, 000194: the scout, killed on the host by BioSeqAct_KillPawn, counted as dead here and stood upright to the end): dead by
+            // its health but not by the game's own mark never went through Died; now as the level's op does it
+            if (!r.killedLocally && JokerFight()) {
+                char was[160], b[160];
+                snprintf(was, sizeof was, "health %.1f of %.1f, dead by the game's mark %d, physics %d", eb.GetHealth(pawn), eb.GetMaxHealth(pawn), eb.IsDead(pawn) ? 1 : 0,
+                         static_cast<int>(Field<uint8_t>(pawn, Actor_Physics)));
+                bool called = false;
+                if (!eb.IsDead(pawn)) {
+                    Parms::Died d{};
+                    d.DamageType = eb.FindClass("BioDamageType");
+                    const FVector l = eb.Location(pawn);
+                    d.HitLocation = { l.X, l.Y, l.Z };
+                    called = eb.Call(pawn, "Died", "BioPawn", &d);
+                }
+                snprintf(b, sizeof b, "; %s; now the mark is %d, physics %d", called ? "BioPawn.Died called" : "nothing more to do", eb.IsDead(pawn) ? 1 : 0,
+                         static_cast<int>(Field<uint8_t>(pawn, Actor_Physics)));
+                Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is dead in the attack: " + was + b);
+            }
+#endif
             r.killedLocally = true;
             continue;   // corpses ragdoll here
         }
@@ -2557,7 +2835,19 @@ void PortCombat::ClientTick(double now) {
             if (!r.hidden && !r.ragdoll) r.interp.NoteShown(now, r.hostile ? m_meterFight : m_meterRest);
             FRotator rot = eb.Rotation(pawn);
             rot.Yaw = s.yaw;
-            eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
+            bool stands = false;
+#if ME_GAME == 2
+            stands = JokerFight() && (eb.Location(pawn) - FVector(s.pos[0], s.pos[1], s.pos[2])).Size() < 2.0f && eb.Rotation(pawn).Yaw == rot.Yaw &&
+                     FVector(s.vel[0], s.vel[1], s.vel[2]).Size() < 1.0f;   // v0.21.304 (E199-2): there already; a refused move would lift it
+#endif
+#if ME_GAME == 2
+            KeepOnHostsFlight(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot.Yaw, FlyAt::Apply);   // v0.21.328 (E305-1)
+#endif
+            if (!stands) eb.ApplyPuppetTransform(pawn, FVector(s.pos[0], s.pos[1], s.pos[2]), rot, FVector(s.vel[0], s.vel[1], s.vel[2]));
+#if ME_GAME == 2
+            GunshipPlaced(pawn);   // v0.21.331
+            if (JokerFight()) JokerWatchLE2::PutThere(pawn, s.pos[0], s.pos[1], s.pos[2]);   // v0.21.303 (E194-2)
+#endif
         }
 #if ME_GAME == 2
         // v0.21.228: awake on the host as it moved 100+ units there while ours, tied to nothing that moves, has had no tick for 0.5 s
@@ -2616,9 +2906,7 @@ void PortCombat::ClientTick(double now) {
                 if (r.haveApplied && s_newPawnLogs < 80 && ++s_newPawnLogs)
                     Log("PortCombat: " + eb.NameWithNumber(pawn) + " (host " + std::to_string(id) + ") is a new pawn for that enemy: its health is taken from the host, no damage report");
                 r.haveApplied = false;
-#if ME_GAME == 1
                 r.owed.clear();
-#endif
             }
             const float h = eb.GetHealth(pawn);
             const float sh = eb.GetShields(pawn);
@@ -2630,8 +2918,23 @@ void PortCombat::ClientTick(double now) {
             // except a pawn the host's game itself keeps at 1 health (r.min1) and one whose maximum is below 2 (me2-code's review).
             const bool clamped = !friendly && r.haveApplied && r.appliedPawn == pawn && r.appliedHealth >= kHitRoom && h >= 1.0f && eb.GetMaxHealth(pawn) < kHitRoom;
             if (clamped) r.appliedHealth = h;
+            float low = h;   // the health a hit left it with
+#if ME_GAME == 2
+            float healRoom = 0.0f;   // v0.21.283 (F74-1)
+            if (!clamped && !friendly && r.appliedPawn == pawn && r.rawHealth >= 0) {
+                if (r.rawLow >= 0) low = std::min(h, r.rawLow);
+                healRoom = std::min(3.0f, r.healPerMs * 1.5f * static_cast<float>(std::clamp(now - r.rawMs, 0.0, 100.0)));
+            }
+            const double owedMs = std::clamp(NetManager::Get().RoundTripMs() + 250.0, 300.0, kOwedMs);
+#else
+            const float healRoom = 0.0f;
+            // v0.21.391 (me1-qa RUNT2 000091): as ME2's; at 700 ms the next hit's fall paid for one the host had dropped, and the copy stood too low
+            const double owedMs = std::clamp(NetManager::Get().RoundTripMs() + 250.0, 300.0, kOwedMs);
+            if (!clamped && !friendly && r.appliedPawn == pawn && r.hitLow >= 0) low = std::min(h, r.hitLow);   // v0.21.388 (F74-1)
+            r.hitLow = -1;
+#endif
             if (r.haveApplied && h >= 0 && !friendly) {
-                const float dh = r.appliedHealth - h;
+                const float dh = r.appliedHealth - low;
                 const float ds = (sh >= 0) ? r.appliedShields - sh : 0.0f;
                 std::string fakeWhy;
                 if ((dh > kDamageEpsilon || ds > kDamageEpsilon) && PortCastFx::Get().FakeMayHurt(pawn, &fakeWhy)) {
@@ -2661,17 +2964,33 @@ void PortCombat::ClientTick(double now) {
                     rep.victimNetID = id;
                     rep.healthDamage = std::max(0.0f, dh);
                     rep.shieldDamage = std::max(0.0f, ds);
-                    rep.lethal = (h <= 1.01f && dh > 0.0f) ? 1 : 0;
+                    rep.lethal = (low <= 1.01f + healRoom && dh > 0.0f) ? 1 : 0;
                     NetManager::Get().SendToHost(CH_COMBAT, rep, true);
                     ++m_stats.reportsSent;
-#if ME_GAME == 1
-                    if (r.owed.size() < 64) r.owed.push_back({ now, rep.healthDamage, rep.shieldDamage });
+                    if (r.owed.size() < 64) r.owed.push_back({ now, rep.healthDamage, rep.shieldDamage, rep.healthDamage + rep.shieldDamage });
+#if ME_GAME == 2
+                    {   // v0.21.282: the first hits one by one, so a log shows whether the next starts where this one ended
+                        static int s_hitLogs = 0;
+                        if (s_hitLogs < 60 && ++s_hitLogs) {
+                            char line[200];
+                            snprintf(line, sizeof(line), " (host %u): %.1f -> %.1f health, %.1f -> %.1f shields; the host's last word %.1f / %.1f; heals %.1f a second%s", id,
+                                     r.appliedHealth, low, r.appliedShields, sh, r.health, r.shields, r.healPerMs * 1000.0f, rep.lethal ? ", lethal" : "");
+                            Log("PortCombat: our hit on " + eb.NameWithNumber(pawn) + line);
+                        }
+                    }
 #endif
                     const std::string sum = TakeReportSum(id, rep.healthDamage, rep.shieldDamage);
                     if (DueLog(id) || rep.lethal) {
                         char line[200];
                         snprintf(line, sizeof(line), "PortCombat: damage report sent: %s (host %u) -%.0f health -%.0f shields%s",
                                  eb.NameWithNumber(pawn).c_str(), id, rep.healthDamage, rep.shieldDamage, rep.lethal ? ", lethal" : "");
+#if ME_GAME == 1
+                        if (rep.lethal && h > 1.01f) {   // v0.21.388 (F74-1)
+                            char healed[80];
+                            snprintf(healed, sizeof(healed), " (the hit left it at %.2f, it healed to %.2f since)", low, h);
+                            Log(line + std::string(healed) + sum);
+                        } else
+#endif
                         Log(line + sum);
                         m_reportSums.erase(id);
                     }
@@ -2679,15 +2998,22 @@ void PortCombat::ClientTick(double now) {
             }
             const HostileTest hostileTo = HostileSlot();
             float hostH = r.health, hostS = r.shields;   // what the copy is set to
-#if ME_GAME == 1
-            // v0.21.383 (G6): the copy keeps the damage we reported until the host's numbers show it; the host refused it: back after 700 ms
+            for (const auto& o : r.owed) {   // v0.21.282: what the host never took off
+                static int s_refusedLogs = 0;
+                if (now - o.ms <= owedMs || o.health + o.shields <= std::max(1.0f, o.all * 0.5f) || s_refusedLogs >= 40) continue;   // v0.21.283: most of it
+                ++s_refusedLogs;
+                char line[200];
+                snprintf(line, sizeof(line), " (host %u): %.1f health %.1f shields of our hits never showed in the host's numbers (%.1f / %.1f): given back",
+                         id, o.health, o.shields, r.health, r.shields);
+                Log("PortCombat: " + eb.NameWithNumber(pawn) + line);
+            }
+            // ME1 v0.21.383 (G6), ME2 v0.21.282: the copy keeps the damage we reported until the host's numbers show it; the host refused it: back after owedMs
             r.owed.erase(std::remove_if(r.owed.begin(), r.owed.end(), [&](const RemoteEnemy::Owed& o) {
-                return now - o.ms > kOwedMs || (o.health <= kDamageEpsilon && o.shields <= kDamageEpsilon); }), r.owed.end());
+                return now - o.ms > owedMs || (o.health <= kDamageEpsilon && o.shields <= kDamageEpsilon); }), r.owed.end());
             for (const auto& o : r.owed) { hostH -= o.health; hostS -= o.shields; }
             hostH = std::max(hostH, std::min(r.health, 1.0f));
             if (r.shields >= 0) hostS = std::max(hostS, 0.0f);
-            if (!r.owed.empty()) m_reconcileSoon = m_reconcileSoon || now - r.owed.front().ms > kOwedMs - 50.0;
-#endif
+            if (!r.owed.empty()) m_reconcileSoon = m_reconcileSoon || now - r.owed.front().ms > owedMs - 50.0;
             bool room = !friendly && hostH < kHitRoom && hostileTo && hostileTo(pawn) == 1;   // never a bystander's
 #if ME_GAME == 1
             if (room && (r.min1 || eb.GetMaxHealth(pawn) < kHitRoom)) room = false;   // SetMaxHealth does nothing in ME1, so 2 wouldn't hold there
@@ -2722,7 +3048,26 @@ void PortCombat::ClientTick(double now) {
             }
             r.haveApplied = true;
             r.appliedPawn = pawn;
+#if ME_GAME == 2
+            if (friendly || !RawVitals(pawn, r.rawHealth, r.rawShields)) r.rawHealth = r.rawShields = -1;
+            r.rawLow = r.rawLast = r.rawHealth;
+            r.rawMs = now;
+#endif
         }
+#if ME_GAME == 2
+        else if (!friendly && r.haveApplied && r.appliedPawn == pawn && r.rawHealth >= 0) {   // v0.21.282: a hit landed here
+            float rh = 0, rs = 0;
+            if (RawVitals(pawn, rh, rs)) {
+                if (r.rawHealth - rh > kDamageEpsilon || r.rawShields - rs > kDamageEpsilon) m_reconcileSoon = true;
+                const float dt = static_cast<float>(now - r.rawMs);   // v0.21.283 (F74-1)
+                r.healPerMs *= 0.95f;
+                if (r.rawLast >= 0 && rh > r.rawLast && dt > 0.0f && dt < 200.0f) r.healPerMs = std::max(r.healPerMs, (rh - r.rawLast) / dt);
+                r.rawLow = r.rawLow >= 0 ? std::min(r.rawLow, rh) : rh;
+                r.rawLast = rh;
+                r.rawMs = now;
+            }
+        }
+#endif
 #if ME_GAME == 1
         // ME1 v0.21.193 (me1-qa 002288: the host sent 0 shields for an END80 krogan and we applied 0, yet our copy read 4.5-16.8 between
         // the 250 ms writes; the host's shield stayed down (an Overload there knocks it offline; ours never had that cast), ours regrew
@@ -2756,7 +3101,7 @@ void PortCombat::ClientTick(double now) {
         // we control it or PortSquad drives it for another player.
         APawn* p = *it;
         PortSquad& sq = PortSquad::Get();
-        if (sq.IsLivePawn(p) && p != sq.PossessedPawn() && !sq.IsPuppet(p)) { eb.SetMin1Health(p, false); eb.SetAIEnabled(p, true); }
+        if (sq.IsLivePawn(p) && p != sq.PossessedPawn() && !sq.IsPuppet(p)) { eb.SetMin1Health(p, false); if (!StaysStill(p)) eb.SetAIEnabled(p, true); }
         it = m_puppets.erase(it);
     }
     int unmatched = 0;
@@ -2778,6 +3123,54 @@ void PortCombat::MeterTick(double now, int matched) {
     m_meterRest = {};
     m_meterSinceMs = now;
 }
+
+std::vector<APawn*> PortCombat::LivingHostiles() {
+    std::vector<APawn*> out;
+    EngineBridge& eb = EngineBridge::Get();
+    for (const auto& [pawn, id] : m_idCache) {
+        auto it = m_remote.find(id);
+        if (it == m_remote.end() || !it->second.hostile || it->second.dead || it->second.hidden) continue;
+        if (!PortSquad::Get().IsLivePawn(pawn) || eb.IsDownOrDead(pawn) || PortSquad::Get().Identify(pawn)) continue;
+        out.push_back(pawn);
+    }
+    return out;
+}
+
+#if ME_GAME == 1
+// The melee trial (E312-1): TryMelee (SFXGame.txt #26477) wants an SFXPawn_Player, so the melee key does nothing for a squadmate. Every
+// squadmate has the same two powers. Asked like any power; the host starts it as the game does for Shepard (PortGame::MeleeLE1)
+void PortCombat::RequestMelee() {
+    NetManager& net = NetManager::Get();
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* me = PortSquad::Get().PossessedPawn();
+    const double now = EngineBridge::NowMs();
+    static double s_lastMs = 0;
+    if (!net.IsClient() || !net.IsHandshaken() || !me || eb.IsDownOrDead(me) || now - s_lastMs < 900.0) return;
+    s_lastMs = now;
+    const FVector at = eb.Location(me);
+    const double yaw = eb.Rotation(me).Yaw * (3.14159265358979 / 32768.0);
+    APawn* target = nullptr;
+    float best = 350.0f;
+    for (APawn* p : LivingHostiles()) {
+        const FVector to = eb.Location(p) - at;
+        const float d = to.Size();
+        if (d >= best || (to.X * std::cos(yaw) + to.Y * std::sin(yaw)) < 0.3 * d) continue;
+        best = d;
+        target = p;
+    }
+    PowerCastRequestPacket p{};
+    p.playerIndex = net.MySlot();
+    const std::string power = PortGame::MeleePowerLE1(me);
+    CopyToField(p.powerName, power);
+    const FVector t = target ? eb.Location(target) : FVector(at.X + static_cast<float>(std::cos(yaw)) * 100.0f, at.Y + static_cast<float>(std::sin(yaw)) * 100.0f, at.Z);
+    if (target) if (auto it = m_idCache.find(target); it != m_idCache.end()) p.targetNetID = it->second;
+    p.targetX = t.X; p.targetY = t.Y; p.targetZ = t.Z;
+    net.SendToHost(CH_COMBAT, p, true);
+    if (m_ownWaits.size() >= 8) m_ownWaits.erase(m_ownWaits.begin());
+    m_ownWaits.push_back({ power, target, eb.WorldEpoch(), now + 1500.0 });
+    Log("PortCombat: melee: asked the host for " + power + (target ? " on " + eb.NameWithNumber(target) + ", " + std::to_string(static_cast<int>(best)) + " units" : std::string(", nobody in reach")));
+}
+#endif
 
 uint32_t PortCombat::TargetUnderCrosshair(FVector& outLoc) {
     EngineBridge& eb = EngineBridge::Get();

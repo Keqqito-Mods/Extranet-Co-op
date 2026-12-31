@@ -118,6 +118,8 @@ void CoopRegen::Tick() {
         m_ramps.erase(std::remove_if(m_ramps.begin(), m_ramps.end(), [&](const Ramp& r) { return r.pawn == it->pawn; }), m_ramps.end());
         it = m_applied.erase(it);
     }
+    const bool look = now >= m_timerLookMs;
+    if (look) m_timerLookMs = now + 1000.0;
     for (APawn* p : targets) {
         UObject* mod = DamageModuleOf(p);
         if (!mod) continue;
@@ -132,6 +134,7 @@ void CoopRegen::Tick() {
         const float want = m_delaySec > 0 ? static_cast<float>(m_delaySec) : it->origDelay;
         float& delay = Field<float>(mod, DamageParty_HealthRegenDelay);
         if (std::fabs(delay - want) > 0.01f) delay = want;
+        if (net.IsHost() && look) StartMissingTimer(p, mod);
     }
     // The refills under way
     for (auto it = m_ramps.begin(); it != m_ramps.end();) {
@@ -166,6 +169,27 @@ void CoopRegen::Tick() {
             Log(line);
         }
     }
+}
+
+// v0.21.279 (E4727-1): the game stands a fallen squadmate up at 20 % and starts its regen timer only with the next hit: a player's stayed there, its
+// screen red. Wounded, up, no refill and no timer under way: the timer starts as after a hit.
+void CoopRegen::StartMissingTimer(APawn* pawn, UObject* module) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (!OwnModule(pawn, module) || eb.IsPendingKill(pawn) || eb.IsDead(pawn)) return;
+    const float h = eb.GetHealth(pawn), maxH = eb.GetMaxHealth(pawn);
+    if (h <= 1.0f || h >= maxH - 1.0f) return;   // 1 = downed
+    if (std::any_of(m_ramps.begin(), m_ramps.end(), [&](const Ramp& r) { return r.pawn == pawn; })) return;
+    FNameRaw regen{};
+    if (!eb.FindName("RegenFullHealth", regen)) return;
+    Parms::IsTimerActive on{};
+    on.inTimerFunc = regen;
+    on.inObj = module;
+    if (!eb.Call(pawn, "IsTimerActive", "Actor", &on) || on.ReturnValue) return;
+    uint8_t none[8] = {};
+    const bool ok = eb.Call(module, "ResetRegenTimer", "SFXModule_DamageParty", none);
+    if (m_timerLogs++ < 20)
+        Log("CoopRegen: " + eb.NameWithNumber(pawn) + " stands at " + std::to_string(static_cast<int>(h)) + " of " + std::to_string(static_cast<int>(maxH)) +
+            " health with no regen timer (the game's own revive starts none): started " + (ok ? "OK" : "FAILED"));
 }
 
 bool CoopRegen::OnRegenFullHealth(UObject* module) {

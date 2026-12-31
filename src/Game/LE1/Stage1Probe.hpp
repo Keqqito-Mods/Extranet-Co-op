@@ -38,6 +38,7 @@ private:
     void ConvInfo();
     void Reply(const std::string& args);   // v0.19.11 (overnight Track 4.2): reply <wheel position> [queue|select]
     void SaveInfo();
+    void NewGame();       // v0.21.421
     void LoadRecent(const std::string& career);
     void SaveRecords(const std::string& career);
     // v0.16.5 (run 2)

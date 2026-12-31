@@ -63,6 +63,7 @@ public:
     bool AwaitingHostSave() const { return m_awaitingSave; }
     // Host (game thread): save as soon as the game allows it, so clients can load our state.
     void HostRequestSave(const std::string& why);
+    void OnAreaTransition(const std::string& area);   // v0.21.424 (ME1), host: the game itself is about to open this map
     bool HostSaveWaiting() const { return m_saveWanted; }   // v0.21.143: a save for clients is asked for and not made yet
     void OnHostSaveAdvertised(const std::string& career, const std::string& file, uint32_t size, uint32_t ageSeconds);
     // Client (game thread), v0.6.0: the mod is about to change our world itself (load the host's save,
@@ -79,6 +80,9 @@ public:
     // (host: where our last save was made and whether a joiner would wait for our next one).
     void ProbeCantSave(bool on);
     void ProbeSpot();
+#if ME_GAME == 1
+    void ProbeOpening(bool on);   // v0.21.405: `cooptest opening off|on` (host): a new career's opening isn't saved for the players any more
+#endif
     // v0.14.0 (stage 9 F3, mission intro). Client: download and load this host save (the chapter save).
     void LoadHostFile(const std::string& career, const std::string& file, const std::string& why);
     // Host: the last save announced to clients and when (NowMs).
@@ -117,6 +121,8 @@ private:
     bool LastSaveElsewhere(const HostSaveInfo& info, std::string& why);
     void SpotWorldTick(double now);
     uint64_t m_spotEpoch = 0;
+    void LeftCareerTick();                // v0.21.422 (ME1)
+    uint64_t m_leftEpoch = 0;
     double m_spotSettledMs = 0;
     bool m_spotDone = true;
     const void* m_spotSaveObj = nullptr;
@@ -140,6 +146,26 @@ private:
     void HostMenuStateTick(double now);
 
     double m_lastPollMs = 0;
+#if ME_GAME == 1
+    // v0.21.405 (DECISIONS 29 Dec ~08:27): a new career's opening with players waiting. Host: the film has begun, so the game saves (never in a career
+    // that has a save), every player gets that file, we load it too, and all begin the film together. Any step that fails: as before (the
+    // players wait for the level's own AutoSave after Joker's talk).
+    enum class OpeningStep : uint8_t { None, Saving, Sending, Loading };
+    struct Opening {
+        OpeningStep step = OpeningStep::None;
+        uint64_t doneEpoch = 0, epoch = 0;       // doneEpoch: the world this was tried or refused in
+        uint64_t idEpoch = 0;                    // v0.21.420: the world whose career id was looked at
+        double checkMs = 0, filmMs = 0, sinceMs = 0, sentMs = 0;
+        std::string career;
+        std::wstring path;
+        uint32_t size = 0; uint64_t writeTime = 0;
+        bool resync = false;                     // the players loaded it and we didn't: our next save is announced as loaded, so they come to us
+    };
+    Opening m_opening;
+    bool m_openingOff = false;
+    void OpeningTick(double now);
+    void OpeningFail(const std::string& why);
+#endif
 
     // Host: last CurrentSaveGame we saw. Baselined when hosting starts (clients get it in the handshake).
     bool m_baselined = false;
@@ -149,7 +175,18 @@ private:
     uint64_t m_lastWriteTime = 0;        // v0.4.3: newest save write already announced (or baselined)
     uint64_t m_settlingWriteTime = 0;    // seen once; announced when it is unchanged a poll later
     uint64_t m_seenEpoch = 0;            // v0.4.8: host world reloads (death / checkpoint)
+    // E318-2: host: the last save announced as loaded with no new world pending: a load names its save just before its new world
+    std::string m_loadedAheadPath;
+    double m_loadedAheadMs = 0;
+    bool m_loadTold = false;
     bool m_reloadPending = false, m_announcedSinceReload = false;
+    uint64_t m_areaEpoch = 0, m_travelEpoch = 0;   // v0.21.424 (ME1): the world an area transition began in; the one it opened on the same map
+    uint64_t m_travelOpenedFt = 0;                 // when that one opened (FILETIME): a save written before is not from there
+#if ME_GAME == 2
+    // v0.21.341 (E4747-1): host: when the present world opened (a file time), and whether the game wrote its AutoSave in it
+    uint64_t m_worldOpenedFt = 0;
+    bool m_autoSavedHere = false;
+#endif
     std::string m_lastWorldMap;
     HostSaveInfo m_diskSave;             // last save written (not loaded) by the host; sent on request
     // v0.19.8 (WORKLIST_2026-10-26c E2): the last engine save found on disk (what the host plays from), sent when the
@@ -182,6 +219,7 @@ private:
     // main menu world after it, or the same one 30 s later) is sent again, 3 loads at most (LoadCheck).
     struct MenuLoad { bool pending = false; std::string career, file, why; double sinceMs = 0, menuSinceMs = 0; uint64_t menuEpoch = 0; int tries = 0; };
     MenuLoad m_menuLoad;
+    uint64_t m_menuUpEpoch = 0; double m_menuUpMs = 0;   // v0.21.429 (ME1): the main menu world now up, and since when our tick has seen it
     void MenuLoadTick(double now);
     struct LoadCheck { bool active = false; std::string career, file, why; uint64_t epoch = 0; double atMs = 0; int tries = 0; };
     LoadCheck m_loadCheck;

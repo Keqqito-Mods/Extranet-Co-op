@@ -46,9 +46,9 @@ public:
     // v0.21.359 (E4053-1, me1-qa 004163, 004064, 004055: no Saren talk on a client at Virmire): in a mission too. That talk (778) sets
     // 4275 as it begins, and its first start (entry 0, a dead end) needs 4275: the host's 1 s plot poll fell between its start and
     // ours in exactly the 3 runs of 9 without the talk. In a mission 3 s at most, 8 s around a cutscene of ours.
-    bool WaitForOurTalk(double now) const;
     void TalkHoldTick(double now);
 #endif
+    bool WaitForOurTalk(double now) const;   // ME2 v0.21.316 too
 
 private:
     void HoldTick(double now);
@@ -73,6 +73,17 @@ private:
     std::vector<Behind> m_behind;
     int m_behindLogs = 0;
     void TakeDelta(const PlotDeltaPacket& p);
+    // v0.21.414 (E4627-1, RUNT 004627, Kaidan's talk 1176): the host's line 354 is chosen while int 15 is 0 and sets it to 1 as it plays. The host was 5 s ahead;
+    // the 1 came while our copy still spoke the reply before, so 354's condition failed here and it went to 380, the goodbye line. While our copy of the
+    // host's talk is behind, the host's values wait, in their order, until it reaches the line the host was at when they came (30 s at most)
+    struct LineHeld { PlotDeltaPacket pkt; double ms; int64_t place; bool told; };
+    std::vector<LineHeld> m_lineHeld;
+    int m_lineLogs = 0;
+    // ME2 v0.21.316 (E172-1): the same queue takes what comes before our copy has begun (ME1: m_talkHeld, bools only)
+    void LineHoldTick(double now, bool all);
+    double m_ownSceneMs = -1e12, m_ownSceneCheckMs = -1e12;   // v0.21.359: a cutscene of ours was playing here then
+    double m_diffSinceMs = 0;   // ME2 v0.21.316, host: changed values were first seen then, outside a talk
+    void TakeDeltaNow(const PlotDeltaPacket& p);
     void BehindTick(double now, bool all);
     // v0.20.104: the launch hold (client)
     bool m_holding = false;
@@ -89,7 +100,6 @@ private:
     void LateIntsTick(double now);
     std::map<int32_t, int32_t> m_talkHeld;   // v0.21.306: bool index -> the host's newest value
     double m_talkHeldSinceMs = 0;
-    double m_ownSceneMs = -1e12, m_ownSceneCheckMs = -1e12;   // v0.21.359: a cutscene of ours was playing here then
 #endif
 };
 

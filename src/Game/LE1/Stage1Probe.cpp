@@ -422,9 +422,19 @@ void Stage1Probe::Helmet(const std::string& arg) {
     std::string how, tag;
     in >> how >> tag;
     how = Lower(how);
-    if (how != "on" && how != "off" && how != "toggle") { tag = how; how = "toggle"; }
+    const bool look = how == "look";   // v0.21.400 (E4541-2): read only
+    if (!look && how != "on" && how != "off" && how != "toggle") { tag = how; how = "toggle"; }
     APawn* p = FindPawn(tag);
     if (!p || !eb.IsA(p, "BioPawn")) { Log("Probe: helmet: no BioPawn '" + tag + "'"); return; }
+    if (look) {
+        auto ask = [&](const char* fn) {
+            Parms::BoolReturn a{ 0 };
+            return std::string(eb.Call(p, fn, "BioPawn", &a) ? (a.ReturnValue ? "yes" : "no") : "?");
+        };
+        Log("Probe: helmet look " + eb.FullPath(p) + " (" + eb.Name(eb.ClassOf(p)) + "): preference shown " + ask("GetHeadGearVisiblePreference") + ", it counts " +
+            ask("IsHeadGearVisiblePreferenceRelevant") + ", helmet on screen " + ask("IsShowingHelmet"));
+        return;
+    }
     Parms::BoolReturn r{ 0 };
     const bool got = eb.Call(p, "GetHeadGearVisiblePreference", "BioPawn", &r);
     const bool before = r.ReturnValue != 0;
@@ -665,6 +675,51 @@ void Stage1Probe::SaveInfo() {
     }
     Log("Probe: saveinfo: BioWorldInfo.CurrentGame " + (save ? eb.FullPath(save) + " (" + eb.Name(eb.ClassOf(save)) + ")" : std::string("none")) +
         ", SFXEngine " + (engine ? eb.FullPath(engine) : std::string("none")) + ", map " + eb.MapName());
+    // v0.21.420: what the mod's save code goes by
+    Parms::GetBioGamerProfile p{};
+    UObject* profile = wi && eb.IsA(wi, "BioWorldInfo") && eb.Call(wi, "GetBioGamerProfile", "BioWorldInfo", &p) ? static_cast<UObject*>(p.ReturnValue) : nullptr;
+    if (profile && (!eb.IsLiveObject(profile) || !eb.IsA(profile, "BioGamerProfile"))) profile = nullptr;
+    Log("Probe: saveinfo: the engine's current save '" + eb.CurrentSaveFilename() + "', career id '" +
+        (save && eb.IsLiveObject(save) ? EngineBridge::FStringToUtf8(Field<FStringRaw>(save, BioSaveGame_CharacterID)) : std::string("?")) + "', the profile's last save '" +
+        (profile ? EngineBridge::FStringToUtf8(Field<FStringRaw>(profile, BioGamerProfile_LastSaveGame)) : std::string("? (no profile)")) + "'");
+}
+
+// v0.21.421 (me1-qa RUNT2 000384: "Maximum number of careers has been reached"): newgame: the main menu's own New Game
+// (BioSFHandler_MainMenu.HandleEvent(1), SFXGame.txt #21662), whatever number of careers there is. Only CheckMaxCareersExceeded (vtable +0x360,
+// exe 0xad1170) is answered "no", and only for this one call: the handler gets a copy of its vtable, and its own back right after.
+static uint32_t __fastcall NoCareerLimit(void*) { return 0; }
+void Stage1Probe::NewGame() {
+    EngineBridge& eb = EngineBridge::Get();
+    std::string map = eb.MapName();
+    for (char& c : map) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (map != "entrymenu") { Log("Probe: newgame refused: the map is " + eb.MapName()); return; }
+    UObject* menu = nullptr;
+    int n = 0;
+    TArray<UObject*>* objs = eb.GObjects();
+    for (int32_t i = 0; objs && i < objs->Count; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsLiveObject(o) || eb.IsPendingKill(o) || !eb.IsA(o, "BioSFHandler_MainMenu") || strncmp(eb.Name(o), "Default__", 9) == 0) continue;
+        UObject* panel = Field<UObject*>(o, SFHandler_Panel);
+        if (!panel || !eb.IsLiveObject(panel)) continue;
+        menu = o;
+        ++n;
+    }
+    if (n != 1) { Log("Probe: newgame refused: " + std::to_string(n) + " main menus with a panel (wait for 'main menu up')"); return; }
+    constexpr size_t kSlots = 256, kCheckMaxCareers = 0x360 / sizeof(void*);
+    static void* s_table[kSlots + 1];
+    void** own = *reinterpret_cast<void***>(menu);
+    if (!IsValidReadPtr(own - 1, sizeof(s_table))) { Log("Probe: newgame refused: the menu's vtable can't be read"); return; }
+    memcpy(s_table, own - 1, sizeof(s_table));
+    s_table[1 + kCheckMaxCareers] = reinterpret_cast<void*>(&NoCareerLimit);
+#pragma pack(push, 4)
+    struct { uint8_t nCommand; TArray<FStringRaw> lstArguments; } p{};   // UBioSFHandler_MainMenu_execHandleEvent_Parms: 0x0, 0x4
+#pragma pack(pop)
+    static_assert(sizeof(p) == 0x14, "HandleEvent parms layout (LE1)");
+    p.nCommand = 1;
+    *reinterpret_cast<void***>(menu) = s_table + 1;
+    const bool ok = eb.Call(menu, "HandleEvent", "BioSFHandler_MainMenu", &p);
+    if (*reinterpret_cast<void***>(menu) == s_table + 1) *reinterpret_cast<void***>(menu) = own;
+    Log("Probe: newgame: " + eb.NameWithNumber(menu) + ".HandleEvent(1) " + (ok ? "called, the career limit answered 'no'" : "FAILED"));
 }
 
 int LE1SaveRecords(const std::string& career, const std::string& stem, bool* found, std::string* names);   // EngineBridgeGame.cpp
@@ -832,6 +887,231 @@ static void OpenWatchTick(double now) {
             " before this career is played again");
     }
     if (now > s_openWatchUntilMs) { s_openWatchUntilMs = 0; Log("Probe: open: the 30 min save watch ended"); }
+}
+// v0.21.402 (DECISIONS 27 Dec ~19:26): can the game write a save while a new career's opening plays? `earlysave` calls what the level's own
+// AutoSave op calls, BioSaveGame.AutoSave(bForceSave) (SFXGame.txt BioSeqAct_AutoSave.Activated), and logs what comes of it for 30 s.
+// Only on BIOA_PRO00, with no session, only in a career whose folder holds no save at all (the menu's New Game or 'open'): never over a save.
+// v0.21.403 (me1-qa 004566: the running film stood still after the save): the game's clocks, pauses and playing matinees are logged for 2 min
+// after it; 'earlysave watch' logs them without a save.
+static double s_clockUntilMs = 0, s_clockNextMs = 0, s_clockStartMs = 0;
+static std::string s_earlyCareer;
+static void EarlyClockTick(double now) {
+    if (s_clockUntilMs <= 0 || now < s_clockNextMs) return;
+    s_clockNextMs = now + 2000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    if (!wi || !eb.IsA(wi, "BioWorldInfo")) return;
+    std::string films;
+    int n = 0;
+    auto* objs = eb.GObjects();
+    for (int32_t i = 0; objs && i < objs->Count && n < 4; ++i) {
+        UObject* o = objs->Data[i];
+        if (!o || !eb.IsA(o, "SeqAct_Interp") || eb.IsPendingKill(o) || !(Field<uint32_t>(o, Interp_Flags) & Interp_bIsPlaying)) continue;
+        ++n;
+        films += "; " + eb.FullPath(o, 12) + " at " + std::to_string(Field<float>(o, Interp_Position));
+    }
+    const uint32_t f = Field<uint32_t>(wi, WorldInfo_Flags790);
+    Log("Probe: earlysave clock +" + std::to_string(static_cast<int>(now - s_clockStartMs)) + " ms: TimeSeconds " + std::to_string(Field<float>(wi, WorldInfo_TimeSeconds)) +
+        ", RealTimeSeconds " + std::to_string(Field<float>(wi, WorldInfo_RealTimeSeconds)) + ", pauser " + (Field<UObject*>(wi, WorldInfo_Pauser) ? "yes" : "no") +
+        ", players only " + ((f & WorldInfo_bPlayersOnly) ? "1" : "0") + ((f & WorldInfo_bPlayersOnlyPending) ? "+pending" : "") +
+        ", focus pause " + ((Field<uint32_t>(wi, BioWorldInfo_FlagsC88) & BioWorldInfo_bPausedByFocusLoss) ? "1" : "0") +
+        ", game mode " + std::to_string(eb.CurrentGameMode()) + ", " + std::to_string(n) + " matinee(s) playing" + films);
+    if (now > s_clockUntilMs) { s_clockUntilMs = 0; Log("Probe: earlysave clock: ended"); }
+}
+static void StartEarlyClock(double forMs = 120000.0) {
+    s_clockStartMs = EngineBridge::NowMs();
+    s_clockUntilMs = s_clockStartMs + forMs;
+    s_clockNextMs = 0;
+}
+static double s_earlyUntilMs = 0, s_earlyStartMs = 0, s_earlyNextMs = 0;
+static std::wstring s_earlyFile;
+static bool s_earlyDone = false;
+static double s_earlyHeldMs = 0;       // v0.21.404: when to look whether the save left the world on "players only"
+static UObject* s_earlyWorld = nullptr;
+static UObject* CurrentSaveGameLE1() {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* wi = eb.WorldInfo();
+    UObject* save = (wi && eb.IsA(wi, "BioWorldInfo")) ? Field<UObject*>(wi, BioWorldInfo_CurrentGame) : nullptr;
+    return save && eb.IsLiveObject(save) ? save : nullptr;
+}
+static void EarlySaveLE1(const std::string& arg) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* save = CurrentSaveGameLE1();
+    const std::string career = save ? EngineBridge::FStringToUtf8(Field<FStringRaw>(save, BioSaveGame_CharacterID)) : std::string();
+    std::string map = eb.MapName();
+    for (char& c : map) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (arg != "watch" && NetManager::Get().IsActive()) { Log("Probe: earlysave refused: a co-op session is running"); return; }
+    if (map != "BIOA_PRO00") { Log("Probe: earlysave refused: the map is " + map + ", not BIOA_PRO00"); return; }
+    if (arg == "watch") { Log("Probe: earlysave watch: the clocks only, no save, for 5.5 min"); StartEarlyClock(330000.0); return; }   // v0.21.405: in a session too, on either copy
+    if (career.empty() || career.find_first_of(" \"\\/.:") != std::string::npos) { Log("Probe: earlysave refused: no usable career id ('" + career + "')"); return; }
+    if (s_earlyUntilMs > 0) { Log("Probe: earlysave refused: the last one is still being watched"); return; }
+    const std::wstring wc(career.begin(), career.end());
+    s_earlyFile = SaveGameDirectoryW() + L"\\" + wc + L"\\" + wc + L"_AutoSave.pcsav";
+    {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((SaveGameDirectoryW() + L"\\" + wc + L"\\*.pcsav").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) { FindClose(h); Log("Probe: earlysave refused: " + career + " already has a save"); return; }
+        const DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { Log("Probe: earlysave refused: " + career + "'s folder can't be read (" + std::to_string(e) + ")"); return; }
+    }
+    s_earlyCareer = career;
+    std::string reason;
+    const bool can = eb.CanSave(&reason);
+    Log("Probe: earlysave: " + career + ", IsAbleToSave " + (can ? "yes" : "no (" + reason + ")") + ", game mode " + std::to_string(eb.CurrentGameMode()) +
+        ", settled " + (eb.WorldSettled() ? "1" : "0") + ", player pawn " + (eb.PlayerPawn() ? eb.NameWithNumber(eb.PlayerPawn()) : std::string("none")));
+    Parms::BioAutoSave p{};
+    p.bForceSave = 1;
+    p.bShowSavingGui = arg == "nosign" ? 0 : 1;   // v0.21.404: as the level's own AutoSave op; 'earlysave nosign' = .402/.403's call
+    UObject* wi = eb.WorldInfo();
+    const bool heldBefore = (Field<uint32_t>(wi, WorldInfo_Flags790) & (WorldInfo_bPlayersOnly | WorldInfo_bPlayersOnlyPending)) != 0;
+    const bool called = eb.Call(save, "AutoSave", "BioSaveGame", &p);
+    Log(std::string("Probe: earlysave: AutoSave(force, saving sign ") + (p.bShowSavingGui ? "on" : "off") + "), players only before " + (heldBefore ? "1: " : "0: ") + (called ? (p.ReturnValue ? "returned TRUE" : "returned FALSE") : "call FAILED"));
+    if (!called) return;
+    s_earlyStartMs = EngineBridge::NowMs();
+    s_earlyUntilMs = s_earlyStartMs + 30000.0;
+    s_earlyNextMs = 0;
+    s_earlyDone = false;
+    s_earlyWorld = wi;
+    s_earlyHeldMs = heldBefore ? 0 : s_earlyStartMs + 3000.0;
+    StartEarlyClock();
+}
+static void EarlySaveTick(double now) {
+    if (s_earlyHeldMs > 0 && now >= s_earlyHeldMs) {
+        s_earlyHeldMs = 0;
+        EngineBridge& eb = EngineBridge::Get();
+        UObject* wi = eb.WorldInfo();
+        if (wi && wi == s_earlyWorld && eb.IsLiveObject(wi)) {
+            uint32_t& f = Field<uint32_t>(wi, WorldInfo_Flags790);
+            const bool held = (f & (WorldInfo_bPlayersOnly | WorldInfo_bPlayersOnlyPending)) != 0;
+            if (held) f &= ~(WorldInfo_bPlayersOnly | WorldInfo_bPlayersOnlyPending);
+            Log(held ? "Probe: earlysave: the world was still on players only 3 s after the save: taken off" : "Probe: earlysave: 3 s after the save the world isn't on players only: the game took it off itself");
+        }
+    }
+    if (s_earlyUntilMs <= 0 || now < s_earlyNextMs) return;
+    s_earlyNextMs = now + 100.0;
+    EngineBridge& eb = EngineBridge::Get();
+    const std::string at = std::to_string(static_cast<int>(now - s_earlyStartMs)) + " ms";
+    UObject* save = CurrentSaveGameLE1();
+    Parms::IsAutoSaveComplete c{};
+    if (!s_earlyDone && save && eb.Call(save, "IsAutoSaveComplete", "BioSaveGame", &c) && c.ReturnValue) {
+        s_earlyDone = true;
+        Log("Probe: earlysave: the game calls it complete after " + at + ", m_bLastSaveSuccess " + ((Field<uint32_t>(save, BioSaveGame_Flags) & BioSaveGame_LastSaveSuccess) ? "1" : "0"));
+    }
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    const bool there = GetFileAttributesExW(s_earlyFile.c_str(), GetFileExInfoStandard, &a) && a.nFileSizeLow > 0;
+    if ((there && s_earlyDone) || now > s_earlyUntilMs) {
+        Log("Probe: earlysave: " + std::string(there ? "WRITTEN, " + std::to_string(a.nFileSizeLow) + " bytes" : "NO FILE") + " after " + at +
+            (s_earlyDone ? "" : " (the game never called it complete)") + ", game mode " + std::to_string(eb.CurrentGameMode()) +
+            (there ? "; load it with coopload " + s_earlyCareer + " " + s_earlyCareer + "_AutoSave.pcsav" : ""));
+        s_earlyUntilMs = 0;
+    }
+}
+// v0.21.403 (me1-qa: no recipe gets through ME1's character screen): 'newshep [class name] [origin 1-3] [reputation 1-3]' starts a new test
+// career with a Shepard of one's own, by what that screen ends in (SFXGame.txt BioSFHandler_NewCharacter.StartGameWithCustomCharacter:
+// BioCharacterImporter.InitializePlayerOverrideInfo; StartNewGameEx: the save object's fields, then the map). Sex and custom head are the
+// loaded Shepard's. 'shepsheet' logs what the game holds of Shepard, to compare before a save and after a restart. The user's saves aren't touched.
+static UObject* FaceOfLE1(APawn* p, UObject** attrs, UObject** type, UObject** talents) {
+    EngineBridge& eb = EngineBridge::Get();
+    UObject* beh = (p && eb.IsLiveObject(p) && eb.IsA(p, "BioPawn")) ? Field<UObject*>(p, BioPawn_Behavior) : nullptr;
+    if (!beh || !eb.IsLiveObject(beh) || !eb.IsA(beh, "BioPawnBehavior")) return nullptr;
+    if (attrs) *attrs = Field<UObject*>(beh, EpicBehavior_PawnAttributes);
+    if (type) *type = Field<UObject*>(beh, BioActorBehavior_ActorType);
+    if (talents) *talents = Field<UObject*>(beh, PawnBehavior_Talents);
+    UObject* look = Field<UObject*>(beh, BioActorBehavior_AppearanceType);
+    UObject* face = (look && eb.IsLiveObject(look) && eb.IsA(look, "BioInterface_Appearance")) ? Field<UObject*>(look, Appearance_MorphFace) : nullptr;
+    return (face && eb.IsLiveObject(face) && eb.IsA(face, "BioMorphFace")) ? face : nullptr;
+}
+static void ShepSheetLE1() {
+    EngineBridge& eb = EngineBridge::Get();
+    APawn* p = PortSquad::Get().LocalShepard();
+    if (!p) p = eb.PlayerPawn();
+    if (!p) { Log("Probe: shepsheet: no Shepard here"); return; }
+    UObject *attrs = nullptr, *type = nullptr, *talents = nullptr;
+    UObject* face = FaceOfLE1(p, &attrs, &type, &talents);
+    std::string out = "Probe: shepsheet: " + eb.NameWithNumber(p) + std::string(", ") + ((Field<uint32_t>(p, Pawn_PickupFlags) & Pawn_bIsFemale) ? "female" : "male") +
+                      ", actor type " + (type && eb.IsLiveObject(type) ? eb.Name(type) : std::string("none"));
+    if (attrs && eb.IsLiveObject(attrs) && eb.IsA(attrs, "BioAttributesPawnPlayer"))
+        out += ", origin " + std::to_string(Field<uint8_t>(attrs, PlayerAttributes_Origin)) + ", reputation " + std::to_string(Field<uint8_t>(attrs, PlayerAttributes_Notoriety)) +
+               ", bonus talent " + std::to_string(Field<int32_t>(attrs, PlayerAttributes_BonusID)) + ", face code '" +
+               EngineBridge::FStringToUtf8(Field<FStringRaw>(attrs, PlayerAttributes_FaceCode)) + "'";
+    else out += ", no player attributes";
+    out += ", talents";
+    if (talents && eb.IsLiveObject(talents)) {
+        const auto& arr = Field<TArray<uint8_t>>(talents, TalentContainer_SpecArray);
+        for (int i = 0; arr.Data && i < std::min(arr.Count, 24); ++i) {
+            UObject* t = Field<UObject*>(arr.Data + static_cast<size_t>(i) * TalentSpec_Stride, TalentSpec_Talent);
+            if (t && eb.IsLiveObject(t)) out += " " + std::to_string(Field<int32_t>(t, Talent_ID)) + ":" + std::to_string(Field<int32_t>(t, Talent_Rank));
+        }
+    }
+    if (!face) out += ", no custom head";
+    else {
+        const auto& f = Field<TArray<uint8_t>>(face, MorphFace_Features);
+        uint32_t h = 2166136261u;   // FNV-1a over names and values: FName numbers differ from one start of the game to the next
+        for (int i = 0; f.Data && i < std::min(f.Count, 512); ++i) {
+            uint8_t* e = f.Data + static_cast<size_t>(i) * MorphFeature_Stride;
+            char v[32]; snprintf(v, sizeof v, "=%.3f;", Field<float>(e, 8));
+            for (char c : eb.FNameToString(Field<FNameRaw>(e, 0)) + v) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+        }
+        UObject* hair = Field<UObject*>(face, MorphFace_Hair);
+        char hx[16]; snprintf(hx, sizeof hx, "%08x", h);
+        out += std::string(", custom head ") + eb.Name(face) + ": " + std::to_string(f.Count) + " features, sum " + hx + ", hair " + (hair && eb.IsLiveObject(hair) ? eb.Name(hair) : std::string("none"));
+    }
+    Log(out);
+}
+static void NewShepLE1(const std::string& arg) {
+    EngineBridge& eb = EngineBridge::Get();
+    if (NetManager::Get().IsClient()) { Log("Probe: newshep refused: a client of a co-op session"); return; }   // v0.21.405: a host may, as a player's new game
+    std::string menu = eb.MapName();
+    for (char& c : menu) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool atMenu = menu == "entrymenu";
+    char name[32] = "Vanguard", sex[16] = "";
+    int origin = 2, rep = 3;
+    if (!arg.empty()) sscanf(arg.c_str(), "%31s %d %d %15s", name, &origin, &rep, sex);
+    // the label is a plain name the game looks up when it makes the pawn (the importer's own default: Soldier)
+    static const char* kClasses[] = { "Soldier", "Engineer", "Adept", "Infiltrator", "Sentinel", "Vanguard" };
+    std::string label;
+    for (const char* k : kClasses) if (_stricmp(k, name) == 0) label = k;
+    if (label.empty() || origin < 1 || origin > 3 || rep < 1 || rep > 3) {
+        Log("Probe: newshep [Soldier|Engineer|Adept|Infiltrator|Sentinel|Vanguard] [origin 1-3] [reputation 1-3] [female|male: with the default head]"); return;
+    }
+    UObject* wi = eb.WorldInfo();
+    UObject* save = CurrentSaveGameLE1();
+    // v0.21.405: at the main menu, or with a sex asked for, there is no Shepard to lend a head: the default one
+    APawn* p = (atMenu || sex[0]) ? nullptr : eb.PlayerPawn();
+    Parms::GetCharacterImporter g{};
+    if (!wi || !save || (!p && !atMenu && !sex[0]) || !eb.Call(wi, "GetCharacterImporter", "BioWorldInfo", &g) || !g.ReturnValue || !eb.IsLiveObject(static_cast<UObject*>(g.ReturnValue))) {
+        Log("Probe: newshep refused: " + std::string(!wi ? "no world" : !save ? "no save object here" : (!p && !atMenu && !sex[0]) ? "no Shepard here" : "no character importer here") + (atMenu ? " (at the main menu)" : "") + ": load a career first"); return;
+    }
+    UObject* imp = static_cast<UObject*>(g.ReturnValue);
+    if (p) ShepSheetLE1();   // whose head is lent
+    UObject* attrs = nullptr;
+    UObject* face = FaceOfLE1(p, &attrs, nullptr, nullptr);
+    std::string code;   // the head's own code, as the character screen hands both over
+    if (face && attrs && eb.IsLiveObject(attrs) && eb.IsA(attrs, "BioAttributesPawnPlayer")) code = EngineBridge::FStringToUtf8(Field<FStringRaw>(attrs, PlayerAttributes_FaceCode));
+    static wchar_t s_first[] = L"CoopTest";
+    std::wstring wlabel(label.begin(), label.end()), wcode(code.begin(), code.end());
+    Parms::InitializePlayerOverrideInfo o{};
+    o.Label = { wlabel.data(), static_cast<int32_t>(wlabel.size() + 1), static_cast<int32_t>(wlabel.size() + 1) };   // copied by the game
+    o.gender = p ? ((Field<uint32_t>(p, Pawn_PickupFlags) & Pawn_bIsFemale) ? 1 : 0) : (_stricmp(sex, "female") == 0 ? 1 : 0);
+    o.PlayerName = { s_first, 9, 9 };
+    o.Origin = static_cast<uint8_t>(origin);
+    o.Notoriety = static_cast<uint8_t>(rep);
+    o.Morph = face;
+    o.nBonusTalentID = Field<int32_t>(imp, Importer_StockBonus);
+    o.FaceCode = { wcode.data(), static_cast<int32_t>(wcode.size() + 1), static_cast<int32_t>(wcode.size() + 1) };
+    const bool called = eb.Call(imp, "InitializePlayerOverrideInfo", "BioCharacterImporter", &o);
+    const bool set = called && (Field<uint32_t>(imp, Importer_Flags) & Importer_bOverride);
+    Log("Probe: newshep: class " + label + ", " + (o.gender ? "female" : "male") + ", origin " + std::to_string(origin) + ", reputation " +
+        std::to_string(rep) + ", bonus talent " + std::to_string(o.nBonusTalentID) + ", head " + (face ? eb.Name(face) : std::string("the default one")) + ", face code '" + code + "'" +
+        (set ? ": taken by the game" : called ? ": NOT taken (no map start)" : ": call FAILED (no map start)"));
+    if (!set) return;
+    const double before = s_openUntilMs;
+    OpenMapLE1("BIOA_PRO00");   // its own new CoopTestNN career, as before
+    if (s_openUntilMs == before) { Field<uint32_t>(imp, Importer_Flags) &= ~Importer_bOverride; Log("Probe: newshep: no map start; the new Shepard is dropped again"); return; }
+    Field<int32_t>(save, BioSaveGame_PlaythroughID) = -1;
+    Field<float>(save, BioSaveGame_PlayTime) = 0.0f;
+    Field<float>(save, BioSaveGame_UpdateStart) = 0.0f;
+    Log("Probe: newshep: career " + s_openCareer + ", class " + label);
 }
 static void OpenMapTick(double now) {
     OpenWatchTick(now);
@@ -3458,7 +3738,7 @@ void Stage1Probe::Run(const std::string& line) {
             "cast <tag> <power|any> [target|nearest|none] | plot <id|scan> | keybinds [filter|=key] | v0.16.6: aiinfo <tag> | aipause <tag> | "
             "aiunpause <tag> | aiswap <tag> | airestore <tag> | watchpawn <tag> [s] | v0.16.7: possess <tag> | handback | leader <tag|shepard> | "
             "v0.16.8: goto <nearest|tag|name|path|factory|hub:<filter>> [units] | fight | targetable <tag> on|off | cast ... [order|ai] | invulnerable <tag> on|off | min1 <tag> on|off | unity [pct] | pawnstate <tag|path> | "
-            "v0.19.11: reply <wheel position> [queue|select] | v0.20.0: talentpoints <tag> [n] | v0.20.25: face <tag|name|nearest> [s] | v0.20.26: fire [s|off] | v0.20.33: shepcopy [class|hench|follow [s]|look [fix]|light [reset|share|rebind|reattach|recreate|full]|turn [deg]|remove] | v0.20.35: station <tag|name> [leave 1|2] | v0.20.36: walk <s|off> [speed] [back] | v0.20.38: walk to <tag|name|path|hub:<filter>> [speed] [s] | v0.20.43: animwatch <tag|name|off> [s] | v0.20.46: animtree <tag|name|hostbody|player> | v0.20.48: bodymove [bits] | v0.20.97: animspeed <pawn> [0|1|2] | v0.20.49: gear <pawn> [set <group> <key>] | mods <pawn> [set <group> <slot> <key|none>] | v0.20.58: store [list [filter]|open [filter]|buy <n>|sell <n>] | v0.20.61: cover watch <pawn> [s] | cover set <pawn> <state> <type> <action> [s] | cover off | v0.20.63: cover crouch <pawn> on|off");
+            "v0.19.11: reply <wheel position> [queue|select] | v0.20.0: talentpoints <tag> [n] | v0.20.25: face <tag|name|nearest> [s] | v0.20.26: fire [s|off] | v0.20.33: shepcopy [class|hench|follow [s]|look [fix]|light [reset|share|rebind|reattach|recreate|full]|turn [deg]|remove] | v0.20.35: station <tag|name> [leave 1|2] | v0.20.36: walk <s|off> [speed] [back] | v0.20.38: walk to <tag|name|path|hub:<filter>> [speed] [s] | v0.20.43: animwatch <tag|name|off> [s] | v0.20.46: animtree <tag|name|hostbody|player> | v0.20.48: bodymove [bits] | v0.20.97: animspeed <pawn> [0|1|2] | v0.20.49: gear <pawn> [set <group> <key>|outfit crew/armour] | mods <pawn> [set <group> <slot> <key|none>] | v0.20.58: store [list [filter]|open [filter]|buy <n>|sell <n>] | v0.20.61: cover watch <pawn> [s] | cover set <pawn> <state> <type> <action> [s] | cover off | v0.20.63: cover crouch <pawn> on|off");
     } else if (cmd == "globals") Globals();
     else if (cmd == "quicksave") {   // v0.21.39 (me1-qa 001496: the relay's F5 wrote no save mid-session): BioPlayerController.QuickSave
         const bool ok = EngineBridge::Get().QuickSave();
@@ -3775,10 +4055,14 @@ void Stage1Probe::Run(const std::string& line) {
         eb.StartFuncTrace(s, f == std::string::npos ? "" : filter.substr(f));
     }
     else if (cmd == "saveinfo") SaveInfo();
+    else if (cmd == "newgame") NewGame();
     else if (cmd == "loadrecent") LoadRecent(arg);
     else if (cmd == "saverecords") SaveRecords(arg);
     else if (cmd == "savenew") SaveNewLE1();   // v0.21.182
     else if (cmd == "open") OpenMapLE1(arg);   // v0.21.246
+    else if (cmd == "earlysave") EarlySaveLE1(arg);   // v0.21.402
+    else if (cmd == "newshep") NewShepLE1(arg);   // v0.21.403
+    else if (cmd == "shepsheet") ShepSheetLE1();   // v0.21.403
     else if (cmd == "goto") Goto(arg);
     else if (cmd == "face") Face(arg);
     else if (cmd == "usetarget") UseTargetProbe();   // v0.21.288
@@ -3872,7 +4156,7 @@ void Stage1Probe::Run(const std::string& line) {
         extern int g_le1BodyMoveBits;
         if (!arg.empty()) g_le1BodyMoveBits = std::atoi(arg.c_str());
         Log("Probe: bodymove " + std::to_string(g_le1BodyMoveBits) + " (1 desired max speed, 2 start snapshot, 4 acceleration 1500, "
-            "8 acceleration 0, 16 PHYS_Walking at each move, 32 move start time counted, 64 moving through dips < 300 ms, 128 desired max speed = speed / GroundSpeed, 256 start snapshot = speed, 512 PHYS_None while moving, 2048 log what the tick left, 4096 a copy's DesiredRotation and AI controller yaw = the yaw we set, 8192 a copy's aim direction = the yaw we set, 16384 a copy's CombatTwitches held on idle, 32768 a copy's BlendByAim nodes held on yaw 0)");
+            "8 acceleration 0, 16 PHYS_Walking at each move, 32 move start time counted, 64 moving through dips < 300 ms, 128 desired max speed = speed / GroundSpeed, 256 start snapshot = speed, 512 PHYS_None while moving, 2048 log what the tick left, 4096 a copy's DesiredRotation and AI controller yaw = the yaw we set, 8192 a copy's aim direction = the yaw we set, 16384 a copy's CombatTwitches held on idle, 32768 a copy's BlendByAim nodes held on yaw 0, 131072 start snapshot held at 0, 262144 a copy's switched-off AI turns to the yaw we set)");
     }
     else if (cmd == "touchrun") {   // v0.21.369 (E4266-1): 0 = a replayed touch only tests, as before
         if (!arg.empty()) PortGame::g_le1TouchRun = std::atoi(arg.c_str()) != 0;
@@ -3897,6 +4181,8 @@ void Stage1Probe::Tick() {
     const double now = EngineBridge::NowMs();
     ShepHoldTick(now);   // v0.21.210
     OpenMapTick(now);    // v0.21.246
+    EarlySaveTick(now);  // v0.21.402
+    EarlyClockTick(now); // v0.21.403
     if (m_stormUntilMs > 0) {   // v0.21.32: probe storm
         UObject* pc = eb.PC();
         APawn* me = eb.PlayerPawn();

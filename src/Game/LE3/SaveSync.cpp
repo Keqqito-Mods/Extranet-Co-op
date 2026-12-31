@@ -551,6 +551,10 @@ void SaveSync::HandleSaveChanged(const HostSaveChangedPacket& p) {
             WorldSync::Get().ClearAwaitingMissionSave();
             m_awaitingSave = false;
             Log("SaveSync: host's save for " + why + ": " + what);
+            if (m_client.haveCopy && PlayingCopy(what, waitMap)) {   // v0.21.224 (E4469-1: 12 s out of Earth's intro for the same file)
+                Log("SaveSync: that is the copy we " + std::string(m_loadCheck.active ? "are loading" : "play") + " already; not loading it again");
+                return;
+            }
             FetchAndLoad(career, file, "Host saved for " + why + ".");
             return;
         }
@@ -623,6 +627,15 @@ void SaveSync::LoadHostFile(const std::string& career, const std::string& file, 
     FetchAndLoad(career, file, "The host is at squad selection (" + why + ").");
 }
 
+// v0.21.224 (E4469-1): is this the copy our game runs from (or is loading now)? The caller knows our file equals the announced one; m_playing says
+// it hasn't been written since we loaded it. With a mission awaited we must be on its map too, else its save still has to come.
+bool SaveSync::PlayingCopy(const std::string& what, const std::string& waitMap) {
+    if (m_playing.empty() || !SameNoCase(m_playing, what) || m_leave.pending || m_menuLoad.pending) return false;
+    if (m_loadCheck.active) return true;
+    const std::string& map = EngineBridge::Get().MapName();
+    return !SameNoCase(map, "EntryMenu") && (waitMap.empty() || SameNoCase(map, waitMap));
+}
+
 void SaveSync::LoadNow(const std::string& career, const std::string& file, const std::string& why, int tries) {
     if (!GameState::Get().Settings().autoLoadHostSave.load()) {
         GameState::Get().SetStatus(why + " " + file + " is here: load it from Load Game.");
@@ -642,6 +655,7 @@ void SaveSync::LoadNow(const std::string& career, const std::string& file, const
     if (EngineBridge::Get().LoadSaveFile(LocalCareer(career), file)) {
         GameState::Get().SetStatus(why + " Loading " + file + "...");
         m_loadingFile = file;
+        m_playing = career + "/" + file;   // v0.21.224
         m_loadCheck = LoadCheck{ true, career, file, why, EngineBridge::Get().WorldEpoch(), EngineBridge::NowMs(), tries };
     } else {
         GameState::Get().SetStatus(why + " Could not load " + file + " automatically: use Load Game.");
@@ -819,6 +833,7 @@ void SaveSync::HostRequestSave(const std::string& why) {
     m_menuWaitTold = nullptr;   // v0.15.0
     m_joinHoldChecked = false;  // v0.18.17 (M5.1): the first check of a new request is logged either way
     m_joinHoldNearLogged = false;
+    m_sceneHoldMs = 0;
 }
 
 void SaveSync::HostSaveRequestTick(double now) {
@@ -899,6 +914,8 @@ void SaveSync::HostSaveRequestTick(double now) {
         // v0.18.21 (S3): and the players who follow us after a travel (our last save is on the map we left)
         const bool travel = m_saveWhy.rfind("travel", 0) == 0;
         if (travel || (m_saveWhy.size() > 7 && m_saveWhy.compare(m_saveWhy.size() - 7, 7, " joined") == 0)) {
+            // v0.21.229 (E4496-1): where a just loaded save was made is noted 3 s after the world settles: "not known" until then isn't "elsewhere"
+            if (!m_spotDone) { m_lastSaveAttemptMs = now - 2000.0; return; }
             std::string where;
             const bool elsewhere = LastSaveElsewhere(GetHostSaveInfo(), where);
             // v0.18.20 (WORKLIST_2026-10-26b Q1, 000330: the Liara talk took Shepard from 2945 to 1251 units of the save
@@ -918,6 +935,13 @@ void SaveSync::HostSaveRequestTick(double now) {
         }
         return;
     }
+    // v0.21.229 (E4496-2): the game allows saving in a talk's closing shot, but the story's "done" step comes after it
+    if (CutsceneWatch::Get().HostSceneJustPlayed(now)) {
+        if (m_sceneHoldMs <= 0) { m_sceneHoldMs = now; Log("SaveSync: the save for clients waits until our cutscene is over (" + m_saveWhy + ")"); }
+        if (now - m_sceneHoldMs < 20000.0) { m_lastSaveAttemptMs = now - 2000.0; return; }
+        Log("SaveSync: our cutscene goes on after 20 s; saving for clients now");
+    }
+    m_sceneHoldMs = 0;
     eb.QuickSave();
     m_saveWantedWrite = m_lastWriteTime;                  // wait for the disk watch to see the write
     m_lastSaveAttemptMs = now + 7000.0;                   // ~3 s until it is announced: don't save twice
@@ -1350,6 +1374,7 @@ void SaveSync::HandleSaveResponse(const uint8_t* data, size_t size) {
         return;
     }
 
+    if (SameNoCase(m_playing, career + "/" + file)) m_playing.clear();   // v0.21.224: what we play is an older one now
     Log("SaveSync: wrote host save " + career + "/" + file + " (" + std::to_string(hdr.totalSizeBytes) + " bytes, CRC ok)");
     if (m_client.known && SameNoCase(career, m_client.career) && SameNoCase(file, m_client.file)) m_client.haveCopy = true;
     if (m_loadAfterDownload) {

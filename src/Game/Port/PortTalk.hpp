@@ -43,6 +43,11 @@ public:
     // v0.21.230 (ME1; me1-qa 002720): the conversation the host's state names (client): our copy of it plays when resRef matches
     bool HostTalkIs(int32_t resRef) const { return resRef != 0 && m_state.active && m_state.conversationResRef == resRef; }
     bool HostTalkActive() const { return m_state.active != 0; }   // v0.21.289 (client)
+    std::string PrimeStartLE2(void* startConversationOp, double now);   // v0.21.308 (ME2, client)
+    // v0.21.414 (E4627-1; ME2 v0.21.316): client: does our copy of the host's running talk run here; the host's place in it now; is our copy short of that place?
+    bool TalkCopyRuns();
+    int64_t HostTalkPlace() const { return m_trailBase + static_cast<int64_t>(m_hostTrail.size()) - 1; }
+    bool CopyShortOf(int64_t place);
     double HostTalkForMs(double now) const { return m_state.active && m_hostTalkSinceMs > 0 ? now - m_hostTalkSinceMs : -1.0; }   // v0.21.306 (client)
     // v0.21.289 (ME1, DECISIONS bc8cb9c4): host: our picks in the running talk `resRef` sent again to one player whose copy starts
     // late (PortScenes::HostLiveTalkTick); returns how many
@@ -121,6 +126,11 @@ private:
     // v0.19.68b (ME2; ME3 v0.18.8 R2 / v0.18.22 S7 / v0.18.34 H7 back-port): the host's path through its conversation (one entry per
     // state change) and our catch-up when our copy of the talk runs 3 or more of its lines behind
     std::vector<int32_t> m_hostTrail;
+    // v0.21.414 (ME2 v0.21.316): places in the host's trail counted over all its talks (m_trailBase + the index), and the one our copy has reached
+    int64_t m_trailBase = 0, m_copyAt = -1;
+    void* m_copyConv = nullptr;
+    int32_t m_copyEntry = -1;
+    bool m_copyFound = false;
     int32_t m_trailResRef = 0;
     void EndStaleCopyTick(double now);       // v0.19.134
     bool OwnTalkHere(double now);            // ME1 v0.21.6: a hub conversation of ours the host isn't in (our own picks)
@@ -167,6 +177,7 @@ private:
     UObject* m_staleSkipConv = nullptr;   // v0.21.180 (ME2): the stale copy SkipNode was tried on, and how often
     int m_staleSkips = 0;
     UObject* m_catchConv = nullptr;
+    int32_t m_catchEntry = -1;   // ME1 v0.21.397: the line of ours m_catchSkips counts for
     int m_catchSkips = 0;
     double m_catchNextMs = 0, m_catchSinceMs = 0;
     bool m_catchLongLogged = false;
@@ -181,6 +192,10 @@ private:
     bool m_cmpChecked = false;
     std::string m_cmpSpeaker;
     int m_cmpLogs = 0;
+#if ME_GAME == 1
+    struct EarlyLine { int32_t resRef = 0, entry = -1; std::string speaker; double sinceMs = 0; };
+    std::vector<EarlyLine> m_cmpEarly;   // v0.21.406: lines of ours that ended within 4 s: judged once the host has had those 4 s
+#endif
     int32_t m_voteResRef = 0, m_voteEntry = -1;
     double m_voteStartMs = 0;
     uint8_t m_voteWaitMask = 0;      // host, v0.21.280: the vote is open and has no votes: the players in the scene (bit = slot)

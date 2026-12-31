@@ -17,6 +17,7 @@
 #include "GameState.hpp"
 #include "ShieldLayers.hpp"
 #include "SquadManager.hpp"
+#include "WalkBodies.hpp"
 #include "WorldSync.hpp"
 
 namespace ME3Coop {
@@ -171,6 +172,14 @@ uint32_t CombatSync::NetIdOf(APawn* pawn) {
     return id;
 }
 
+void CombatSync::ProbeCopyWatch(const std::string& args) {
+    const int sec = std::max(1, std::min(atoi(args.c_str()) > 0 ? atoi(args.c_str()) : 30, 600));
+    m_copyWatchUntilMs = EngineBridge::NowMs() + sec * 1000.0;
+    m_copyWatchLines = 0;
+    m_copyWatch.clear();
+    Log("CombatSync: copywatch for " + std::to_string(sec) + " s: our copies' health and shields at every change");
+}
+
 void CombatSync::ToggleIdLog() {
     m_idLog = !m_idLog;
     Log(std::string("CombatSync: enemy id log ") + (m_idLog ? "on (one line per new enemy)" : "off"));
@@ -284,6 +293,52 @@ bool CombatSync::DamageLogDue(uint32_t id) {
     return true;
 }
 
+// v0.21.272 (E659-1): what the game's own target choice asks about an enemy (SFXPowerCustomActionBase.ChooseTargetForPlayer)
+static void LogAimedEnemy(EngineBridge& eb, APawn* caster, APawn* enemy, const char* when) {
+    static int s_logs = 0;
+    UObject* pc = eb.PC();
+    if (!caster || !enemy || !pc || !eb.IsLiveObject(enemy) || s_logs >= 80) return;
+    ++s_logs;
+    auto team = [&](UObject* o) { uint8_t t[4] = { 254, 0, 0, 0 }; return o && eb.Call(o, "GetTeamNum", "Actor", t) ? static_cast<int>(t[0]) : -1; };
+    auto ask = [&](UObject* o, const char* fn, const char* cls, void* about) {
+        Parms::AskAboutActor a{ about, 0u };
+        return std::string(!eb.Call(o, fn, cls, &a) ? "FAILED" : a.ReturnValue ? "yes" : "no");
+    };
+    auto control = [&](APawn* p) {
+        UObject* c = eb.ControllerOf(p);
+        if (!c || !eb.IsLiveObject(c)) return std::string("no controller");
+        UObject* pri = Field<UObject*>(c, Controller_PlayerReplicationInfo);
+        return eb.NameWithNumber(c) + (pri && eb.IsLiveObject(pri) ? "" : " without a PRI");
+    };
+    std::string flags = "none";
+    auto& modules = Field<TArray<UObject*>>(enemy, Actor_Modules);
+    for (int i = 0; modules.Data && i < std::min(modules.Count, 64); ++i)
+        if (modules.Data[i] && eb.IsA(modules.Data[i], "SFXSelectionModule")) flags = std::to_string(Field<uint32_t>(modules.Data[i], SelectionModule_Flags) & 3u);
+    Log(std::string("CombatSync: aimed enemy (") + when + "): " + eb.NameWithNumber(enemy) + " team " + std::to_string(team(enemy)) + " (" + control(enemy) + "), caster " +
+        eb.NameWithNumber(caster) + " team " + std::to_string(team(caster)) + " (" + control(caster) + "); hostile " + ask(enemy, "IsHostile", "Pawn", caster) +
+        ", valid target " + ask(enemy, "IsValidTargetFor", "Pawn", pc) + ", combat targetable " + ask(pc, "IsCombatTargetable", "BioPlayerController", enemy) +
+        ", target flags " + flags + " (1 any, 2 combat)");
+}
+
+// v0.21.274 (E659-1, me3-qa 004663): client: a copy of an enemy hostile to the host's Shepard that has no team here (one we spawned joined no squad of
+// the level's) gets the enemies' team, so the game counts it as hostile too. A copy with a team keeps it
+void CombatSync::CopyTeam(uint32_t id, APawn* pawn, RemoteEnemy& r, double now) {
+    if (!r.hostile || r.dead || now < r.teamNextMs) return;
+    r.teamNextMs = now + 1000.0;
+    EngineBridge& eb = EngineBridge::Get();
+    uint8_t t[4] = { 254, 0, 0, 0 };
+    if (!eb.Call(pawn, "GetTeamNum", "Actor", t) || t[0] != 255) return;
+    UObject* c = eb.ControllerOf(pawn);
+    if (!c || !eb.IsLiveObject(c) || !eb.IsA(c, "AIController") || eb.IsA(c, "SFXAI_Henchman")) return;
+    Parms::SetTeam st{ 1 };
+    const bool called = eb.Call(c, "SetTeam", "AIController", &st);
+    uint8_t after[4] = { 254, 0, 0, 0 };
+    eb.Call(pawn, "GetTeamNum", "Actor", after);
+    static int s_logs = 0;
+    if (s_logs++ < 60) Log("CombatSync: our " + eb.NameWithNumber(pawn) + " (host enemy " + std::to_string(id) + ") had no team here, the host's is hostile: team " +
+                           std::to_string(static_cast<int>(after[0])) + (!called ? " (SetTeam FAILED)" : after[0] != 1 ? " (not taken)" : ""));
+}
+
 // v0.18.0 (P3.2, census "only ours (hidden) 1-2": outlines and health bars of enemies that aren't there): a hidden orphan
 // can't be targeted either. The pawn's SFXSelectionModule keeps the flags; the old ones come back when it is shown.
 void CombatSync::SetTargetableHere(APawn* pawn, bool on) {
@@ -330,7 +385,7 @@ std::unordered_map<uint32_t, APawn*> CombatSync::BuildLocalIndex() {
     std::unordered_map<uint32_t, APawn*> out;
     std::unordered_map<APawn*, uint32_t> keep;
     for (APawn* p : EngineBridge::Get().CollectPawns()) {
-        if (!IsAuthorityPawn(p)) continue;
+        if (!IsAuthorityPawn(p) || WalkBodies::Get().IsBody(p)) continue;   // v0.21.251: the Shepard copy in London's forward base
         uint32_t id = NetIdOf(p);
         keep.emplace(p, id);
         out.emplace(id, p);
@@ -732,6 +787,10 @@ void CombatSync::SendSnapshot(double now) {
         if (Field<uint8_t>(pawn, Actor_Physics) == Physics_RigidBody) e.flags |= EnemyFlags::Ragdoll;   // v0.7.0 item 20
         if (Field<uint32_t>(pawn, Actor_Flags25C) & Actor_bHidden) e.flags |= EnemyFlags::Hidden;       // v0.21.139 (003650)
         if (Field<uint32_t>(pawn, Pawn_Flags574) & Pawn_bIsCrouched) e.flags |= kEnemyCrouched;         // v0.21.212 (004408)
+        if (APawn* shepard = eb.PlayerPawn(); shepard && !(e.flags & EnemyFlags::Dead)) {                // v0.21.274 (E659-1)
+            Parms::AskAboutActor ask{ shepard, 0u };
+            if (eb.Call(pawn, "IsHostile", "Pawn", &ask) && ask.ReturnValue) e.flags |= EnemyFlags::Hostile;
+        }
         WatchHostHidden(id, pawn, (e.flags & EnemyFlags::Hidden) && !(e.flags & EnemyFlags::Dead));     // v0.21.152
         entries.push_back(e);
     }
@@ -981,6 +1040,7 @@ void CombatSync::HandlePowerRequest(uint8_t slot, const PowerCastRequestPacket& 
         auto it = index.find(p.targetNetID);
         if (it != index.end() && !eb.IsDead(it->second)) target = it->second;
     }
+    if (target) LogAimedEnemy(eb, comp, target, "a player's cast, here on the host");   // v0.21.272
 
     const int32_t triggerBefore = eb.IsA(comp, "BioPawn") ? Field<int32_t>(reinterpret_cast<const uint8_t*>(comp) + BioPawn_ReplicatedCustomActionInfo, RCA_TriggerCounter) : 0;
     // v0.18.6 (WORKLIST_2026-10-21 T7.1, D18: the host never saw a client's cast; the squad order made its puppet copy
@@ -1092,12 +1152,20 @@ void CombatSync::HandleSnapshot(const uint8_t* data, size_t size) {
         const bool newer = (e.flags & (EnemyFlags::Dead | EnemyFlags::Ragdoll | EnemyFlags::Hidden)) ? r.interp.Push(s, now)
                                                                                                     : r.interp.PushMeasured(s, now, m_c1);
         if (!newer) continue;   // v0.21.198: a message overtaken by a newer one no longer puts its old health and dead mark back
+        // v0.21.273 (F2-14): the host's fall pays off what we reported, oldest first
+        float fellH = r.health >= 0 && e.health >= 0 ? r.health - e.health : 0.0f, fellS = r.shields >= 0 && e.shields >= 0 ? r.shields - e.shields : 0.0f;
+        for (auto& o : r.owed) {
+            const float ph = std::clamp(fellH, 0.0f, o.health), ps = std::clamp(fellS, 0.0f, o.shields);
+            o.health -= ph; fellH -= ph;
+            o.shields -= ps; fellS -= ps;
+        }
         r.health = e.health; r.healthMax = e.healthMax;
         r.shields = e.shields; r.shieldsMax = e.shieldsMax;
         r.dead = (e.flags & EnemyFlags::Dead) != 0;
         r.ragdoll = (e.flags & EnemyFlags::Ragdoll) != 0;
         r.hidden = (e.flags & EnemyFlags::Hidden) != 0;   // v0.21.139
         r.crouched = (e.flags & kEnemyCrouched) != 0;     // v0.21.212
+        r.hostile = (e.flags & EnemyFlags::Hostile) != 0; // v0.21.274
         r.lastSnapshotSeq = h.sequence;
         r.lastSeenMs = now;
     }
@@ -1138,6 +1206,21 @@ void CombatSync::ClientTick(double now) {
         if (m_hudOurs) ClearHudTarget("enemies are not mirrored now");
         return;
     }
+    if (now < m_copyWatchUntilMs)                    // v0.21.275 (F2-14)
+        for (auto& kv : local) {
+            auto it = m_remote.find(kv.first);
+            if (it == m_remote.end() || !it->second.hostile || !kv.second || !eb.IsLiveObject(kv.second)) continue;
+            const float hp = eb.GetHealth(kv.second), sh = eb.GetShields(kv.second);
+            auto was = m_copyWatch.find(kv.first);
+            if (was != m_copyWatch.end() && std::fabs(was->second.first - hp) < 0.5f && std::fabs(was->second.second - sh) < 0.5f) continue;
+            if (m_copyWatchLines++ < 600) {
+                char b[200];
+                snprintf(b, sizeof(b), "copywatch %08X health %.0f shields %.0f (the host's %.0f / %.0f%s)%s", kv.first, hp, sh, it->second.health, it->second.shields,
+                         it->second.dead ? ", dead" : "", was != m_copyWatch.end() && (hp > was->second.first + 0.5f || sh > was->second.second + 0.5f) ? " UP" : "");
+                Log(b);
+            }
+            m_copyWatch[kv.first] = { hp, sh };
+        }
 
     // Drop host entries we have not heard about for a while (destroyed on the host).
     for (auto it = m_remote.begin(); it != m_remote.end();) {
@@ -1304,6 +1387,7 @@ void CombatSync::ClientTick(double now) {
         } else r.refusedSinceMs = 0;
 
         if (r.health >= 0 && !friendly && !pet) PlayHostHit(pawn, r, now);   // v0.18.8b (22c C1)
+        if (!friendly && !pet) CopyTeam(id, pawn, r, now);   // v0.21.274 (E659-1)
         if (reconcile && r.health >= 0) {
             const float h = eb.GetHealth(pawn);
             const float sh = eb.GetShields(pawn);
@@ -1322,6 +1406,7 @@ void CombatSync::ClientTick(double now) {
                     if (!HoldReport(id, pawn, rep, now)) {      // v0.7.0 item 20: our power's damage comes from the host's cast
                         NetManager::Get().SendToHost(CH_COMBAT, rep, true);
                         ++m_stats.reportsSent;
+                        if (r.owed.size() < 64) r.owed.push_back({ now, rep.healthDamage, rep.shieldDamage });   // v0.21.273 (F2-14)
                         m_hitMs[id] = now;                        // v0.18.10 (B2): the target bar lingers after a hit
                         const bool standIn = EnemyCensus::Get().StandInFor(id) == pawn;   // v0.18.4 (S8, X14): always logged
                         static int s_lethalLogs = 0;
@@ -1339,23 +1424,41 @@ void CombatSync::ClientTick(double now) {
             // Snap to the host's numbers (shield regen, other players' damage, etc.).
             // v0.21.182 (E4194-1; ME2's v0.21.234): a live enemy the host has below 2 is kept at 2 here, so the next hit shows as a drop
             // to our floor and goes out as lethal, whoever took it down that far. The host decides.
-            const bool room = !friendly && !pet && r.health > 0.01f && r.health < kHitRoom;
-            const float targetH = room ? kHitRoom : std::max(1.0f, r.health);
+            // v0.21.273 (F2-14; ME1's G6, ME2's v0.21.282): less what we reported and the host's numbers don't show yet. The host refused it: back
+            // after the round trip and a margin
+            const double owedMs = std::clamp(NetManager::Get().RoundTripMs() + 250.0, 300.0, 700.0);
+            float hostH = r.health, hostS = r.shields;
+            for (const auto& o : r.owed) {
+                static int s_backLogs = 0;
+                if (now - o.ms <= owedMs || o.health + o.shields <= 1.0f || s_backLogs >= 40) continue;
+                ++s_backLogs;
+                char line[200];
+                snprintf(line, sizeof(line), " (host enemy %u): %.1f health %.1f shields of our hits never showed in the host's numbers (%.1f / %.1f): given back",
+                         id, o.health, o.shields, r.health, r.shields);
+                Log("CombatSync: " + eb.NameWithNumber(pawn) + line);
+            }
+            r.owed.erase(std::remove_if(r.owed.begin(), r.owed.end(), [&](const RemoteEnemy::Owed& o) {
+                return now - o.ms > owedMs || (o.health <= kDamageEpsilon && o.shields <= kDamageEpsilon); }), r.owed.end());
+            for (const auto& o : r.owed) { hostH -= o.health; hostS -= o.shields; }
+            hostH = std::max(hostH, std::min(r.health, 1.0f));
+            if (r.shields >= 0) hostS = std::max(hostS, 0.0f);
+            const bool room = !friendly && !pet && r.health > 0.01f && hostH < kHitRoom;
+            const float targetH = room ? kHitRoom : std::max(1.0f, hostH);
             if (h < 0 || std::fabs(h - targetH) > (room ? 0.01f : kDamageEpsilon)) {
                 eb.SetHealth(pawn, targetH);
                 static int s_roomLogs = 0;
-                if (room && s_roomLogs < 60 && ++s_roomLogs) {
+                if (room && r.health < kHitRoom && s_roomLogs < 60 && ++s_roomLogs) {
                     char line[200];
                     snprintf(line, sizeof(line), "CombatSync: %s (host enemy %u) has %.2f health on the host: our copy is kept at %.2f, so our next hit counts",
                              eb.NameWithNumber(pawn).c_str(), id, r.health, eb.GetHealth(pawn));
                     Log(line);
                 }
             }
-            if (r.shields >= 0 && (sh < 0 || std::fabs(sh - r.shields) > kDamageEpsilon)) {
-                eb.SetShields(pawn, r.shields);
+            if (r.shields >= 0 && (sh < 0 || std::fabs(sh - hostS) > kDamageEpsilon)) {
+                eb.SetShields(pawn, hostS);
                 // v0.21.177 (E4078-1, me3-qa 004078: "-205 shields" with nobody shooting): a copy that is refilling and is lifted past its
                 // refill mark is cut back to the mark by its own next tick, which read as our hit. Its refill waits its delay again
-                if (r.shields > sh + kDamageEpsilon) {
+                if (hostS > sh + kDamageEpsilon) {
                     for (UObject* shield : ShieldLayers(eb, pawn)) {
                         const float share = Field<float>(shield, Shield_MaxEnemyRecharge);
                         if (share <= 0.0f || Field<float>(shield, Shield_CurrentShields) <= share * Field<float>(shield, Shield_MaxShieldsValue)) continue;
@@ -1369,7 +1472,7 @@ void CombatSync::ClientTick(double now) {
             // as our damage on the next check. The baseline is what the copy really has after the snap.
             const float hNow = eb.GetHealth(pawn), sNow = eb.GetShields(pawn);
             r.appliedHealth = hNow >= 0 ? hNow : targetH;
-            r.appliedShields = sNow >= 0 ? sNow : std::max(0.0f, r.shields);
+            r.appliedShields = sNow >= 0 ? sNow : std::max(0.0f, hostS);
             r.haveApplied = true;
         }
     }
@@ -1487,6 +1590,7 @@ bool CombatSync::CastOwnPower(const FNameRaw& power, const std::string& label, c
     Parms::NoParms np{};
     if (called) eb.Call(pc, "ApplyTacticalOrders", "BioPlayerController", &np);
     const bool ok = called && o.ReturnValue != 0;
+    if (o.pDesiredTarget) LogAimedEnemy(eb, me, static_cast<APawn*>(o.pDesiredTarget), "our cast");   // v0.21.272
     m_lastPowerResult = label + (ok ? ": cast" : ": refused (cooldown or no target)") + (o.pDesiredTarget ? " at " + eb.NameWithNumber(static_cast<APawn*>(o.pDesiredTarget)) : std::string(""));
     Log(std::string("CombatSync: ") + why + " " + m_lastPowerResult);
     if (ok && powerObj) {   // reported once custom action 132 runs it, or as "not started" (CastStartCheck)
@@ -1696,7 +1800,7 @@ void CombatSync::PowerCastWatch(double now) {
     // m_vLocationToAimAt before custom action 132 starts (dump SFXGame.txt), so they hold this cast's aim now.
     UObject* ownTarget = nullptr;
     FVector ownAim;
-    bool hasOwnAim = false;
+    bool hasOwnAim = false, instant = false;
     {
         auto& cas = Field<TArray<UObject*>>(me, BioPawn_PowerCustomActions);
         UObject* ca = cas.Data && castId < cas.Count ? cas.Data[castId] : nullptr;
@@ -1704,6 +1808,7 @@ void CombatSync::PowerCastWatch(double now) {
             ownTarget = Field<UObject*>(ca, PowerAction_TargetToAimAt);
             ownAim = Field<FVector>(ca, PowerAction_LocationToAimAt);
             hasOwnAim = ownAim.X != 0.0f || ownAim.Y != 0.0f || ownAim.Z != 0.0f;
+            instant = Field<uint8_t>(ca, eb.IsA(me, "SFXPawn_Henchman") ? PowerAction_HenchmanPowerType : PowerAction_PowerType) == PowerType_Instant;   // v0.21.272
         }
     }
     auto usable = [&](UObject* t) {
@@ -1726,6 +1831,18 @@ void CombatSync::PowerCastWatch(double now) {
     } else if (hasOwnAim) {
         at = ownAim;
         aimFrom = "the cast's own aim point";
+        // v0.21.272 (E659-1): an instant power hits its target only, and the game gave ours none although it went off at an enemy: the host
+        // gets that enemy. A wall between leaves the aim point on the wall
+        if (instant) {
+            float best = 90.0f;
+            for (auto& [id, pawn] : BuildLocalIndex()) {
+                auto rit = m_remote.find(id);
+                if (rit == m_remote.end() || rit->second.dead || m_hidden.count(pawn) || IsFriendly(pawn) || !usable(pawn) || eb.IsDead(pawn)) continue;
+                const FVector to = eb.Location(pawn) - ownAim;
+                const float flat = std::sqrt(to.X * to.X + to.Y * to.Y);
+                if (flat < best && std::fabs(to.Z) < 130.0f) { best = flat; target = id; aimFrom = "the enemy where the cast went off; the game gave it no target"; }
+            }
+        }
     } else {
         target = PickTargetUnderCrosshair(at);
     }
@@ -1771,6 +1888,18 @@ std::vector<CombatSync::UnmatchedHostEnemy> CombatSync::UnmatchedHostEnemies(dou
         u.sinceMs = r.unmatchedSince;
         if (const TransformSample* n = r.interp.Newest()) { u.pos = FVector(n->pos[0], n->pos[1], n->pos[2]); u.yaw = n->yaw; }
         out.push_back(u);
+    }
+    return out;
+}
+
+std::vector<FVector> CombatSync::LivingHostiles() {
+    std::vector<FVector> out;
+    EngineBridge& eb = EngineBridge::Get();
+    const double now = EngineBridge::NowMs();
+    for (const auto& kv : BuildLocalIndex()) {
+        auto it = m_remote.find(kv.first);
+        if (it == m_remote.end() || !it->second.hostile || it->second.dead || it->second.hidden || now - it->second.lastSeenMs > 1500.0) continue;
+        if (kv.second && eb.IsLiveObject(kv.second)) out.push_back(eb.Location(kv.second));
     }
     return out;
 }

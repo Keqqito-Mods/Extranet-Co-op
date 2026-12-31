@@ -27,6 +27,7 @@
 #include "Network/NetManager.hpp"
 #include "PortHelm.hpp"
 #include "PortKismet.hpp"
+#include "PortSave.hpp"
 #include "Util/Validation.hpp"
 #include "Network/PacketDefs.hpp"
 #include "PortGame.hpp"
@@ -942,6 +943,8 @@ bool OnActivated(void* op, void* cls) {
         else { s_ownMsgRef = Field<int32_t>(o0, ShowMessage_SrText); s_ownMsgMs = EngineBridge::NowMs(); }
         return true;
     }
+    if (net.IsHost() && cls == g_areaClass.load(std::memory_order_relaxed))   // v0.21.424
+        PortSave::Get().OnAreaTransition(EngineBridge::Get().FNameToString(Field<FNameRaw>(o0, AreaTransition_AreaName)));
     if (!net.IsClient()) return true;
     UObject* o = static_cast<UObject*>(op);
     if (cls == g_areaClass.load(std::memory_order_relaxed)) {

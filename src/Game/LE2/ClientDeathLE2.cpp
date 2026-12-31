@@ -391,6 +391,87 @@ void FloorWaitTick(double now) {
         (gone ? "it is in a scene or no longer ours" : floor ? "there is a floor under it" : "still NO floor under it"));
     w.pawn = nullptr;
 }
+// v0.21.340 (E4724-1, RUNT 004724, 004728, RUNT2 000381): on the Normandy our game let the deck go under a squadmate we had just taken back after a
+// talk or the attack; the deck came again 1-2 s later, and he had fallen 270 units, to where nothing leads out. For 10 s after we take him (.337 fell after 2.4 to 3.4 s, RUNT 004733): falling with
+// no floor within 200 units, he goes back to where he last stood and is held still, the levels that were shown here are asked for again, and he walks
+// once there is a floor, or after 6 s at the latest. Once for each time we take him.
+struct HandBack {
+    APawn* pawn = nullptr;
+    uint64_t epoch = 0;
+    double takenMs = 0, heldMs = 0, askMs = 0, listMs = 0;
+    bool done = true;
+    FVector stood{};
+    std::vector<std::string> shown;   // here before we took him, and as we did
+};
+HandBack s_back;
+bool FloorNear(APawn* p) {
+    EngineBridge& eb = EngineBridge::Get();
+    const FVector at = eb.Location(p);
+    Parms::ActorTrace t{};
+    t.TraceStart = { at.X, at.Y, at.Z + 40.0f };
+    t.TraceEnd = { at.X, at.Y, at.Z - 200.0f };
+    UObject* pc = eb.PC();
+    return !pc || !eb.Call(pc, "Trace", "Actor", &t) || t.ReturnValue;   // no answer: not our case
+}
+void HandBackTick(double now) {
+    EngineBridge& eb = EngineBridge::Get();
+    HandBack& b = s_back;
+    if (b.epoch != eb.WorldEpoch()) { b = HandBack{}; b.epoch = eb.WorldEpoch(); }
+    if (!eb.InGame() || eb.InMission() || !eb.WorldSettled()) { b.pawn = nullptr; b.done = true; b.heldMs = 0; return; }
+    APawn* me = PortSquad::Get().PossessedPawn();
+    if (!me) {
+        if (b.heldMs > 0) Log("ClientDeathLE2: the squadmate we held for its floor is no longer ours");
+        b.pawn = nullptr; b.done = true; b.heldMs = 0;
+        if (now - b.listMs > 250.0) { b.listMs = now; b.shown = PortWorld::Get().VisibleLevelList(); }
+        return;
+    }
+    if (me != b.pawn) {
+        b.pawn = me; b.takenMs = now; b.heldMs = 0; b.askMs = 0; b.done = false;
+        b.stood = eb.Location(me);
+        for (const std::string& l : PortWorld::Get().VisibleLevelList())
+            if (std::find(b.shown.begin(), b.shown.end(), l) == b.shown.end()) b.shown.push_back(l);
+    }
+    if (b.done) return;
+    const int mode = static_cast<int>(eb.CurrentGameMode());
+    const bool gone = !eb.IsLiveObject(me) || eb.IsPendingKill(me) || eb.PlayerPawn() != me || eb.IsDownOrDead(me) ||
+                      PortGame::IsCinematicMode(mode) || PortGame::IsConversationMode(mode);
+    if (b.heldMs <= 0) {
+        if (gone || now - b.takenMs > 10000.0) { b.done = true; return; }
+        const uint8_t ph = Field<uint8_t>(me, Actor_Physics);
+        if (ph == Physics_Walking) { b.stood = eb.Location(me); return; }
+        if (ph != Parms::PHYS_Falling || FloorNear(me)) return;
+        b.heldMs = now;
+        const float fell = b.stood.Z - eb.Location(me).Z;
+        Parms::SetLocation sl{ { b.stood.X, b.stood.Y, b.stood.Z }, 0 };
+        eb.Call(me, "SetLocation", "Actor", &sl);
+        Log("ClientDeathLE2: the floor went under our " + Nm(me) + " " + std::to_string(static_cast<int>(now - b.takenMs)) + " ms after we took it back, " +
+            std::to_string(static_cast<int>(fell)) + " units down: back where it stood: " + (sl.ReturnValue ? "OK" : "SetLocation refused") + "; held until there is a floor");
+    }
+    const bool floor = !gone && FloorNear(me), late = now - b.heldMs > 6000.0;
+    if (!gone && !floor && !late) {
+        if (Field<uint8_t>(me, Actor_Physics) != Physics_None) {
+            Parms::SetPhysics none{ Physics_None, {} };
+            eb.Call(me, "SetPhysics", "Actor", &none);
+        }
+        Field<FVector>(me, Actor_Velocity) = FVector(0, 0, 0);
+        if (now - b.askMs > 1000.0) {
+            b.askMs = now;
+            const std::vector<std::string> vis = PortWorld::Get().VisibleLevelList();
+            for (const std::string& l : b.shown)
+                if ((_strnicmp(l.c_str(), "BioA_Nor", 8) == 0 || _strnicmp(l.c_str(), "BioD_Nor", 8) == 0) && std::find(vis.begin(), vis.end(), l) == vis.end())
+                    PortSquad::Get().ShowLevel(l, "the floor went under our squadmate as we took it back", now);
+        }
+        return;
+    }
+    if (!eb.IsPendingKill(me) && Field<uint8_t>(me, Actor_Physics) == Physics_None) {
+        Parms::SetPhysics walk{ Physics_Walking, {} };
+        eb.Call(me, "SetPhysics", "Actor", &walk);
+    }
+    Log("ClientDeathLE2: our " + Nm(me) + " walks again after " + std::to_string(static_cast<int>(now - b.heldMs)) + " ms: " +
+        (gone ? "it is in a scene or no longer ours" : floor ? "there is a floor under it" : "FINDING: still NO floor under it"));
+    b.done = true;
+    b.heldMs = 0;
+}
 // v0.21.220: which levels stop or start being shown here within 5 s of a scene, to the frame
 void SceneLevelsLog(double now, double sceneMs) {
     static std::vector<std::string> s_shown;
@@ -461,6 +542,7 @@ void Tick() {
     if (eb.MapName() != s_map) { s_map = eb.MapName(); s_last = nullptr; s_arm = nullptr; Reset(); }
     if (!net.IsClient() || !net.IsHandshaken() || !eb.WorldInfo()) { if (s_dead) Reset(); return; }   // not InGame(): a dead pawn may leave us none
     const double now = EngineBridge::NowMs();
+    if (!s_dead) HandBackTick(now);        // v0.21.340
     if (!s_dead) AfterOwnSceneTick(now);   // v0.21.213
     {   // v0.21.63 (me2-qa 002156: after the launch the client's possessed Garrus held no weapon, with a rifle, a sniper rifle and the
         // NukeLauncher in its inventory): a possessed squadmate on foot, alive, outside scenes, empty-handed for 3 s takes its first weapon

@@ -227,6 +227,14 @@ void PortReact::OnCopyHit(APawn* pawn, const Before& before, const void* parms) 
 #else
     const bool killedHere = false, atFloor = false;
 #endif
+#if ME_GAME == 1
+    if (dropped && !killedHere && !atFloor && !squad && h >= 0 && rs && rs->hitDamage && parms && id && pc.IsAuthorityPawn(pawn) && !pc.ReportsHeld()) {
+        float dmg = 0.0f;   // v0.21.388 (F74-1): our own hit: what it left counts, not what the copy has healed to when it is measured
+        UObject* by = nullptr;
+        APawn* ours = sq.PossessedPawn();
+        if (rs->hitDamage(parms, dmg, by) && by && (by == eb.PC() || (ours && (by == ours || eb.ControllerOf(ours) == by)))) pc.NoteHitLow(pawn, id, h);
+    }
+#endif
     if ((!dropped || killedHere || atFloor) && !squad && rs && rs->hitDamage && parms && id && pc.IsAuthorityPawn(pawn) && !pc.ReportsHeld()) {
         float dmg = 0.0f;
         UObject* inst = nullptr;

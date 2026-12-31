@@ -18,6 +18,7 @@ namespace Sdk {
 
 // --- Global RVAs (SdkInitializer.h) -----------------------------------------------
 constexpr uintptr_t RVA_GNames   = 0x17B33D0;
+constexpr uintptr_t RVA_FNameFromText = 0x8B6B0;   // v0.21.276: FName::FName(const wchar_t*, EFindName, split the number)
 constexpr uintptr_t RVA_GObjects = 0x1887E40;
 constexpr int VTable_ProcessEvent = 70;            // virtual offset 0x230
 
@@ -45,6 +46,11 @@ constexpr size_t Actor_Rotation     = 0x0114;
 constexpr size_t Actor_RotationRate = 0x0174;      // FRotator (Engine_classes.h AActor; v0.7.1 possessed squadmate turn speed)
 constexpr size_t Vehicle_Driver = 0x05B4;            // APawn* (Engine_classes.h AVehicle; v0.18.79 vehicle watch)
 constexpr size_t Pawn_DesiredRotation = 0x0344;     // FRotator (Engine_classes.h APawn; v0.8.1 yaw follow)
+// v0.21.269: Engine_classes.h AController.FocalPosition 0x02D8 (Engine_structs.h FBasedPosition: Position first, Base at +0x30), Focus 0x03E4
+constexpr size_t Controller_FocalPosition = 0x02D8;
+constexpr size_t Controller_FocalBase = 0x0308;      // AActor*
+constexpr size_t Controller_Focus = 0x03E4;          // AActor*
+static_assert(Controller_FocalBase == Controller_FocalPosition + 0x30, "FBasedPosition.Base");
 constexpr size_t BioPawn_CoverType = 0x0E26;        // byte ECoverType, 0 = not in cover (v0.8.1)
 constexpr size_t BioPawn_CoverAction = 0x0E27;      // byte ECoverAction (v0.10.0): 3/4 lean, 5 pop-up
 constexpr uint8_t CoverType_Standing = 1, CoverType_MidLevel = 2;
@@ -152,6 +158,8 @@ constexpr size_t SFXWeapon_Flags3BC = 0x03BC;
 // TakeDamage (impact effects still play). A replayed shot (FlashLocationUpdated with bViaReplication) reaches it through
 // CalcRemoteImpactEffects -> ProcessInstantHit, and in a standalone game that hit is authoritative.
 constexpr size_t SFXWeapon_Flags10B4 = 0x10B4;
+constexpr size_t Weapon_Mesh = 0x0380;                     // v0.21.230: UMeshComponent* (Engine_classes.h AWeapon)
+static_assert(Weapon_Mesh < 0x3BC, "AWeapon.Mesh lies before SFXWeapon_NativeBase's fields");
 constexpr uint32_t SFXWeapon_bSuppressDamage = 0x00000020;
 constexpr uint32_t SFXWeapon_bSuppressCameraShake = 0x00000040;   // v0.18.48: SFXGame_classes.h 27273, read by PlayFireEffects
 static_assert(SFXWeapon_Flags10B4 > SFXWeapon_Flags3BC, "SFXWeapon's own flags follow SFXWeapon_NativeBase's");
@@ -180,6 +188,7 @@ static_assert(Pawn_Flags574 + 4 == Pawn_Flags578, "the two traversal flag words 
 // v0.21.60 (me3-qa 002393): Engine_classes.h APawn m_bEnableRagdollRecovery. BioPawn.OnEnterRagdoll (SFXGame #11452) enters the
 // state InRagdoll, which stands the pawn up after 1 s (#11474 -> RagdollRecovery), only while it is on.
 constexpr uint32_t Pawn_bEnableRagdollRecovery = 0x80000000;   // at 0x578
+constexpr uint32_t Pawn_bDesiredRotationSet = 0x10000000, Pawn_bLockDesiredRotation = 0x20000000;   // v0.21.271: at 0x578 (Engine_classes.h:20658)
 constexpr uint32_t Pawn_bNoWeaponFiring = 0x00010000;
 // v0.18.87 (QA 000909: a host cast replayed right after the copy left cover ended at once): Engine_classes.h APawn bit fields at 0x574
 constexpr uint32_t Pawn_bWantsToCrouch = 0x00000020, Pawn_bIsCrouched = 0x00000040;   // at 0x574
@@ -345,6 +354,7 @@ constexpr size_t CustomAction_Pawn = 0x0098;                    // v0.18.38 (L2)
 constexpr size_t ZoneInfo_KillZ = 0x0278;                       // v0.18.38 (L2): AZoneInfo.KillZ (float; AWorldInfo derives from it)
 constexpr size_t PowerAction_TargetToAimAt = 0x0474;            // AActor* (transient)
 constexpr size_t PowerAction_PowerType = 0x04E0;                // uint8 EPowerType: 0 Instant, 1 Projectile, 2 Melee, 3 Buff (SDK LE3 enum)
+constexpr uint8_t PowerType_Instant = 0;                        // v0.21.272: hits m_oTargetToAimAt only
 constexpr uint8_t PowerType_Buff = 3;                           // v0.18.14 (K2): released on m_oTargetToAimAt only
 constexpr size_t PowerAction_HenchmanPowerType = 0x04E1;        // uint8 (used when the caster is an SFXPawn_Henchman)
 constexpr size_t PowerAction_ProjectileClass = 0x05B4;          // UClass*
@@ -409,6 +419,8 @@ static_assert(SFXPawnPlayer_AppearanceIDs + 4 * (SFXPawnPlayer_AppearanceIDCount
 constexpr size_t SFXPawnPlayer_Flags1560 = 0x1560;
 constexpr uint32_t SFXPawnPlayer_bUseCasualAppearance = 0x00000001;
 constexpr size_t SFXPawnPlayer_CombatAppearance = 0x1564;  // byte
+constexpr size_t SFXPawnParty_ForcedHelmetState = 0x105C;  // byte[4] by EHelmetStateController; [0] = Kismet's (v0.21.263)
+static_assert(SFXPawnParty_ForcedHelmetState + 4 == 0x1060, "ForcedHelmetState is byte[4] after the flags at 0x1058");
 
 // --- SFXGame.SFXStuntActor / Engine animation (walkaround bodies, probe run 12) -------
 constexpr size_t StuntActor_BodyMesh        = 0x0270;  // USkeletalMeshComponent*
@@ -429,6 +441,8 @@ constexpr size_t SkelComp_SkeletalMesh      = 0x0258;  // USkeletalMesh*
 // v0.21.9 (B3, the glass of a client's own drink): USkeletalMeshComponent.Attachments (SDK LE3 Engine_classes.h), FAttachment
 // { Component 0x00, BoneName 0x08, RelativeLocation 0x10, RelativeRotation 0x1C, RelativeScale 0x28 } (Engine_structs.h, 0x34)
 constexpr size_t SkelComp_Attachments       = 0x03B8;  // TArray<FAttachment>
+constexpr size_t BioWorldInfo_CurrentFaceOnlyVOs = 0x07DC;  // v0.21.237: TArray<UBioSeqAct_FaceOnlyVO*> m_aCurrentFaceOnlyVOs (SDK LE3 SFXGame_classes.h; the crash's own code)
+constexpr size_t ActorTrackInst_Actor       = 0x0064;  // v0.21.236: USFXGameActorInterpTrackInst.m_pActor (SDK LE3 SFXGame_classes.h)
 constexpr size_t Attachment_Stride          = 0x0034;
 constexpr size_t Attachment_BoneName        = 0x0008;  // FName
 constexpr size_t StaticMeshComp_StaticMesh  = 0x0260;  // UStaticMesh* (UStaticMeshComponent)
@@ -754,6 +768,15 @@ constexpr size_t Camera_CameraCachePOV = 0x0448;   // FTPOV {FVector Loc; FRotat
 // 0xFC, bOpen bit 0 of 0x100)
 constexpr size_t SeqActGate_Flags100 = 0x0100;
 constexpr uint32_t SeqActGate_bOpen  = 0x00000001;
+// v0.21.223: character creation (SFXGame_classes.h UBioSFHandler_NewCharacter) and the new player's record (USFXEngine.ProgressPlayer,
+// SFXGame_structs.h FPlayerInfoEx)
+constexpr size_t NewCharacter_lstSpawnableClasses = 0x0394;    // TArray<UClass*> (SFXPawn_PlayerSoldier ... SFXPawn_PlayerEngineer)
+constexpr size_t NewCharacter_UnlockedBonusTalents = 0x03B4;   // TArray<FBonusTalentData>
+constexpr size_t NewCharacter_BioMorphFrontEnd = 0x04A4;       // UBioMorphFaceFrontEnd*
+constexpr size_t NewCharacter_nDefaultClass = 0x04E4;          // int32, index into lstSpawnableClasses
+constexpr size_t SFXEngine_ProgressPlayer = 0x0A90;            // FPlayerInfoEx
+constexpr size_t PlayerInfoEx_CharacterClass = 0x20;
+constexpr uint32_t SFXEngine_bNewPlayer = 0x00020000;          // in SFXEngine_FlagsDEC
 // v0.18.18 (WORKLIST_2026-10-25c N3): the game's black screen (SFXGame_classes.h UBioSFHandler_BlackScreen : SFXGUIMovieLegacyAdapter)
 constexpr size_t BlackScreen_CurrentAlpha = 0x0344;   // float, 0 clear .. 100 black (Flash alpha: read 100.00 with the screen up, me3-qa 001999)
 constexpr size_t BlackScreen_DisplayMode  = 0x0350;   // byte BlackScreenDisplayModes: 0 None, 1 TurnBlackOn, 2 TurnBlackOff, 3 FadeToBlack, 4 FadeFromBlack
@@ -776,6 +799,7 @@ constexpr size_t WorldStreamingState_Size    = 0x000C;
 // taken from here when EngineBridge::FindName misses it.
 constexpr size_t BioTriggerStream_StreamingStates = 0x02B4;
 constexpr size_t BioStreamingState_StateName = 0x0000;
+constexpr size_t BioStreamingState_LoadChunkNames = 0x0030;   // v0.21.259: TArray<FName>
 constexpr size_t BioStreamingState_Size      = 0x0040;
 // v0.4.5: pausing (Engine_classes.h AWorldInfo, SFXGame_classes.h ASFXGRI). Every single-player
 // pause goes through BioWorldInfo.PauseGame, which only sets bPlayersOnly while
@@ -1012,6 +1036,9 @@ constexpr size_t ConvController_CurrentEntry  = 0x02EC;
 constexpr size_t ConvController_SelectedReply = 0x02F4;
 constexpr size_t ConvController_CurrentReply  = 0x02F8;
 constexpr size_t ConvController_NodeStateFlags = 0x031C;
+constexpr size_t SeqActPossess_PawnToPossess = 0x00F8;     // Engine_classes.h USeqAct_Possess: APawn* PawnToPossess (v0.21.256)
+constexpr size_t ConvController_LineMatinee   = 0x02DC;    // USeqAct_Interp* m_pCurrentLineMatinee (v0.21.255)
+constexpr size_t ConvController_NodePlayTimer = 0x0308;    // float m_fNodePlayTimer
 constexpr size_t ConvController_DelayedReplyChoice = 0x032C;
 constexpr size_t ConvController_CurrentReplyIndices = 0x00D8;   // TArray<int>
 constexpr size_t ConvController_Flags358      = 0x0358;
@@ -1028,6 +1055,8 @@ constexpr size_t ConvController_EvtSysSeq     = 0x02E4;    // USequence* (the co
 static_assert(ConvController_ConvData + 2 * 8 == ConvController_Owner, "m_pConvData, m_pManager, m_pOwner");
 static_assert(ConvController_Listener + 6 * 8 == ConvController_EvtSysSeq, "m_pListener .. m_pEvtSysSeq");
 static_assert(ConvController_EvtSysSeq + 8 == ConvController_CurrentEntry, "m_pEvtSysSeq, m_nCurrentEntry");
+static_assert(ConvController_LineMatinee + 8 == ConvController_EvtSysSeq, "m_pCurrentLineMatinee, m_pEvtSysSeq");
+static_assert(ConvController_NodePlayTimer + 5 * 4 == ConvController_NodeStateFlags, "m_fNodePlayTimer .. m_nNodeStateFlags");
 // v0.8.0 item 23 (SFXGame_classes.h UBioConversationController.m_tInterruptInfo, SFXGame_structs.h
 // FBioInterruptReplyInfo): the mid-line Paragon/Renegade prompt. bEnabled = showing, bActivated = taken.
 constexpr size_t ConvController_InterruptInfo = 0x0264;
@@ -1063,6 +1092,9 @@ constexpr size_t ReplyDetails_srParaphrase = 0x0014;       // TLK string id
 // both node kinds; SFXGame_classes.h UBioConversation, USFXSeqAct_StartAmbientConv, UBioSeqEvt_ConvNode).
 constexpr size_t Conversation_ReplyList = 0x00C8;          // TArray<FBioDialogReplyNode>
 constexpr size_t ReplyNode_Stride       = 0x0059;          // the SDK size, unpadded as EntryNode's 0x6C is (checked per conversation)
+constexpr size_t ReplyNode_EntryList    = 0x0040;          // v0.21.227: TArray<int>, the entries a reply leads to (SDK FBioDialogReplyNode)
+constexpr size_t ReplyNode_StrideAligned = 0x005C;         // v0.21.227: 0x59 padded to 4, as ME1's; its reader checks every node
+static_assert(ReplyNode_StrideAligned == ((ReplyNode_Stride + 3) & ~size_t(3)), "FBioDialogReplyNode padded to 4");
 constexpr size_t DialogNode_nStateTransition = 0x0024;     // plot transition (none: < 0), run by BioWorldInfo.ExecuteStateTransition
 constexpr size_t DialogNode_nExportID   = 0x002C;          // a BioSeqEvt_ConvNode's m_nNodeID (Kismet run on this node)
 constexpr size_t DialogNode_nScriptIndex = 0x0030;         // index into m_aScriptList (none: < 0)
@@ -1133,6 +1165,10 @@ static_assert(offsetof(SelectEntry, pConvCont) == 0x04, "SelectEntry layout");
 struct SelectInterrupt { uint32_t bParagon; void* pConvCont; };         // BioSFHandler_Conversation.SelectInterrupt
 static_assert(offsetof(SelectInterrupt, pConvCont) == 0x04, "SelectInterrupt layout");
 struct BoolReturn { uint32_t ReturnValue; };
+// v0.21.252: SFXLoadMovieManager.StopLoadingMovie(optional bool bDelayStopUntilGameHasRendered), native (SFXGame_f_structs.h
+// USFXLoadMovieManager_execStopLoadingMovie_Parms: 0x0, ReturnValue 0x4)
+struct StopLoadingMovie { uint32_t bDelayStopUntilGameHasRendered; uint32_t ReturnValue; };
+static_assert(sizeof(StopLoadingMovie) == 8);
 // v0.21.83: SFXGameModeManager.DisableMode(EGameModes mode, optional Name ModeSpecifier), an event (SFXGame_f_structs.h
 // USFXGameModeManager_eventDisableMode_Parms: mode 0x0, ModeSpecifier 0x4; the local GameMode at 0x10, the spare bytes cover it)
 struct GameModeDisable { uint8_t mode; uint8_t pad[3]; FNameRaw ModeSpecifier; uint8_t locals[0x10]; };
@@ -1439,6 +1475,11 @@ static_assert(offsetof(ClientPlayAnimatedReaction, HitNormal) == 0x10 && offseto
 struct SquadAddMember { void* Pawn; uint32_t bCheckPlaypens; int32_t ReturnValue; };
 static_assert(offsetof(SquadAddMember, ReturnValue) == 0x0C, "AddMember layout");
 static_assert(offsetof(GetCurrentCustomAction, ReturnValue) == 0x08, "GetCurrentCustomAction layout");
+struct VehicleDriverLeave { uint32_t bForceLeave; uint32_t ReturnValue; };   // Engine.Vehicle.DriverLeave (v0.21.265)
+// v0.21.272: Pawn.IsHostile(Pawn), Pawn.IsValidTargetFor(Controller), BioPlayerController.IsCombatTargetable(Actor): one object in, a bool out
+struct AskAboutActor { void* pActor; uint32_t ReturnValue; };
+static_assert(offsetof(AskAboutActor, ReturnValue) == 0x08, "AskAboutActor layout");
+struct SetTeam { int32_t inTeamIdx; };   // AIController.SetTeam (v0.21.274)
 struct SetTargetable { uint32_t bTargetable; uint32_t bSetTargetSave; };   // SFXTreasureUseModule (v0.8.0); SFXSelectionModule.SetTargetable/SetCombatTargetable (v0.18.0)
 // v0.8.0 item 31: SFXGRI.TriggerVocalizationEvent (SFXGame_f_structs.h; pack 4, pointer at +4). Optional
 // parameters arrive as written through ProcessEvent, so fChanceToPlayModifier must be set (1.0).
@@ -1602,6 +1643,10 @@ static_assert(offsetof(TriggerEventClass, ReturnValue) == 0x28, "TriggerEventCla
 
 // v0.4.4: companion weapon (Engine/SFXGame InventoryManager.SetCurrentWeapon)
 struct SetCurrentWeapon { void* DesiredWeapon; };
+// v0.21.236: BioEvtSysTrackProp's events (SDK LE3 SFXGame_f_structs.h); PropEquipWeapon and PropUnequipWeaponForInst begin alike
+struct PropWeaponForInst { void* cWeapon; void* pStore; uint32_t bCurrentlyEquipped; };
+struct PropUnequipWeapon { void* pActor; void* pWeaponIn; int32_t nSpawned; };
+struct SetWeaponImmediately { void* WpnForSwitch; uint32_t ReturnValue; };   // v0.21.235: SFXInventoryManager (SFXGame.txt #36034)
 // v0.18.110 (D1): Engine_f_structs.h AInventoryManager_execCreateInventory_Parms (ReturnValue at 0x0C, unaligned)
 struct CreateInventory { void* NewInventoryItemClass; uint32_t bDoNotActivate; uint8_t ReturnValue[8]; uint8_t pad[4]; };
 static_assert(offsetof(CreateInventory, ReturnValue) == 0x0C, "InventoryManager.CreateInventory layout");
@@ -1636,6 +1681,15 @@ static_assert(offsetof(PowerWheelHover, bSkipTransition) == 0x04, "SFXSFHandler_
 struct GameModeTryAcquireCover { uint32_t bWideCheck; uint32_t bTestOnly; uint32_t ReturnValue; uint8_t locals[0x60]; };
 static_assert(offsetof(GameModeTryAcquireCover, ReturnValue) == 0x08, "SFXGameModeDefault.TryAcquireCover parms");
 struct GameModeTryExitCover { uint32_t ReturnValue; uint8_t locals[0x10]; };
+struct InterpSetPosition { float NewPosition; uint32_t bJump; };   // v0.21.225: SeqAct_Interp.SetPosition (SDK LE3 Engine_functions.cpp 75665)
+static_assert(sizeof(InterpSetPosition) == 8, "SeqAct_Interp.SetPosition parms");
+// v0.21.223 (RecipeSteps newgame / charcreate): BioWorldInfo.RequestStartNewGame (SFXGame_f_structs.h 14733; script SFXGame.txt #18035) and
+// BioSFHandler_NewCharacter.HandleEvent (23274; #20259, the PC class's #20913); the spare bytes cover their locals
+struct RequestStartNewGame { uint32_t bFemale; FNameRaw RemoteEvent; uint32_t bLegacySave; uint32_t bImportSave; uint8_t locals[0x40]; };
+static_assert(offsetof(RequestStartNewGame, bLegacySave) == 0x0C, "BioWorldInfo.RequestStartNewGame parms");
+struct NewCharacterHandleEvent { uint8_t nCommand; uint8_t pad[3]; TArrayRaw lstArguments; uint8_t locals[0x60]; };
+static_assert(offsetof(NewCharacterHandleEvent, lstArguments) == 0x04, "BioSFHandler_NewCharacter.HandleEvent parms");
+static_assert(sizeof(FStringRaw) == 0x10, "FString");
 // BioPawn.IsInCover (native final, SFXGame_f_structs.h 43263)
 struct BioPawnIsInCover { uint32_t ReturnValue; };
 // CoverLink.GetSlotLocation (native, Engine_f_structs.h 7774)

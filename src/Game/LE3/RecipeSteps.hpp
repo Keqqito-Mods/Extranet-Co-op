@@ -25,6 +25,13 @@
 //       The action key's own path: SFXGameModeDefault.TryAcquireCover(wide) / TryExitCover on the current game mode, then waits
 //       for BioPawn.IsInCover. `here` takes the cover within reach; `nearest` first walks (goto) to the nearest CoverLink slot
 //       within 3000 units; `exit` leaves it (retried every 0.5 s: the game lets go only 0.65 s after taking cover).
+//   goto follow <target> [distance 250] [seconds 600]   (v0.21.223)  FOLLOW NEAR | FOLLOW STUCK (goes on) | GOTO STOPPED | GOTO TIMEOUT
+//       Walks after a moving actor and stands still within the distance, until `goto stop`; it holds during cinematics, and looks for
+//       the target again (same words) when it is gone.
+//   newgame [m|f]                       NEWGAME ASKED | NEWGAME FAILED <why>      (v0.21.223) the main menu's own New Game
+//   charcreate iconic [class] [gametype 1] [bonus 0]   CHARCREATE DONE ... | CHARCREATE FAILED <why>   (v0.21.223)
+//       Waits up to 90 s for the character screen, then its own "start with the default Shepard" (HandleEvent 3).
+//       It writes a new career, and the profile's reply mode and gametype setting (gametype 0 action, 1 role playing, 2 story).
 // Targets: ActorName_N, tag=<tag>, a full path, `nearest` (the nearest live host enemy), body<n>. Game thread only.
 
 #include <cstdint>
@@ -43,6 +50,10 @@ public:
     struct GoLeg { UObject* target = nullptr; FVector point; std::string label; };
     void Goto(const std::vector<GoLeg>& legs, float radius, double seconds);
     void StopGoto(const char* why);
+    using Finder = UObject* (*)(const std::string&, int*);
+    void Follow(UObject* target, const std::string& label, float distance, double seconds, Finder find);   // v0.21.223
+    void NewGame(const std::string& args);
+    void CharCreate(const std::string& args);
     void Shoot(UObject* target, const std::string& label, double ms);
     void Expect(const std::string& args);
     static UObject* NearestHostEnemy();                     // the nearest live host enemy here (its puppet on a client)
@@ -61,6 +72,8 @@ private:
     bool CheckConds(const std::string& conds, std::string& failed);
     void TickWait(double now);
     void TickGoto(double now);
+    bool FollowTick(double now, APawn* me);   // v0.21.223: true = walk on toward the target
+    void TickCharCreate(double now);
     void StartLeg(double now);
     UObject* NearestReachableNode(const FVector& goal, const FVector& from);
     void TickShoot(double now);
@@ -88,6 +101,16 @@ private:
     std::vector<UObject*> m_goRoute;   // v0.21.28: the node phase's route (NearestReachableNode)
     int m_goNoPath = 0;
     bool m_goViaTried = false;
+    // v0.21.223: goto follow
+    bool m_goFollow = false, m_folNear = false, m_folHeld = false, m_folLost = false;
+    Finder m_folFind = nullptr;
+    double m_folFindMs = 0;
+    int m_folLogs = 0;
+    // v0.21.223: charcreate, waiting for the screen
+    double m_ccUntilMs = 0, m_ccSeenMs = 0, m_ccLookMs = 0;
+    UObject* m_ccHandler = nullptr;
+    std::string m_ccClass;
+    int m_ccGameType = 1, m_ccBonus = 0;
     // shoot
     bool m_shooting = false;
     UObject* m_shootTarget = nullptr;
